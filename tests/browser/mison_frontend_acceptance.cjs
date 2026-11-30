@@ -229,6 +229,14 @@ async function main() {
             options.body.operationId,
             /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
           )
+        if (calendarFixture && /^bookings\/[^/]+\/cancel$/.test(relative))
+          return json(calendarFixture.cancel(relative, options))
+        if (calendarFixture && /^bookings\/[^/]+\/courseware(?:\?|$)/.test(relative))
+          return json(await calendarFixture.courseware(relative, options))
+        if (calendarFixture && relative.startsWith("operations/")) {
+          const operation = calendarFixture.reconcile(relative)
+          if (operation) return json(operation)
+        }
         if (autoBookingFixture) {
           const response = await autoBookingFixture.handle(relative, options)
           if (response) return json(response)
@@ -404,6 +412,8 @@ async function main() {
             },
           ]
         if (restoredPending && relative === `operations/${restoredPending}`) restoredPending = null
+        if (relative === "bootstrap" && calendarFixture)
+          response.data.upcomingCount = calendarFixture.upcomingCount
         if (relative === "bootstrap" && !misonLoggedIn)
           response.data.connection = {
             ...response.data.connection,
@@ -514,6 +524,16 @@ async function main() {
     const count = (n) =>
       page.waitForFunction((n) => document.querySelectorAll(".mison-teacher-card").length === n, n)
     const slot = (time) => page.getByRole("button", { name: time, exact: true })
+    const openBookedCalendar = async () => {
+      await page.getByRole("button", { name: "查看我的预约", exact: true }).click()
+      const calendar = page.getByRole("region", { name: "课程日历", exact: true })
+      await calendar.locator(`[data-booking-key="new-${lastBookingOperationId}-0"]`).waitFor()
+      const tab = page.getByRole("tab", { name: "课程日历", exact: true })
+      assert.equal(await tab.getAttribute("aria-selected"), "true")
+      assert.equal(await tab.evaluate((element) => document.activeElement === element), true)
+      assert.equal(await page.getByRole("dialog", { name: "我的预约", exact: true }).count(), 0)
+      return calendar
+    }
     const screenshot = (name) =>
       page.screenshot({ path: path.join(out, `${name}.png`), fullPage: true })
     const viewportPanel = async () => {
@@ -665,6 +685,18 @@ async function main() {
     await loginForm.getByRole("button", { name: "登录", exact: true }).dblclick()
     await ready()
     assert.equal(loginCalls, 2, "double click sends one request")
+    if (process.env.BOOKING_SUCCESS_ACCEPTANCE === "1") {
+      await page.locator('[data-book-teacher="demo-0"]').click()
+      await slot("10:00").click()
+      await page.getByRole("button", { name: "下一步：确认课件" }).click()
+      await page.getByRole("button", { name: "确认预约", exact: true }).click()
+      await page.getByRole("heading", { name: "预约成功", exact: true }).waitFor()
+      await openBookedCalendar()
+      assert.equal(bookingCalls, 1)
+      assert.deepEqual(errors, [])
+      console.log(JSON.stringify({ passed: true, engine: engine.name(), evidence: out }))
+      return
+    }
     if (autoBookingAcceptance) {
       const result = await require("./mison_auto_booking_acceptance.cjs").exerciseAutoBooking({
         page,
@@ -735,6 +767,10 @@ async function main() {
           throw error
         })
       assert.deepEqual(errors, [])
+      assert.equal(
+        requests.some((url) => /\/runtime\/.*quota/i.test(url)),
+        false,
+      )
       console.log(
         JSON.stringify(
           {
@@ -862,6 +898,71 @@ async function main() {
       )
       return
     }
+    paginationProbe = true
+    const nextTeacherPage = page.waitForResponse(
+      (response) => new URL(response.url()).searchParams.get("cursor") === "fixture-auto-page-2",
+    )
+    await page.getByRole("button", { name: "搜索", exact: true }).click()
+    await nextTeacherPage
+    await count(6)
+    assert.equal(paginationCalls, 2, "sentinel loads the next page once without a manual button")
+    assert.equal(await page.getByRole("button", { name: "加载更多老师", exact: true }).count(), 0)
+    const teacherListReads = () =>
+      requests.filter((url) => new URL(url).pathname.endsWith("/runtime/teachers")).length
+    const afterFavoriteRender = () =>
+      page.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      )
+    const exerciseFavoriteScroll = async () => {
+      const list = page.getByRole("region", { name: "老师列表", exact: true })
+      const star = list.getByRole("button", { name: /^(收藏|取消收藏)Emma$/ })
+      const order = () =>
+        list
+          .locator("[data-book-teacher]")
+          .evaluateAll((buttons) => buttons.map((button) => button.dataset.bookTeacher))
+      await list.evaluate((element) => {
+        element.scrollTop = element.scrollHeight
+      })
+      const scrollTop = await list.evaluate((element) => element.scrollTop)
+      assert.ok(scrollTop > 0, "favorites are exercised below the top of the list")
+      const initialOrder = await order()
+      const reads = teacherListReads()
+      for (const pressed of ["true", "false"]) {
+        await star.click()
+        await star.and(page.locator(`[aria-pressed="${pressed}"]:enabled`)).waitFor()
+        await afterFavoriteRender()
+        assert.equal(teacherListReads(), reads, "favoriting must not request the teacher list")
+        assert.equal(await list.evaluate((element) => element.scrollTop), scrollTop)
+        assert.deepEqual(await order(), initialOrder)
+      }
+    }
+    await page.setViewportSize({ width: 1148, height: 540 })
+    await exerciseFavoriteScroll()
+    await page.locator('[data-book-teacher="demo-0"]').click()
+    await slot("10:00").waitFor()
+    await exerciseFavoriteScroll()
+    await page.getByRole("button", { name: "收起约课区", exact: true }).click()
+    await page.setViewportSize({ width: 1440, height: 1000 })
+
+    const favoritesOnly = page.getByRole("switch", { name: "仅看收藏" })
+    await favoritesOnly.check()
+    await count(2)
+    const readsWithFavorites = teacherListReads()
+    await page.getByRole("button", { name: "取消收藏Jenyy", exact: true }).click()
+    await count(1)
+    await page.getByRole("heading", { name: "可约老师 · 1", exact: true }).waitFor()
+    await afterFavoriteRender()
+    assert.equal(teacherListReads(), readsWithFavorites, "favorites-only removal stays local")
+    await favoritesOnly.uncheck()
+    await count(6)
+    await page.getByRole("button", { name: "收藏Jenyy", exact: true }).click()
+    await page.getByRole("button", { name: "取消收藏Jenyy", exact: true }).waitFor()
+    if (process.env.FAVORITES_ACCEPTANCE === "1") {
+      await require("./mison_favorite_removal_acceptance.cjs")({ page, teacherListReads })
+      assert.deepEqual(errors, [])
+      console.log(JSON.stringify({ passed: true, engine: engine.name(), evidence: out }))
+      return
+    }
     assert.equal(await page.locator(".mison-header").count(), 1)
     const cardAvatar = page.locator(".mison-teacher-card .mison-avatar img").first()
     await cardAvatar.waitFor()
@@ -987,7 +1088,6 @@ async function main() {
         .locator(".mison-teacher-card .mison-teacher-copy .mison-next-available")
         .count()) === 6,
     )
-    const cardStar = page.locator(".mison-teacher-card").first().locator(".mison-star")
     assert.equal(await page.locator("[data-book-teacher] svg").count(), 0)
     const avatarTrigger = page.locator(".mison-avatar-trigger").first()
     await avatarTrigger.hover()
@@ -995,35 +1095,6 @@ async function main() {
       await avatarTrigger.evaluate((el) => getComputedStyle(el).backgroundColor),
       "rgba(0, 0, 0, 0)",
     )
-    const favoriteRefresh = page.waitForResponse((r) =>
-      new URL(r.url()).pathname.endsWith("/runtime/teachers"),
-    )
-    await cardStar.click()
-    await favoriteRefresh
-    await page.waitForFunction(
-      () =>
-        document.querySelector(".mison-teacher-card .mison-star")?.getAttribute("aria-pressed") ===
-        "false",
-    )
-    const unfavoriteRefresh = page.waitForResponse((r) =>
-      new URL(r.url()).pathname.endsWith("/runtime/teachers"),
-    )
-    await cardStar.click()
-    await unfavoriteRefresh
-    await page.waitForFunction(
-      () =>
-        document.querySelector(".mison-teacher-card .mison-star")?.getAttribute("aria-pressed") ===
-        "true",
-    )
-    paginationProbe = true
-    await page.getByRole("button", { name: "搜索", exact: true }).click()
-    await page
-      .locator(".mison-load-more")
-      .scrollIntoViewIfNeeded()
-      .catch(() => undefined)
-    await count(6)
-    assert.equal(paginationCalls, 2, "sentinel loads the next page once without a manual button")
-    assert.equal(await page.getByRole("button", { name: "加载更多老师", exact: true }).count(), 0)
     await page.getByRole("button", { name: /^标签/ }).click()
     const labelPanel = page.getByRole("dialog", { name: "筛选教师标签" })
     await labelPanel.getByRole("checkbox").first().check()
@@ -1388,7 +1459,8 @@ async function main() {
     await page.getByRole("heading", { name: "预约成功" }).waitFor()
     assert.ok(Math.abs((await viewportPanel()).height - galleryPanel.height) < 2)
     assert.equal(bookingCalls, 1)
-    await page.getByRole("button", { name: "查看我的预约" }).click()
+    const bookingCalendar = await openBookedCalendar()
+    await bookingCalendar.getByRole("button", { name: /^我的预约/ }).click()
     await page.locator(".mison-booking-card").first().waitFor()
     const bookingsSheet = page.getByRole("dialog", { name: "我的预约" })
     assert.equal(await bookingsSheet.getByText("关闭后保留当前约课选择").count(), 0)
@@ -1450,6 +1522,8 @@ async function main() {
     assert.equal(await bookingsSheet.getByRole("button", { name: "取消预约" }).count(), 0)
     assert.equal(await bookingsSheet.getByRole("button", { name: "去上课" }).count(), 0)
     await page.keyboard.press("Escape")
+    await bookingsSheet.waitFor({ state: "hidden" })
+    await page.getByRole("tab", { name: "教师与约课", exact: true }).click()
     if (await page.locator(".mison-stage").count())
       await page.getByRole("button", { name: "收起约课区", exact: true }).click()
 
@@ -1683,6 +1757,7 @@ async function main() {
             "contiguous slots",
             "courseware selection and preview",
             "write timeout no resend",
+            "booking success opens the course calendar",
             "reload restores unresolved booking without another POST",
             "bookings tabs",
             "shared shadcn primitives and scoped host styles",

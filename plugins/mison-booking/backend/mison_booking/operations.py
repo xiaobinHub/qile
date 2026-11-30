@@ -67,12 +67,7 @@ def output(client,op):
 def live_rows(client,status='upcoming', *, max_pages=5):
     contract=read_api.contracts(client); values=[];seen=set()
     for page in range(1,max_pages + 1):
-        data=client.call('getLiveList' if status=='upcoming' else 'getBackList',
-             {'classid':contract['classId'],'page_size':100,'page_no':page,'courseway':0,'blockid':0,
-              **({'is_lesson_status':1} if status=='completed' else {})}).get('data')
-        if not isinstance(data,dict) or type(data.get('allPage')) is not int or data['allPage'] < 0: read_api.schema()
-        complete=read_api._listed_complete(data,page)
-        source=read_api.rows(data.get('list'))
+        source, complete = read_api.listed_booking_rows(client, contract, status, page)
         for row in source:
             cid=read_api.identifier(row.get('cid'))
             if cid not in seen:values.append(row);seen.add(cid)
@@ -89,8 +84,7 @@ def validate_courses(client,draft):
             asset=draft['_assets'].get(selected['id'],{})
             page=asset.get('_page');category=asset.get('category_id')
             if not page or not category: raise AuthError('QUERY_EXPIRED','课件选择已过期，请重新选择。')
-            values=read_api.rows(client.call('getCoursewareList',{'category_id':int(category),'page':page,'limit':20,
-                        'user1v1_id':read_api.contracts(client)['id'],'splitPage':1}).get('data'))
+            values=read_api.rows(courseware.catalog_page(client,category,page).get('data'))
             available.update({str(row['id']):courseware.remember(client,row) for row in values})
         current=available.get(selected['id'])
         if not current or not current['active'] or current['selectedElsewhere']:
@@ -278,7 +272,7 @@ def favorite_result(value):
 
 def reconcile_favorite(client, op):
     details = op['canonicalRequest']['details']
-    collected = {read_api.identifier(row['tid']) for row in read_api.rows(client.call('getTeacherCollect', {'userid': client.userid}).get('data'))}
+    collected = read_api.favorite_teachers(client)
     if (details['teacherId'] in collected) == details['favorite']:
         return finish(client, op, 'succeeded', '收藏状态已更新。', **details)
     return op
@@ -290,13 +284,23 @@ def favorite(client, tid, body):
     previous = replay(client, body)
     if previous: return favorite_result(previous)
     drafts.binding(client, body['bindingRevision'])
-    info = client.call('onevoneGetTeacherInfo', {'tid': int(tid), 'userid': client.userid, 'ddate': read_api.now().date().isoformat()}).get('data')
-    if not isinstance(info, dict) or str(info.get('tid')) != tid: read_api.schema()
+    try:
+        info = client.call('onevoneGetTeacherInfo', {'tid': int(tid), 'userid': client.userid,
+                                                   'ddate': read_api.now().date().isoformat()}).get('data')
+    except AuthError as error:
+        if body['favorite'] or not read_api.teacher_unavailable(error):
+            raise
+        info = read_api.favorite_teachers(client).get(tid)
+    else:
+        if not isinstance(info, dict) or str(info.get('tid')) != tid:
+            read_api.schema()
     payload = {'tid': int(tid), 'userid': client.userid, 'status': int(body['favorite'])}
-    if info.get('is_smart_matching') in (1, '1'):
+    if info is not None and info.get('is_smart_matching') in (1, '1'):
         payload['user1v1_id'] = read_api.contracts(client)['id']
     details = {'teacherId': tid, 'favorite': body['favorite']}
     op = begin(client, 'favorite', body, details)
+    if info is None:
+        return favorite_result(output(client, finish(client, op, 'succeeded', '收藏状态已更新。', **details)))
     op = advance(client, op, 'mark-dispatch', stage='favorite_sent')
     try:
         client.mutate('teacherCollect', payload)
@@ -317,6 +321,8 @@ def get(client,operation_id):
         op=reconcile_favorite(client,op)
     elif op['kind']=='cancel' and op['state'] in ('dispatching','uncertain','needs_repair'):
         op=reconcile_cancel(client,op)
+    elif op['kind'] == 'change-courseware' and op['state'] in ('dispatching', 'uncertain'):
+        op = reconcile_booked_courseware(client, op)
     elif op['kind']=='change-draft' and op['state'] in ('prepared','uncertain'):
         record=drafts.get_record(client,op['canonicalRequest']['details']['draftId']);draft=record['payload']
         if op['operationId'] in draft['_receipts']:op=finish(client,op,'succeeded','课件已更新。',draft=drafts.public(draft))
@@ -324,14 +330,120 @@ def get(client,operation_id):
         op=finish(client,op,'cancelled','操作在发送前中断，可重新选择后提交。')
     return output(client,op)
 
-def lookup_booking(client,key,statuses=('upcoming',)):
+def lookup_booking(client,key,statuses=('upcoming',), *, upcoming=None):
     if not re.fullmatch(r'[a-f0-9]{64}',key or ''):read_api.invalid()
     contract=read_api.contracts(client)
     for status in statuses:
-        for row in live_rows(client,status):
+        source = upcoming if status == 'upcoming' and upcoming is not None else live_rows(client, status)
+        for row in source:
             value=read_api.booking(client,contract,status,row)
             if value['key']==key:return value,row
     raise AuthError('BOOKING_CHANGED','课程状态已改变，请刷新我的预约。')
+
+
+def changeable_booking(client, key, snapshot_version):
+    upcoming = live_rows(client)
+    booking, row = lookup_booking(client, key, upcoming=upcoming)
+    action = booking['actions']['changeCourseware']
+    if not action['allowed']:
+        raise AuthError('ACTION_UNAVAILABLE', action['reason'])
+    if booking['snapshotVersion'] != snapshot_version:
+        raise AuthError('REVISION_CONFLICT', '课程记录已改变，请刷新预约。')
+    reserved = {course_id for item in upcoming
+                for course_id in course_sync.courseware_ids(item.get('courseware_id'))}
+    return booking, row, reserved
+
+
+def booked_courseware_choices(client, key, params):
+    booking, row, reserved = changeable_booking(client, key, params.get('snapshotVersion'))
+    if set(params) == {'snapshotVersion'}:
+        return courseware.booking_categories(client, booking, row)
+    return courseware.query_booking(client, params, booking, reserved)
+
+
+def change_booked_courseware(client, key, body):
+    if set(body) != {'operationId', 'bindingRevision', 'snapshotVersion', 'coursewareId'}:
+        read_api.invalid()
+    selected_id = body['coursewareId']
+    if not isinstance(selected_id, str) or not re.fullmatch(r'[1-9][0-9]{0,17}', selected_id):
+        read_api.invalid('请选择有效的课件。')
+    body = {**body, 'bookingKey': key}
+    previous = replay(client, body)
+    if previous:
+        return previous
+    drafts.binding(client, body['bindingRevision'])
+    booking, row, _ = changeable_booking(client, key, body['snapshotVersion'])
+    old_id = booking['courseware']['id']
+    if selected_id == old_id:
+        read_api.invalid('请选择不同的课件。')
+    selected = courseware.dto(courseware.raw(client, selected_id))
+    contract_id = read_api.contracts(client)['id']
+    lesson_id = read_api.identifier(row.get('courseid'))
+    details = {'cid': booking['cid'], 'lessonId': lesson_id, 'contractId': contract_id,
+               'startsAt': booking['startsAt'], 'oldCoursewareId': old_id,
+               'newCoursewareId': selected_id, 'newCoursewareTitle': selected['title']}
+    op = begin(client, 'change-courseware', body, details)
+    try:
+        # Read again under the account lease. Another request may have just completed.
+        _, current_row, reserved = changeable_booking(client, key, body['snapshotVersion'])
+        if str(current_row.get('courseid')) != lesson_id:
+            raise AuthError('REVISION_CONFLICT', '课程记录已改变，请刷新预约。')
+        current_choice = courseware.validate_booking_choice(client, selected_id, reserved)
+        if current_choice['title'] != selected['title']:
+            raise AuthError('COURSEWARE_UNAVAILABLE', '课件内容已更新，请重新选择。')
+    except AuthError as error:
+        return output(client, finish(client, op, 'failed', str(error), errorCode=error.code))
+
+    op = advance(client, op, 'mark-dispatch', stage='change_courseware_sent')
+    try:
+        client.mutate('onevoneChangeCourseware', {
+            'cid': booking['cid'], 'old_courseware_id': old_id, 'new_courseware_id': int(selected_id),
+            'user1v1_id': contract_id, 'userid': client.userid,
+        })
+    except AuthError as error:
+        if error.code in ('UPSTREAM_REJECTED', 'RECONNECT_REQUIRED', 'UPSTREAM_RATE_LIMITED'):
+            return output(client, finish(client, op, 'failed', str(error), errorCode=error.code))
+        message = str(error)
+    else:
+        message = '美森已接收更换请求，课件资料仍在同步，请核对结果。'
+
+    try:
+        checked = reconcile_booked_courseware(client, op)
+    except AuthError:
+        checked = op
+    if checked['state'] == 'succeeded':
+        return output(client, checked)
+    return output(client, finish(client, op, 'uncertain', message))
+
+
+def reconcile_booked_courseware(client, op):
+    details = op['canonicalRequest']['details']
+    contract = read_api.contracts(client)
+    if contract['id'] != details['contractId']:
+        return op
+    row = next((row for row in live_rows(client) if str(row.get('cid')) == details['cid']
+                and str(row.get('courseid')) == details['lessonId']), None)
+    if not row:
+        return op
+    booking = read_api.booking(client, contract, 'upcoming', row)
+    new_id = details['newCoursewareId']
+    current_id = str(row.get('courseware_id'))
+    if booking['startsAt'] != details['startsAt'] or current_id not in (details['oldCoursewareId'], new_id):
+        return op
+
+    resources = courseware.live_booking_materials(client, details['lessonId'], details['cid'])
+    resource_ids = {identifier for item in resources
+                    for identifier in course_sync.courseware_ids(item.get('courseware_id'))}
+    if resource_ids != {new_id} and (resources or current_id != new_id):
+        return op
+    if current_id != new_id or not booking['courseware']:
+        # The material assignment can be visible before the booking list catches up.
+        booking = read_api.booking(client, contract, 'upcoming', {
+            **row, 'courseware_id': new_id, 'course_name': details['newCoursewareTitle'],
+        })
+    return finish(client, op, 'succeeded', '课件已更换。', booking=booking,
+                  previousCoursewareId=details['oldCoursewareId'])
+
 
 def cancel(client,key,body):
     if set(body)!={'operationId','bindingRevision','snapshotVersion','adjustLessons'} or body.get('adjustLessons') is not False:read_api.invalid('本次仅支持取消当前课程，不自动顺延。')

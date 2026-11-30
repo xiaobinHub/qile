@@ -191,6 +191,18 @@ class ReadAdapterTests(unittest.TestCase):
         with self.assertRaises(auth.AuthError):
             api.booking_page(self.client, {'status': 'upcoming', 'cursor': 'abc'})
 
+    def test_upcoming_group_exposes_confirmed_time_range_without_guessing_missing_end(self):
+        row = {**self.client.record(1), 'courseware_id': '10001,10002', 'dateend': '19:55'}
+        self.client.booking_pages[1] = {'list': [row], 'allPage': 1, 'lastPage': True, 'allRow': 1}
+        group = api.booking_page(self.client, {'status': 'upcoming'})['items'][0]
+        self.assertEqual(group['timeLabel'], '19:00–19:55')
+        self.assertEqual(group['lessonCount'], 2)
+        self.assertEqual(group['lessonTimes'], ['19:00–19:25', '19:30–19:55'])
+        row.pop('dateend')
+        group = api.booking_page(self.client, {'status': 'upcoming'})['items'][0]
+        self.assertEqual(group['lessonCount'], 2)
+        self.assertEqual(group['lessonTimes'], [])
+
     def test_short_booking_pages_follow_explicit_total_for_live_and_history(self):
         for status in ('upcoming', 'completed'):
             with self.subTest(status=status):

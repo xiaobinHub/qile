@@ -15,7 +15,7 @@ MP = {'onevoneSearchTeacher', 'onevoneGetDaysAvailable', 'onevoneGetTeacherInfo'
       'getTeacherLabelGroups', 'onevoneTimeTemplateV2', 'getTeacherCollect', 'onevoneGetCancelLesson',
       'getRecommendCourseware', 'getCoursewareCategoryTree', 'getCoursewareList',
       'onevoneGetChangeCoursewareTimes', 'onevoneGetCancelCourseware'}
-WRITES = {'teacherCollect', 'onevoneAppointment', 'cancelLesson', 'onevoneSaveCancelLesson'}
+WRITES = {'teacherCollect', 'onevoneAppointment', 'cancelLesson', 'onevoneSaveCancelLesson', 'onevoneChangeCourseware'}
 
 class Client:
     def __init__(self, context):

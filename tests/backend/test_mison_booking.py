@@ -38,6 +38,11 @@ class BookingApiTests(DatabaseFixture):
         self.fake=FakeClient();self.fake.userid=42
         self.day=(read_api.now().date()+timedelta(days=3)).isoformat()
         self.live=[];self.cancelled=[];self.sent=[];self.remaining=5;self.drop=None;self.reject=False
+        self.read_calls = []
+        self.completed = []
+        self.changed_courseware = {}
+        self.changed_materials_visible = True
+        self.courseware_rejection = None
         self.grouped_bookings = False
         self.course=lambda i:{'id':i,'title':f'合成课件{i}','category_id':5,'category_name':'测试分类','status':1,'student_file_url':f'https://file.mison.cn/course{i}.pdf'}
         for cache in (read_store.memo,read_store.cursors):cache.values.clear();cache.size=0
@@ -49,6 +54,7 @@ class BookingApiTests(DatabaseFixture):
             try:return self.bridge.handle(context,action,payload)['data']
             except ApiError as e:raise BridgeError(e.kind,e.error) from None
         def read(client,endpoint,body):
+            self.read_calls.append((endpoint, deepcopy(body)))
             if endpoint=='onevoneGetTeacherInfo':
                 occupied = {row['datestart'] for row in self.live}
                 if self.grouped_bookings:
@@ -60,13 +66,28 @@ class BookingApiTests(DatabaseFixture):
                     'all_date':[{'dtime':time,'is_dated':42 if body['ddate']+' '+time in occupied else 0} for time in ('19:00','19:30','20:00')]}}
             if endpoint=='onevoneGetDaysAvailable':return {'data':[1]*17}
             if endpoint=='getRecommendCourseware':return {'data':{'status':1,'list':[self.course(501+i) for i in range(body['count'])],'lastCourse':self.course(500)}}
-            if endpoint=='getCoursewareCategoryTree':return {'data':{'tree':[{'id':5,'name':'测试分类','children':[]}]}}
+            if endpoint=='getCoursewareCategoryTree':
+                return {'data': {'tree': [{'id':6,'name':'其他级别','children':[]},
+                                          {'id':7,'name':'剑桥英语','children':[
+                                              {'id':5,'name':'Power up starter','children':[]},
+                                          ]}]}}
             if endpoint=='getCoursewareList':return {'data':[self.course(501+i) for i in range(4)],'count':4}
             if endpoint=='onevoneGetChangeCoursewareTimes':return {'data':{'leftTimes':self.remaining,'allTimes':5}}
             if endpoint=='onevoneGetCancelCourseware':return {'data':deepcopy(self.cancelled),'count':len(self.cancelled)}
-            if endpoint in ('getLiveList','getBackList'):return {'data':{'list':deepcopy(self.live),'allPage':1,'allRow':len(self.live),'lastPage':True}}
+            if endpoint in ('getLiveList','getBackList'):
+                records = self.live if endpoint == 'getLiveList' else self.completed
+                return {'data': {'list':deepcopy(records),'allPage':1,'allRow':len(records),'lastPage':True}}
             if endpoint=='onevoneGetCancelLesson':return {'data':deepcopy(self.cancelled),'count':len(self.cancelled)}
-            if endpoint=='courseClassResource':return {'data':[{'id':1,'filename':'学生资料','filepath':'https://file.mison.cn/student.pdf','use_type':1}]}
+            if endpoint=='courseClassResource':
+                courseware_id = self.changed_courseware.get(str(body['cid']))
+                if courseware_id and not self.changed_materials_visible:
+                    courseware_id = next(row['courseware_id'] for row in self.live if str(row['cid']) == str(body['cid']))
+                if courseware_id:
+                    return {'data':[{'id':1, 'courseware_id':courseware_id, 'title':f'合成课件{courseware_id}',
+                                     'category_id': 5, 'filepath':f'https://file.mison.cn/course{courseware_id}.pdf', 'use_type':1}]}
+                row = next((record for record in self.live if str(record['cid']) == str(body['cid'])), {})
+                return {'data':[{'id':1,'filename':'学生资料','filepath':'https://file.mison.cn/student.pdf',
+                                 'courseware_id':row.get('courseware_id'), 'category_id':5, 'use_type':1}]}
             return self.fake.call(endpoint,body)
         def mutate(client,endpoint,body):
             self.sent.append((endpoint,deepcopy(body)))
@@ -90,6 +111,11 @@ class BookingApiTests(DatabaseFixture):
                 if body['status']==1:self.fake.favorite_rows.append(self.fake.teacher(body['tid']))
                 data=[]
             elif endpoint=='onevonePreviewCourseware':self.remaining-=1;data='https://file.mison.cn/preview.pdf'
+            elif endpoint == 'onevoneChangeCourseware':
+                if self.courseware_rejection:
+                    raise auth.AuthError('UPSTREAM_REJECTED', self.courseware_rejection)
+                self.changed_courseware[body['cid']] = str(body['new_courseware_id'])
+                data = None
             elif endpoint=='cancelLesson':
                 row=next(r for r in self.live if r['cid']==body['cid']);self.cancel_target=deepcopy(row);self.live.remove(row);data={'status':1}
             elif endpoint=='onevoneSaveCancelLesson':
@@ -102,6 +128,8 @@ class BookingApiTests(DatabaseFixture):
                 self.cancelled.append(record);data=[]
             else:raise AssertionError(endpoint)
             if endpoint==self.drop:raise auth.AuthError('RESULT_UNCERTAIN','模拟上游已写入但响应丢失')
+            if endpoint == 'onevoneChangeCourseware':
+                return {'code': 200, 'msg': '更换成功'}
             return {'code':200,'data':data}
         with patch.object(auth.BridgeClient,'call',side_effect=invoke),patch.object(Client,'call',read),patch.object(Client,'mutate',mutate),patch.object(auth,'upstream_login',return_value={'token':token(),'userid':'42','expiresAt':(read_api.now()+timedelta(days=29)).isoformat(),'maskedAccount':'fixture'}):
             if not self.bridge.handle(self.ctx,'session.get',{})['data']['status']=='connected':
@@ -118,6 +146,116 @@ class BookingApiTests(DatabaseFixture):
         return self.run_api('drafts','POST',{'operationId':str(uuid.uuid4()),'bindingRevision':1,'teacherId':'101','date':self.day,'slotStarts':starts or ['19:00','19:30']})
 
     def submit_body(self,draft):return {'operationId':str(uuid.uuid4()),'bindingRevision':1,'draftId':draft['id'],'expectedRevision':draft['revision']}
+
+    def booked_courseware_request(self, courseware_id='501', day=None):
+        self.live.append({**self.fake.record(9000, (day or self.day) + ' 19:00'),
+                          'courseware_id': courseware_id, 'course_name': '合成课件501', 'courseid': '12345'})
+        booking = self.run_api('bookings/pages?status=upcoming')['items'][0]
+        path = f"bookings/{booking['key']}/courseware"
+        body = {'operationId': str(uuid.uuid4()), 'bindingRevision': 1,
+                'snapshotVersion': booking['snapshotVersion'], 'coursewareId': '502'}
+        return booking, path, body
+
+    def test_booked_courseware_change_at_zero_quota_confirms_materials_before_list_sync(self):
+        with self.connected():
+            self.remaining = 0
+            booking, path, body = self.booked_courseware_request()
+            self.completed.append({**self.fake.record(8000), 'courseware_id': '502,504'})
+            self.live.append({**self.fake.record(9001, self.day + ' 19:30'), 'courseware_id': '503'})
+            catalog = self.course
+            self.course = lambda i: {**catalog(i), 'choosed': int(i in (501, 502, 503, 504))}
+            self.assertTrue(booking['actions']['changeCourseware']['allowed'])
+            categories = self.run_api(f"{path}?snapshotVersion={body['snapshotVersion']}")
+            self.assertEqual(categories['nodes'][0]['id'], '6')
+            self.assertEqual(categories['currentCategoryId'], '5')
+            choices = self.run_api(f"{path}?categoryId=5&snapshotVersion={body['snapshotVersion']}")
+            self.assertTrue(choices['items'][0]['selectedElsewhere'])
+            self.assertIs(choices['items'][1]['learned'], True)
+            self.assertFalse(choices['items'][1]['selectedElsewhere'])
+            self.assertIsNone(choices['items'][2]['learned'])
+            self.assertTrue(choices['items'][2]['selectedElsewhere'])
+            self.assertIs(choices['items'][3]['learned'], True)
+            self.assertFalse(choices['items'][3]['selectedElsewhere'])
+            result = self.run_api(path, 'PUT', body)
+            self.assertEqual(result['state'], 'succeeded')
+            self.assertEqual(result['kind'], 'change-courseware')
+            self.assertEqual(result['result']['previousCoursewareId'], '501')
+            updated = result['result']['booking']
+            self.assertEqual(updated['key'], booking['key'])
+            self.assertEqual(updated['startsAt'], booking['startsAt'])
+            self.assertEqual(updated['courseware']['title'], '合成课件502')
+            self.assertEqual(self.live[0]['courseware_id'], '501')
+            self.assertEqual(self.run_api(path, 'PUT', body), result)
+            self.assertEqual(self.sent, [('onevoneChangeCourseware', {'cid': '9000', 'old_courseware_id': '501',
+                              'new_courseware_id': 502, 'user1v1_id': '70001', 'userid': 42})])
+            self.assertIn(('courseClassResource', {'cid': '9000', 'type': 'live', 'lessonid': '12345'}), self.read_calls)
+            self.assertNotIn('onevoneGetChangeCoursewareTimes', [endpoint for endpoint, _ in self.read_calls])
+            files = self.run_api(f"bookings/{booking['key']}/resources")['items']
+            self.assertEqual(files[0]['url'], 'https://file.mison.cn/course502.pdf')
+
+    def test_booked_courseware_timeout_reconciles_without_resending(self):
+        with self.connected():
+            _, path, body = self.booked_courseware_request()
+            self.run_api(f"{path}?categoryId=5&snapshotVersion={body['snapshotVersion']}")
+            self.changed_materials_visible = False
+            self.drop = 'onevoneChangeCourseware'
+            self.assertEqual(self.run_api(path, 'PUT', body)['state'], 'uncertain')
+            operation = f"operations/{body['operationId']}"
+            self.assertEqual(self.run_api(operation)['state'], 'uncertain')
+            self.assertEqual(self.run_api(path, 'PUT', body)['state'], 'uncertain')
+            self.changed_materials_visible = True
+            result = self.run_api(operation)
+            self.assertEqual(result['state'], 'succeeded')
+            self.assertEqual(result['result']['booking']['courseware']['id'], '502')
+            self.assertEqual(len(self.sent), 1)
+
+    def test_booked_courseware_surfaces_upstream_rejection(self):
+        with self.connected():
+            _, path, body = self.booked_courseware_request()
+            self.run_api(f"{path}?categoryId=5&snapshotVersion={body['snapshotVersion']}")
+            self.courseware_rejection = '今日更换次数已用完'
+            result = self.run_api(path, 'PUT', body)
+            self.assertEqual((result['state'], result['message']), ('failed', self.courseware_rejection))
+            self.assertEqual(self.run_api(path, 'PUT', body), result)
+            self.assertEqual(self.changed_courseware, {})
+            self.assertEqual(len(self.sent), 1)
+
+    def test_booked_courseware_checks_booking_revision_and_fresh_candidate(self):
+        with self.connected():
+            _, path, body = self.booked_courseware_request()
+            self.run_api(f"{path}?categoryId=5&snapshotVersion={body['snapshotVersion']}")
+            stale = handle_request(self.ctx, path, 'PUT', {**body, 'snapshotVersion': 'stale'})
+            self.assertEqual(stale['error']['code'], 'REVISION_CONFLICT')
+            catalog = self.course
+            self.course = lambda i: {**catalog(i), 'status': 0 if i == 502 else 1}
+            result = self.run_api(path, 'PUT', body)
+            self.assertEqual(result['state'], 'failed')
+            self.assertEqual(result['result']['errorCode'], 'COURSEWARE_UNAVAILABLE')
+            self.assertEqual(self.sent, [])
+
+    def test_booked_courseware_checks_current_reservations_again_before_writing(self):
+        with self.connected():
+            _, path, body = self.booked_courseware_request()
+            self.completed.append({**self.fake.record(8000), 'courseware_id': '502'})
+            choices = self.run_api(f"{path}?categoryId=5&snapshotVersion={body['snapshotVersion']}")
+            self.assertFalse(choices['items'][1]['selectedElsewhere'])
+            self.live.append({**self.fake.record(9001, self.day + ' 19:30'), 'courseware_id': '502'})
+            result = self.run_api(path, 'PUT', body)
+            self.assertEqual(result['state'], 'failed')
+            self.assertIn('已用于待上课的预约', result['message'])
+            self.assertEqual(self.sent, [])
+
+    def test_booked_courseware_rejects_grouped_or_already_started_lessons(self):
+        with self.connected():
+            yesterday = (read_api.now().date() - timedelta(days=1)).isoformat()
+            for courseware_id, day in (('501,502', self.day), ('501', yesterday)):
+                with self.subTest(courseware_id=courseware_id, day=day):
+                    self.live.clear()
+                    booking, path, body = self.booked_courseware_request(courseware_id, day)
+                    self.assertFalse(booking['actions']['changeCourseware']['allowed'])
+                    result = handle_request(self.ctx, path, 'PUT', body)
+                    self.assertEqual(result['error']['code'], 'ACTION_UNAVAILABLE')
+            self.assertEqual(self.sent, [])
 
     def test_favorite_set_unset_and_operation_replay_no_duplicate_dispatch(self):
         with self.connected():
@@ -142,6 +280,26 @@ class BookingApiTests(DatabaseFixture):
             self.assertEqual(op['state'],'succeeded')
             self.assertEqual(len(self.sent),1)
 
+    def test_unfavorite_temporarily_unbookable_teacher(self):
+        with self.connected():
+            self.fake.favorite_rows = [{'tid': 101}, self.fake.teacher(102)]
+            read = Client.call
+
+            def call(client, endpoint, body):
+                if endpoint == 'onevoneGetTeacherInfo':
+                    raise auth.AuthError('UPSTREAM_REJECTED', '该老师由于个人原因暂时无法预约')
+                return read(client, endpoint, body)
+
+            body = {'operationId': str(uuid.uuid4()), 'bindingRevision': 1, 'favorite': False}
+            expected = {'teacherId': '101', 'favorite': False}
+            with patch.object(Client, 'call', call):
+                self.assertEqual(self.run_api('teachers/101/favorite', 'PUT', body), expected)
+                self.assertEqual(self.run_api('teachers/101/favorite', 'PUT', body), expected)
+                already_removed = {**body, 'operationId': str(uuid.uuid4())}
+                self.assertEqual(self.run_api('teachers/101/favorite', 'PUT', already_removed), expected)
+            self.assertEqual(self.sent, [('teacherCollect', {'userid': 42, 'tid': 101, 'status': 0})])
+            self.assertEqual([item['tid'] for item in self.fake.favorite_rows], [102])
+
     def test_smart_teacher_favorite_passes_contract_and_rejects_invalid_binding(self):
         with self.connected():
             original=self.fake.teacher
@@ -152,6 +310,8 @@ class BookingApiTests(DatabaseFixture):
                 bad=handle_request(self.ctx,'teachers/101/favorite','PUT',{**body,'operationId':str(uuid.uuid4()),'bindingRevision':0})
                 self.assertFalse(bad['ok'])
                 self.assertEqual(len(self.sent),1)
+                self.run_api('teachers/101/favorite', 'PUT', {**body, 'operationId': str(uuid.uuid4()), 'favorite': False})
+                self.assertEqual(self.sent[-1], ('teacherCollect', {'userid': 42, 'tid': 101, 'status': 0, 'user1v1_id': '70001'}))
 
     def test_two_lesson_csv_single_dispatch_persistent_receipt_and_cid_match(self):
         with self.connected():
@@ -187,6 +347,8 @@ class BookingApiTests(DatabaseFixture):
             self.cancelled.append({'bid': row['bid'], 'courseid': '99999', 'dateTime': f"{row['datestart']}-{row['dateend']}",
                                    'teachername': row['teachername'], 'course_name': row['course_name'], 'courseware_id': row['courseware_id']})
             booking = self.run_api('bookings')['items'][0]
+            self.assertEqual(booking['lessonCount'], 2)
+            self.assertEqual(booking['lessonTimes'], ['19:00–19:25', '19:30–19:55'])
             path = 'bookings/'+booking['key']+'/cancel'
             body = {'operationId':str(uuid.uuid4()), 'bindingRevision':1, 'snapshotVersion':booking['snapshotVersion'], 'adjustLessons':False}
             self.drop = 'onevoneSaveCancelLesson'

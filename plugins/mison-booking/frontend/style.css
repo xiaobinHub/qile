@@ -400,11 +400,39 @@
   padding: 20px;
 }
 .mison-teacher-scroll {
+  position: relative;
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   touch-action: pan-y pinch-zoom;
+}
+.mison-teacher-scroll[data-animate-favorites] {
+  overflow-anchor: none;
+  scrollbar-gutter: stable;
+}
+.mison-teacher-viewport {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.mison-teacher-motion {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.mison-teacher-motion .mison-teacher-card {
+  position: absolute;
+  max-width: none;
+  margin: 0;
+}
+.mison-star[aria-busy="true"] {
+  cursor: progress;
+  opacity: 0.6;
 }
 .mison-list-heading {
   display: flex;
@@ -892,6 +920,64 @@
   padding-top: 10px;
   border-top: 1px solid var(--border);
 }
+.mison-booking-details .mison-booking-person [data-slot="badge"] {
+  margin-inline-start: auto;
+}
+.mison-booking-details-fields {
+  display: grid;
+  gap: 8px;
+  margin-block: 20px 0;
+}
+.mison-booking-details-fields > div {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+}
+.mison-booking-details-fields dt {
+  color: var(--muted-foreground);
+  font-size: var(--text-caption);
+}
+.mison-booking-details-fields dd {
+  overflow-wrap: anywhere;
+}
+.mison-booked-courseware-summary {
+  flex: 1;
+  min-width: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 16px;
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+}
+.mison-booked-courseware-summary dd {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mison-booking-details .mison-caption,
+.mison-booking-details-files,
+.mison-cancellation-times {
+  margin-top: 12px;
+}
+.mison-booking-details-files {
+  display: grid;
+  gap: 8px;
+}
+.mison-booking-details-files > button {
+  height: auto;
+  min-height: 40px;
+  white-space: normal;
+}
+.mison-booking-details .mison-overlay-footer {
+  gap: 8px;
+}
+.mison-booking-details-cancel {
+  margin-inline-end: auto;
+}
+.mison-cancellation-times {
+  list-style: disc;
+  padding-inline-start: 20px;
+}
 .mison-profile-heading {
   display: flex;
   align-items: center;
@@ -939,6 +1025,12 @@
 .mison-course-picker.is-single {
   grid-template-columns: minmax(0, 1fr);
 }
+.mison-booked-courseware-picker .mison-course-picker {
+  margin-top: 0;
+}
+.mison-course-picker:has(> .mison-course-level) {
+  grid-template-columns: 200px minmax(0, 1fr);
+}
 .mison-course-picker ul {
   list-style: none;
   padding: 0;
@@ -948,6 +1040,7 @@
   padding-left: 12px;
 }
 .mison-course-picker nav,
+.mison-course-level,
 .mison-course-picker > section {
   min-width: 0;
   min-height: 0;
@@ -955,10 +1048,24 @@
   overscroll-behavior: contain;
   touch-action: pan-x pan-y pinch-zoom;
 }
-.mison-course-picker nav {
+.mison-course-picker nav,
+.mison-course-level {
   padding: 8px;
   border-right: 1px solid var(--border);
   background: color-mix(in srgb, var(--muted) 40%, var(--popover));
+}
+.mison-course-level {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.mison-course-level svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--muted-foreground);
 }
 .mison-course-picker > section {
   padding: 8px;
@@ -1245,7 +1352,12 @@
   .mison-course-picker.is-single {
     grid-template-rows: minmax(0, 1fr);
   }
-  .mison-course-picker nav {
+  .mison-course-picker:has(> .mison-course-level) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .mison-course-picker nav,
+  .mison-course-level {
     max-height: none;
     border-right: 0;
     border-bottom: 1px solid var(--border);
@@ -1268,6 +1380,14 @@
   }
   .mison-overlay-footer > small {
     flex-basis: 100%;
+  }
+  .mison-booked-courseware-picker .mison-overlay-footer {
+    gap: 8px;
+    padding-block: 12px;
+  }
+  .mison-booked-courseware-summary {
+    flex-basis: 100%;
+    grid-template-columns: minmax(0, 1fr);
   }
   .mison-sync-fields {
     grid-template-columns: minmax(0, 1fr);

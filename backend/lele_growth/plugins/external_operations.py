@@ -84,7 +84,8 @@ result=%s,completed_at=CASE WHEN %s THEN now() ELSE NULL END,updated_at=now() WH
     require(action == 'operation.begin', 404, '操作记录不存在。', 'OPERATION_NOT_FOUND')
     require(type(payload.get('bindingRevision')) is int and payload['bindingRevision'] == binding['bindingRevision'], 409, '账号状态已改变。', 'BINDING_CHANGED')
     kind = payload.get('kind')
-    require(kind in ('book', 'preview', 'cancel', 'change-draft', 'favorite'), 400, '操作类型不正确。', 'VALIDATION_ERROR')
+    require(kind in ('book', 'preview', 'cancel', 'change-draft', 'change-courseware', 'favorite'),
+            400, '操作类型不正确。', 'VALIDATION_ERROR')
     cur.execute("SELECT 1 FROM lele.plugin_external_operations WHERE plugin_id=%s AND remote_fingerprint=%s AND state=ANY(%s) LIMIT 1", (current['plugin_id'], fingerprint, list(UNRESOLVED)))
     require(cur.fetchone() is None, 409, '该美森账号有尚未确认的操作，请先核对结果。', 'OPERATION_IN_PROGRESS')
     baseline = payload.get('baseline', {})

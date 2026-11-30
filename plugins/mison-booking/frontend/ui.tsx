@@ -131,6 +131,7 @@ export function Overlay({
   children,
   footer,
   onClose,
+  restoreFocus,
   wide = false,
   drawer = false,
   busy = false,
@@ -145,6 +146,7 @@ export function Overlay({
   children: ReactNode
   footer?: ReactNode
   onClose(): void
+  restoreFocus?(): HTMLElement | null
   wide?: boolean
   drawer?: boolean
   busy?: boolean
@@ -190,9 +192,10 @@ export function Overlay({
           className,
         )}
         onCloseAutoFocus={(event) => {
-          if (returnFocus.current?.isConnected) {
+          const target = restoreFocus ? restoreFocus() : returnFocus.current
+          if (target?.isConnected) {
             event.preventDefault()
-            returnFocus.current.focus({ preventScroll: true })
+            target.focus({ preventScroll: true })
           }
         }}
       >

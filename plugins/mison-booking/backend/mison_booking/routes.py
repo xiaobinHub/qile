@@ -78,6 +78,10 @@ def handle(context, path, method, body):
     if match and method == 'POST': return success(operations.acknowledge(client, match[1], body))
     match = re.fullmatch(r'operations/([a-f0-9-]{36})', path)
     if match and method == 'GET': return success(operations.get(client, match[1]))
+    match = re.fullmatch(r'bookings/([a-f0-9]{64})/courseware', path)
+    if match:
+        if method == 'GET': return success(operations.booked_courseware_choices(client, match[1], body))
+        if method == 'PUT': return success(operations.change_booked_courseware(client, match[1], body))
     match = re.fullmatch(r'bookings/([a-f0-9]{64})/(cancel|resources|actions/(classroom|replay|prestudy|homework))', path)
     if match:
         if match[2] == 'cancel' and method == 'POST': return success(operations.cancel(client, match[1], body))

@@ -12,6 +12,7 @@ export type BookingPage = {
 }
 type Chain = {
   pages: Booking[][]
+  coursewareChanges: Map<string, { booking: Booking; replaced: Set<string>; expiresAt: number }>
   complete: boolean
   error: string
   loading: boolean
@@ -46,6 +47,7 @@ function ensure(scope: string, status: BookingStatus) {
   if (!chain) {
     chain = {
       pages: [],
+      coursewareChanges: new Map(),
       complete: false,
       error: "",
       loading: false,
@@ -131,7 +133,21 @@ async function fetchPage(
   const seen = new Set(chain.pages.flat().map((item) => item.key))
   if (data.items.some((item) => seen.has(item.key))) throw Error(stallMessage)
   assertOrder(status, chain.pages.at(-1) ?? [], data.items)
-  chain.pages.push(data.items)
+  chain.pages.push(
+    data.items.map((item) => {
+      const change = chain.coursewareChanges.get(item.key)
+      if (!change) return item
+      if (
+        Date.now() < change.expiresAt &&
+        item.startsAt === change.booking.startsAt &&
+        item.courseware?.id !== change.booking.courseware?.id &&
+        change.replaced.has(item.courseware?.id ?? "")
+      )
+        return change.booking
+      chain.coursewareChanges.delete(item.key)
+      return item
+    }),
+  )
   chain.complete = data.complete
 }
 
@@ -207,6 +223,37 @@ export function reloadBookingSource(scope: string, statuses: BookingStatus[]) {
     chain.error = ""
     chain.loading = false
   }
+  emit()
+}
+
+export function updateBookingCourseware(
+  scope: string,
+  booking: Booking,
+  previousCoursewareId: string,
+) {
+  const chain = ensure(scope, booking.status)
+  const current = chain.pages.flat().find((item) => item.key === booking.key)
+  if (
+    current &&
+    (current.startsAt !== booking.startsAt ||
+      (current.courseware?.id !== previousCoursewareId &&
+        current.courseware?.id !== booking.courseware?.id))
+  )
+    return
+  const now = Date.now()
+  for (const [key, change] of chain.coursewareChanges) {
+    if (change.expiresAt <= now) chain.coursewareChanges.delete(key)
+  }
+  const previousChange = chain.coursewareChanges.get(booking.key)
+  const replaced = new Set(
+    previousChange?.booking.courseware?.id === previousCoursewareId ? previousChange.replaced : [],
+  )
+  replaced.add(previousCoursewareId)
+  // A recently confirmed material assignment can precede the upstream booking-list update.
+  chain.coursewareChanges.set(booking.key, { booking, replaced, expiresAt: now + 60_000 })
+  chain.pages = chain.pages.map((page) =>
+    page.map((item) => (item.key === booking.key ? booking : item)),
+  )
   emit()
 }
 

@@ -746,6 +746,35 @@ WHERE child_id=%s AND plugin_id=%s AND collection='auto-booking'""",
             self.assertEqual([day['state'] for day in other['days']], ['ready', 'unopened'])
             self.assertEqual(self.sent, [])
 
+    def test_teacher_power_outage_preserves_existing_booking_and_matches_other_dates(self):
+        with self.connected():
+            free_day = (datetime.fromisoformat(self.day) + timedelta(days=1)).date().isoformat()
+            dates = [self.day, free_day]
+            weekdays = host.defaults()['weekdaySlots']
+            for day in dates:
+                weekdays[str(datetime.fromisoformat(day).isoweekday())] = ['19:30']
+            self.live.append({**self.fake.record(8801, self.day + ' 19:30'), 'tid': 103})
+            self.configured(dates=dates, weekdaySlots=weekdays, teachers=[
+                {'id': '101', 'name': 'Teacher 101', 'avatarUrl': None},
+                {'id': '102', 'name': 'Teacher 102', 'avatarUrl': None},
+            ])
+            self.start_auto()
+            read = Client.call
+
+            def call(client, endpoint, body):
+                if endpoint == 'onevoneGetTeacherInfo' and body['tid'] == 102:
+                    raise auth.AuthError('UPSTREAM_REJECTED', '该老师由于断电暂时无法预约')
+                return read(client, endpoint, body)
+
+            with patch.object(Client, 'call', call):
+                state = self.round()
+
+            self.assertIsNotNone(state['snapshot'], state['message'])
+            self.assertTrue(self.run_api('auto-booking/snapshot?teacherId=102')['teacher']['bookingUnavailable'])
+            self.assertIn(self.day, state['fulfilledDates'])
+            self.assertEqual([(endpoint, body['ddate'], body['tid'], body['dtime']) for endpoint, body in self.sent],
+                             [('onevoneAppointment', free_day, 101, '19:30')])
+
     def test_sleep_start_is_deferred_and_stop_is_idempotent(self):
         with self.connected():
             self.configured(sleep={'enabled': True, 'start': '09:00', 'end': '11:00'})

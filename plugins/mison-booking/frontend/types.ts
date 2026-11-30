@@ -100,6 +100,8 @@ export type Booking = {
   status: "upcoming" | "completed" | "cancelled"
   startsAt: string | null
   timeLabel: string
+  lessonCount?: number
+  lessonTimes?: string[]
   snapshotVersion: string
   actions: Record<string, { allowed: boolean; mode: string; reason: string | null }>
 }
@@ -140,7 +142,7 @@ export type TeacherProfile = Teacher & { introVideo: Resource | null }
 export type Category = { id: string; name: string; children: Category[] }
 export type Operation = {
   operationId: string
-  kind?: "book" | "preview" | "cancel" | "change-draft" | "favorite"
+  kind?: "book" | "preview" | "cancel" | "change-draft" | "change-courseware" | "favorite"
   state:
     | "prepared"
     | "dispatching"
@@ -158,6 +160,8 @@ export type Operation = {
     teacherId?: string
     favorite?: boolean
     draft?: Draft
+    booking?: Booking
+    previousCoursewareId?: string
     resource?: Resource
     quota?: Draft["quota"]
     bookingKeys?: string[]

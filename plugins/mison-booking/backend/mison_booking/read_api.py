@@ -9,6 +9,8 @@ from .read_store import memo, resume, continuation
 from . import images
 
 TZ = timezone(timedelta(hours=8))
+SLOT_STEP_MINUTES = 30
+_TEACHER_UNAVAILABLE_MESSAGE = re.compile(r'该老师由于.+暂时无法预约')
 
 def now(): return datetime.now(TZ)
 def invalid(message='查询条件不正确。'): raise AuthError('VALIDATION_ERROR', message)
@@ -31,6 +33,14 @@ def date_arg(value):
 def rows(value):
     if not isinstance(value, list) or any(not isinstance(row, dict) for row in value): schema()
     return value
+
+def teacher_unavailable(error):
+    message = str(error).strip().rstrip('。！!')
+    return error.code == 'UPSTREAM_REJECTED' and _TEACHER_UNAVAILABLE_MESSAGE.fullmatch(message) is not None
+
+def favorite_teachers(client):
+    data = client.call('getTeacherCollect', {'userid': client.userid}).get('data')
+    return {identifier(row.get('tid')): row for row in rows(data)}
 
 def contracts(client):
     key = ('contract', *client.scope)
@@ -131,9 +141,7 @@ def teacher_query(client, query):
     conditions = {'nickname': nickname.strip(), 'date': date_filter, 'times': sorted(times_set),
                   'labels': sorted(label_set), 'favorites': query.get('favoritesOnly') == '1', 'contractId': contract['id']}
     state = resume(client, 'teachers', conditions, query.get('cursor'))
-    favorites = None
-    if conditions['favorites']:
-        favorites = {identifier(row['tid']): row for row in rows(client.call('getTeacherCollect', {'userid': client.userid})['data'])}
+    favorites = favorite_teachers(client) if conditions['favorites'] else None
     if favorites is not None and not date_filter and not times_set and not state['complete']:
         found = [teacher(client, row, favorites) for row in favorites.values()]
         state['items'] = [row for row in found if conditions['nickname'].casefold() in row['name'].casefold()
@@ -199,7 +207,7 @@ def schedule(client, tid, query):
     first = next((s for s in slots if s['state'] == 'available'), None)
     info['nextAvailable'] = {'date': chosen, 'time': first['start']} if first else None
     return {'teacher': info, 'date': chosen, 'baseDate': base.isoformat(), 'days': dates,
-            'lessonMinutes': duration, 'slotStepMinutes': 30, 'slots': slots if any(days) or query.get('date') else []}
+            'lessonMinutes': duration, 'slotStepMinutes': SLOT_STEP_MINUTES, 'slots': slots if any(days) or query.get('date') else []}
 
 def profile(client, tid):
     tid = identifier(tid)
@@ -215,6 +223,21 @@ def profile(client, tid):
         video = {'id': 'teacher-video-' + tid, 'title': '老师介绍视频', 'action': 'inline',
                  'url': url, 'mimeType': 'video/mp4', 'instructions': None, 'reason': None}
     return {**value, 'introVideo': video}
+
+def grouped_lesson_times(start, end, count):
+    if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', end) or start.minute % SLOT_STEP_MINUTES:
+        return []
+    step = timedelta(minutes=SLOT_STEP_MINUTES)
+    finish = start.replace(hour=int(end[:2]), minute=int(end[3:]))
+    duration = finish - (start + (count - 1) * step)
+    if not timedelta(0) < duration <= step:
+        return []
+    times = []
+    for index in range(count):
+        begins = start + index * step
+        times.append(f'{begins:%H:%M}–{begins + duration:%H:%M}')
+    return times
+
 
 def booking(client, contract, status, row):
     cid = identifier(row['cid']) if row.get('cid') else None
@@ -235,13 +258,32 @@ def booking(client, contract, status, row):
               'name': text(row.get('teachername'), 100) or '老师', 'avatarUrl': row.get('headerUrl') if isinstance(row.get('headerUrl'), str) else None},
               'courseware': {'id': course_id, 'title': text(row.get('course_name'), 300), 'categoryName': ''} if row.get('course_name') else None,
               'status': status, 'startsAt': start, 'timeLabel': start[11:16] + ('–' + end if end else ''), 'actions': {}}
+    if status == 'upcoming' and cid and ',' in course_id:
+        from .course_sync import courseware_ids
+        count = len(courseware_ids(course_id))
+        if count > 1:
+            result['lessonCount'] = count
+            result['lessonTimes'] = grouped_lesson_times(datetime.fromisoformat(start), end, count)
     if status != 'cancelled':
-        future = datetime.fromisoformat(start) > now() + timedelta(hours=3)
+        start_time = datetime.fromisoformat(start)
+        current_time = now()
+        future = start_time > current_time + timedelta(hours=3)
         result['actions'] = {
             'cancel': {'allowed': status == 'upcoming' and bool(cid) and future, 'mode': 'native', 'reason': None if future else '临近上课，请在美森App确认取消规则。'},
             'materials': {'allowed': bool(cid), 'mode': 'native', 'reason': None},
             'classroom' if status == 'upcoming' else 'replay': {'allowed': True, 'mode': 'instructions', 'reason': '请在美森App继续。'},
         }
+        if status == 'upcoming':
+            if start_time <= current_time:
+                reason = '课程已开始，请在美森 App 查看。'
+            elif result.get('lessonCount', 1) > 1:
+                reason = '连续课时请在美森 App 更换课件。'
+            elif (not cid or not result['courseware'] or not re.fullmatch(r'[1-9][0-9]{0,17}', course_id)
+                  or not re.fullmatch(r'[1-9][0-9]{0,17}', str(row.get('courseid', '')))):
+                reason = '预约课件信息不完整，请在美森 App 查看。'
+            else:
+                reason = None
+            result['actions']['changeCourseware'] = {'allowed': reason is None, 'mode': 'native', 'reason': reason}
         if status == 'completed': result['actions']['homework'] = {'allowed': True, 'mode': 'instructions', 'reason': '请在美森App继续。'}
     result['snapshotVersion'] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
     return result
@@ -311,6 +353,17 @@ def _listed_complete(data, page):
         schema('美森课程分页信息不一致，请刷新列表。')
     return last is True or page >= total
 
+def listed_booking_rows(client, contract, status, page):
+    endpoint = 'getLiveList' if status == 'upcoming' else 'getBackList'
+    payload = {'classid': contract['classId'], 'page_size': 100, 'page_no': page,
+               'courseway': 0, 'blockid': 0}
+    if status == 'completed':
+        payload['is_lesson_status'] = 1
+    data = client.call(endpoint, payload).get('data')
+    if not isinstance(data, dict) or type(data.get('allPage')) is not int or data['allPage'] < 0:
+        schema()
+    return rows(data.get('list')), _listed_complete(data, page)
+
 def booking_page(client, query):
     if set(query) - {'status', 'page'}: invalid()
     status = query.get('status', 'upcoming')
@@ -325,13 +378,7 @@ def booking_page(client, query):
         count = response.get('count')
         complete = page * 100 >= count if type(count) is int else len(source) < 100
     else:
-        response = client.call('getLiveList' if status == 'upcoming' else 'getBackList',
-            {'classid': contract['classId'], 'page_size': 100, 'page_no': page, 'courseway': 0, 'blockid': 0,
-             **({'is_lesson_status': 1} if status == 'completed' else {})})
-        data = response.get('data')
-        if not isinstance(data, dict) or type(data.get('allPage')) is not int or data['allPage'] < 0: schema()
-        source = rows(data.get('list'))
-        complete = _listed_complete(data, page)
+        source, complete = listed_booking_rows(client, contract, status, page)
     items, seen = [], set()
     for row in source:
         value = booking(client, contract, status, row)

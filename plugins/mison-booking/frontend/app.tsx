@@ -1,7 +1,7 @@
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@shared/components/ui/tabs"
 import { CourseCalendar } from "./course-calendar"
 import { AutoBooking } from "./auto-booking"
-import { clearBookingSource, reloadBookingSource } from "./booking-source"
+import { clearBookingSource, reloadBookingSource, updateBookingCourseware } from "./booking-source"
 import { operationId as newOperationId } from "./operation-id"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Card, CardHeader, CardContent } from "@shared/components/ui/card"
@@ -21,7 +21,13 @@ import {
   runCourseSync,
 } from "./api"
 import { Button, Empty, Notice, Overlay, minutes } from "./ui"
-import { TeacherFilterBar, TeacherList, emptyFilters, type Filters } from "./teacher-list"
+import {
+  TeacherFilterBar,
+  TeacherList,
+  emptyFilters,
+  type Filters,
+  type TeacherListHandle,
+} from "./teacher-list"
 import { SchedulePanel, type Step } from "./schedule-panel"
 import { BookingsDrawer } from "./bookings-drawer"
 import { CoursewarePicker } from "./courseware-picker"
@@ -120,11 +126,14 @@ export function App({ context }: { context: PluginContext }) {
     [switchTo, setSwitchTo] = useState<Switch | null>(null)
   const listGeneration = useRef(0),
     draftOperationId = useRef<string | null>(null)
+  const favoriteChanges = useRef(new Map<string, boolean>())
+  const teacherList = useRef<TeacherListHandle>(null)
   const syncing = useRef<Promise<void> | null>(null),
     syncAgain = useRef(false)
   const submitId = useRef<string | null>(null),
     writeLock = useRef(false)
   const root = useRef<HTMLDivElement>(null)
+  const calendarTab = useRef<HTMLButtonElement>(null)
   const live = useRef(true)
   useEffect(() => {
     live.current = true
@@ -255,18 +264,27 @@ export function App({ context }: { context: PluginContext }) {
     if (filters.favoritesOnly) q.set("favoritesOnly", "1")
     return q.toString()
   }, [search, filters.date, filters.times, filters.labels, filters.favoritesOnly])
+  const visibleTeachers = useMemo(
+    () => (filters.favoritesOnly ? teachers.filter((item) => item.favorite) : teachers),
+    [teachers, filters.favoritesOnly],
+  )
+  const visibleTotal = total === null ? null : total - (teachers.length - visibleTeachers.length)
   const loadTeachers = useCallback(
     async (cursor?: string | null) => {
       const seq = ++listGeneration.current
+      if (!cursor) favoriteChanges.current.clear()
       setListLoading(true)
       setError("")
       try {
         const r = await getTeachers(context, new URLSearchParams(query), cursor)
         if (seq !== listGeneration.current || context.signal.aborted || !live.current) return
+        // An in-flight page can contain a favorite flag from before the write.
+        const items = r.items.map((item) => {
+          const favorite = favoriteChanges.current.get(item.id)
+          return favorite === undefined || favorite === item.favorite ? item : { ...item, favorite }
+        })
         setTeachers((old) =>
-          cursor
-            ? Array.from(new Map([...old, ...r.items].map((t) => [t.id, t])).values())
-            : r.items,
+          cursor ? Array.from(new Map([...old, ...items].map((t) => [t.id, t])).values()) : items,
         )
         setNextCursor(r.nextCursor)
         setTotal(r.total)
@@ -281,6 +299,10 @@ export function App({ context }: { context: PluginContext }) {
       }
     },
     [context, query, bindingRevision],
+  )
+  const loadMoreTeachers = useCallback(
+    () => void loadTeachers(nextCursor),
+    [loadTeachers, nextCursor],
   )
   useEffect(() => {
     if (connected) {
@@ -381,12 +403,23 @@ export function App({ context }: { context: PluginContext }) {
     if (selectionBeforeWarning !== null) setSelected(selectionBeforeWarning)
     setSelectionBeforeWarning(null)
   }
+  async function applyFavorite(teacherId: string, favorite: boolean) {
+    const previousRemoval = favorite ? undefined : teacherList.current?.pendingFavoriteRemoval()
+    if (previousRemoval) await previousRemoval
+    if (!active() || bootstrapRef.current?.connection.bindingRevision !== bindingRevision) return
+    if (!favorite) teacherList.current?.prepareFavoriteRemoval(teacherId)
+    favoriteChanges.current.set(teacherId, favorite)
+    const update = (item: Teacher) =>
+      item.id === teacherId && item.favorite !== favorite ? { ...item, favorite } : item
+    setTeachers((old) => old.map(update))
+    setTeacher((item) => (item ? update(item) : null))
+    setProfile((item) => (item ? update(item) : null))
+  }
   const favoriteLock = useRef(false)
   async function favorite(item: Teacher) {
     if (favoriteLock.current) return
     favoriteLock.current = true
     setFavoriteBusy(item.id)
-    setError("")
     try {
       const r = await request<{ teacherId: string; favorite: boolean }>(
         context,
@@ -396,15 +429,10 @@ export function App({ context }: { context: PluginContext }) {
           body: { operationId: newOperationId(), bindingRevision, favorite: !item.favorite },
         },
       )
-      if (!active()) return
-      const update = (t: Teacher) => (t.id === r.teacherId ? { ...t, favorite: r.favorite } : t)
-      setTeachers((old) => old.map(update))
-      setTeacher((t) => (t ? update(t) : null))
-      setProfile((t) => (t ? update(t) : null))
-      setRefresh((v) => v + 1)
+      await applyFavorite(r.teacherId, r.favorite)
     } catch (e) {
       if (active()) {
-        setError((e as Error).message)
+        context.notify((e as Error).message)
         void reloadBootstrap()
       }
     } finally {
@@ -635,7 +663,9 @@ export function App({ context }: { context: PluginContext }) {
     try {
       const value = await request<Operation>(context, `operations/${pending.operationId}`)
       if (!active()) return
-      setError(value.state === "succeeded" ? "" : value.message)
+      if (pending.kind === "favorite" || pending.kind === "change-courseware") {
+        if (value.state !== "succeeded") context.notify(value.message)
+      } else setError(value.state === "succeeded" ? "" : value.message)
       if (operation?.operationId === pending.operationId) acceptOperation(value)
       if (value.result?.resource) setResource(value.result.resource)
       if (value.state === "succeeded" && ["book", "cancel"].includes(pending.kind ?? "")) {
@@ -647,16 +677,29 @@ export function App({ context }: { context: PluginContext }) {
         setScheduleRefresh((n) => n + 1)
       }
       if (value.state === "succeeded" && pending.kind === "favorite" && value.result?.teacherId) {
-        const update = (t: Teacher) =>
-          t.id === value.result!.teacherId ? { ...t, favorite: value.result!.favorite === true } : t
-        setTeachers((old) => old.map(update))
-        setTeacher((t) => (t ? update(t) : null))
-        setProfile((t) => (t ? update(t) : null))
-        setRefresh((n) => n + 1)
+        await applyFavorite(value.result.teacherId, value.result.favorite === true)
+      }
+      if (
+        value.state === "succeeded" &&
+        value.kind === "change-courseware" &&
+        value.result?.booking &&
+        value.result.previousCoursewareId &&
+        bootstrapRef.current?.connection.bindingRevision === bindingRevision
+      ) {
+        updateBookingCourseware(
+          `${context.child.id}:${bindingRevision}`,
+          value.result.booking,
+          value.result.previousCoursewareId,
+        )
+        void syncCourses()
       }
       await reloadBootstrap()
     } catch (e) {
-      if (active()) setError((e as Error).message)
+      if (active()) {
+        if (pending.kind === "favorite" || pending.kind === "change-courseware")
+          context.notify((e as Error).message)
+        else setError((e as Error).message)
+      }
     } finally {
       if (active()) setBusy(false)
     }
@@ -718,17 +761,18 @@ export function App({ context }: { context: PluginContext }) {
     setExpanded(false)
     void reloadBootstrap()
   }
+  function changeView(value: string) {
+    setView(value)
+    if (value === "calendar") setCalendarVisited(true)
+    if (value === "auto-booking") setAutoBookingVisited(true)
+  }
+  function scheduleChanged() {
+    void reloadBootstrap()
+    void syncCourses()
+  }
   return (
     <PageActiveContext.Provider value={pageActive}>
-      <Tabs
-        asChild
-        value={view}
-        onValueChange={(value) => {
-          setView(value)
-          if (value === "calendar") setCalendarVisited(true)
-          if (value === "auto-booking") setAutoBookingVisited(true)
-        }}
-      >
+      <Tabs asChild value={view} onValueChange={changeView}>
         <Card className="mison-booking gap-0 py-0" data-viewport-contained ref={root}>
           {(!bootstrap && !bootstrapError) || (connected && !teachersReady) ? (
             <StartupSkeleton />
@@ -738,7 +782,9 @@ export function App({ context }: { context: PluginContext }) {
                 <CardHeader className="mison-header">
                   <TabsList aria-label="美森约课功能" className="mison-page-tabs">
                     <TabsTrigger value="teachers">教师与约课</TabsTrigger>
-                    <TabsTrigger value="calendar">课程日历</TabsTrigger>
+                    <TabsTrigger value="calendar" ref={calendarTab}>
+                      课程日历
+                    </TabsTrigger>
                     <TabsTrigger value="auto-booking">自动约课</TabsTrigger>
                   </TabsList>
                   <Button
@@ -823,18 +869,22 @@ export function App({ context }: { context: PluginContext }) {
                     ) : null}
                     <CardContent className={`mison-workspace p-0${expanded ? " is-expanded" : ""}`}>
                       <TeacherList
-                        teachers={teachers}
+                        ref={teacherList}
+                        teachers={visibleTeachers}
                         selectedId={teacher?.id ?? null}
                         expanded={expanded}
-                        total={total}
+                        total={visibleTotal}
                         loading={listLoading}
                         nextCursor={nextCursor}
-                        paginationKey={`${query}:${refresh}`}
-                        onMore={() => void loadTeachers(nextCursor)}
+                        paginationKey={`${bindingRevision}:${listEpoch}:${query}:${refresh}`}
+                        onMore={loadMoreTeachers}
                         onBook={book}
                         onProfile={setProfile}
                         onFavorite={(t) => void favorite(t)}
                         favoriteBusy={favoriteBusy}
+                        animateFavorites={
+                          filters.favoritesOnly && view === "teachers" && pageActive
+                        }
                       />
                       {expanded ? (
                         <Separator orientation="vertical" className="mison-workspace-divider" />
@@ -905,7 +955,10 @@ export function App({ context }: { context: PluginContext }) {
                             draftOperationId.current = null
                             setDate(schedule?.date)
                           }}
-                          onBookings={() => setBookingsOpen(true)}
+                          onOpenCalendar={() => {
+                            changeView("calendar")
+                            calendarTab.current?.focus({ preventScroll: true })
+                          }}
                           onReconcile={() => void reconcile()}
                         />
                       ) : null}
@@ -926,7 +979,8 @@ export function App({ context }: { context: PluginContext }) {
                         active={view === "calendar"}
                         upcomingCount={bootstrap.upcomingCount}
                         onBookings={() => setBookingsOpen(true)}
-                        onResource={setResource}
+                        onScheduleChanged={scheduleChanged}
+                        onOperationUnresolved={reloadBootstrap}
                       />
                     ) : null}
                   </TabsContent>
@@ -985,10 +1039,8 @@ export function App({ context }: { context: PluginContext }) {
               bindingRevision={bindingRevision}
               onClose={() => setBookingsOpen(false)}
               onResource={setResource}
-              onScheduleChanged={() => {
-                void reloadBootstrap()
-                void syncCourses()
-              }}
+              onScheduleChanged={scheduleChanged}
+              onCancellationUnresolved={reloadBootstrap}
             />
           ) : null}
           {accountOpen && bootstrap ? (
@@ -1030,7 +1082,9 @@ export function App({ context }: { context: PluginContext }) {
               }
             >
               <p>
-                请先在美森App确认课程和预览次数的实际状态。结束核对只关闭本次跟踪，不会取消课程、退还次数或重发请求。
+                {endPending.kind === "change-courseware"
+                  ? "请先在美森 App 确认课件的实际状态。结束核对仅关闭本次跟踪。"
+                  : "请先在美森App确认课程和预览次数的实际状态。结束核对只关闭本次跟踪，不会取消课程、退还次数或重发请求。"}
               </p>
             </Overlay>
           ) : null}

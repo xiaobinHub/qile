@@ -11,6 +11,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@shared/components/ui/
 import { Card, CardContent, CardFooter } from "@shared/components/ui/card"
 import { Badge } from "@shared/components/ui/badge"
 import { request } from "./api"
+import { BookingCancellation } from "./booking-cancellation"
 import { Avatar, Button, Empty, Notice, Overlay, DatePicker, dateLabel, teacherName } from "./ui"
 import type { Booking, Operation, PluginContext, Resource } from "./types"
 export function BookingsDrawer({
@@ -19,22 +20,21 @@ export function BookingsDrawer({
   onClose,
   onResource,
   onScheduleChanged,
+  onCancellationUnresolved,
 }: {
   context: PluginContext
   bindingRevision: number
   onClose(): void
   onResource(resource: Resource): void
   onScheduleChanged?(): void
+  onCancellationUnresolved?(): void
 }) {
   const [status, setStatus] = useState<BookingStatus>("upcoming")
   const [error, setError] = useState(""),
     [date, setDate] = useState("")
   const [limit, setLimit] = useState(20)
-  const [cancel, setCancel] = useState<Booking | null>(null),
-    [cancelId, setCancelId] = useState("")
-  const [busy, setBusy] = useState(false),
-    [cancelMessage, setCancelMessage] = useState("")
-  const [cancelUncertain, setCancelUncertain] = useState(false)
+  const [cancel, setCancel] = useState<Booking | null>(null)
+  const [busy, setBusy] = useState(false)
   const [materials, setMaterials] = useState<Resource[] | null>(null)
   const scope = `${context.child.id}:${bindingRevision}`
   const source = useBookingSource({ context, scope, status, enabled: true, edge: date || null })
@@ -96,62 +96,6 @@ export function BookingsDrawer({
       }
     } catch (e) {
       setError((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-  async function confirmCancel() {
-    if (!cancel) return
-    setBusy(true)
-    setCancelMessage("")
-    try {
-      const r = await request<Operation>(
-        context,
-        `bookings/${encodeURIComponent(cancel.key)}/cancel`,
-        {
-          method: "POST",
-          body: {
-            operationId: cancelId,
-            bindingRevision,
-            snapshotVersion: cancel.snapshotVersion,
-            adjustLessons: false,
-          },
-        },
-      )
-      if (r.state === "succeeded") {
-        setCancel(null)
-        reloadBookingSource(scope, ["upcoming", "cancelled"])
-        onScheduleChanged?.()
-      } else {
-        setCancelMessage(r.message || "结果待核对，请刷新预约记录。")
-        setCancelUncertain(!["failed", "cancelled"].includes(r.state))
-        if (["failed", "cancelled"].includes(r.state)) setCancelId(newOperationId())
-      }
-    } catch (e) {
-      setCancelMessage((e as Error).message)
-      setCancelUncertain(true)
-    } finally {
-      setBusy(false)
-    }
-  }
-  async function reconcileCancel() {
-    if (busy || !cancelId) return
-    setBusy(true)
-    try {
-      const r = await request<Operation>(context, `operations/${cancelId}`)
-      if (r.state === "succeeded") {
-        setCancel(null)
-        reloadBookingSource(scope, ["upcoming", "cancelled"])
-        onScheduleChanged?.()
-      } else {
-        setCancelMessage(r.message)
-        if (["failed", "cancelled"].includes(r.state)) {
-          setCancelUncertain(false)
-          setCancelId(newOperationId())
-        }
-      }
-    } catch (e) {
-      setCancelMessage((e as Error).message)
     } finally {
       setBusy(false)
     }
@@ -250,11 +194,9 @@ export function BookingsDrawer({
                           variant="destructive"
                           size="sm"
                           disabled={busy}
-                          onClick={() => {
+                          onClick={(event) => {
+                            event.currentTarget.focus({ preventScroll: true })
                             setCancel(booking)
-                            setCancelId(newOperationId())
-                            setCancelMessage("")
-                            setCancelUncertain(false)
                           }}
                         >
                           取消预约
@@ -300,38 +242,17 @@ export function BookingsDrawer({
         </Overlay>
       ) : null}
       {cancel ? (
-        <Overlay
-          confirm
-          title="确认取消预约"
-          busy={busy}
+        <BookingCancellation
+          booking={cancel}
+          context={context}
+          bindingRevision={bindingRevision}
           onClose={() => setCancel(null)}
-          footer={
-            <>
-              <Button variant="outline" disabled={busy} onClick={() => setCancel(null)}>
-                我再想想
-              </Button>
-              <Button
-                variant="destructive"
-                disabled={busy || cancelUncertain}
-                onClick={() => void confirmCancel()}
-              >
-                {busy ? "处理中…" : "确认取消"}
-              </Button>
-              {cancelUncertain ? (
-                <Button variant="outline" disabled={busy} onClick={() => void reconcileCancel()}>
-                  核对取消结果
-                </Button>
-              ) : null}
-            </>
-          }
-        >
-          <p>
-            {teacherName(cancel.teacher.name)} · {cancel.timeLabel}
-          </p>
-          <p>{cancel.courseware?.title}</p>
-          <p className="mison-caption">本次仅取消所选课程，不自动顺延其他课程内容。</p>
-          {cancelMessage ? <Notice error>{cancelMessage}</Notice> : null}
-        </Overlay>
+          onCancelled={() => {
+            setCancel(null)
+            onScheduleChanged?.()
+          }}
+          onUnresolved={onCancellationUnresolved}
+        />
       ) : null}
     </>
   )

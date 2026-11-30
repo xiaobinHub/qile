@@ -1,4 +1,12 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import {
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type Ref,
+} from "react"
 import { Popover, PopoverTrigger } from "@shared/components/ui/popover"
 import { ToggleGroup, ToggleGroupItem } from "@shared/components/ui/toggle-group"
 import { Checkbox } from "@shared/components/ui/checkbox"
@@ -17,6 +25,11 @@ import {
 import { Star, ArrowRight, Clock3, ChevronDown, Search, SlidersHorizontal, X } from "lucide-react"
 import { Avatar, Button, Empty, DatePicker, PopoverContent, teacherName, dateLabel } from "./ui"
 import type { Teacher, TeacherFilters } from "./types"
+import {
+  captureFavoriteRemoval,
+  playFavoriteRemoval,
+  releaseTeacherListTail,
+} from "./teacher-list-motion"
 
 export type Filters = {
   nickname: string
@@ -234,7 +247,13 @@ function TimeFilter({
     </Popover>
   )
 }
+export type TeacherListHandle = {
+  pendingFavoriteRemoval(): Promise<unknown> | undefined
+  prepareFavoriteRemoval(teacherId: string): void
+}
+
 export function TeacherList({
+  ref,
   teachers,
   selectedId,
   expanded,
@@ -247,7 +266,9 @@ export function TeacherList({
   onProfile,
   onFavorite,
   favoriteBusy,
+  animateFavorites,
 }: {
+  ref?: Ref<TeacherListHandle>
   teachers: Teacher[]
   selectedId: string | null
   expanded: boolean
@@ -260,21 +281,84 @@ export function TeacherList({
   onProfile(teacher: Teacher): void
   onFavorite(teacher: Teacher): void
   favoriteBusy: string | null
+  animateFavorites: boolean
 }) {
   const sentinel = useRef<HTMLDivElement>(null)
   const scrollport = useRef<HTMLDivElement>(null)
+  const grid = useRef<HTMLDivElement>(null)
+  const tail = useRef<HTMLDivElement>(null)
+  const motionLayer = useRef<HTMLDivElement>(null)
+  const running = useRef<ReturnType<typeof playFavoriteRemoval>>(null)
+  const [removal, setRemoval] = useState<{
+    teacherId: string
+    scope: string
+    total: number | null
+    snapshot: NonNullable<ReturnType<typeof captureFavoriteRemoval>>
+  } | null>(null)
+  const scope = `${paginationKey}:${expanded}`
+  const activeRemoval = animateFavorites && removal?.scope === scope ? removal : null
+  const displayedTotal = activeRemoval ? activeRemoval.total : total
+  const removalCommitted =
+    !!activeRemoval && !teachers.some((teacher) => teacher.id === activeRemoval.teacherId)
+
+  useImperativeHandle(ref, () => ({
+    pendingFavoriteRemoval() {
+      return running.current?.finished
+    },
+    prepareFavoriteRemoval(teacherId) {
+      if (!animateFavorites || !scrollport.current || !grid.current) return
+      const snapshot = captureFavoriteRemoval(scrollport.current, grid.current, teacherId)
+      if (!snapshot) return
+      running.current?.clear()
+      running.current = null
+      setRemoval({ teacherId, scope, total, snapshot })
+    },
+  }))
+  useLayoutEffect(() => {
+    if (tail.current) tail.current.style.height = ""
+    setRemoval((current) => (animateFavorites && current?.scope === scope ? current : null))
+  }, [scope, animateFavorites])
   const positions = useRef({ gallery: 0, sidebar: 0 })
   useLayoutEffect(() => {
     if (scrollport.current)
       scrollport.current.scrollTop = positions.current[expanded ? "sidebar" : "gallery"]
   }, [expanded])
+  useLayoutEffect(() => {
+    if (
+      !activeRemoval ||
+      !removalCommitted ||
+      !scrollport.current ||
+      !tail.current ||
+      !motionLayer.current
+    )
+      return
+    const motion = playFavoriteRemoval(
+      activeRemoval.snapshot,
+      scrollport.current,
+      tail.current,
+      motionLayer.current,
+      expanded,
+    )
+    if (!motion) {
+      setRemoval(null)
+      return
+    }
+    running.current = motion
+    void motion.finished.then(() => {
+      if (running.current === motion) setRemoval(null)
+    })
+    return () => {
+      motion.clear()
+      if (running.current === motion) running.current = null
+    }
+  }, [activeRemoval, expanded, removalCommitted])
   const attempted = useRef<string | null>(null)
   useEffect(() => {
     attempted.current = null
   }, [paginationKey])
   useEffect(() => {
     const target = sentinel.current
-    if (!target || !nextCursor || loading) return
+    if (!target || !nextCursor || loading || activeRemoval) return
     // Pagination belongs to this list, including in sidebar mode.
     const observer = new IntersectionObserver(
       (entries) => {
@@ -287,7 +371,7 @@ export function TeacherList({
     )
     observer.observe(target)
     return () => observer.disconnect()
-  }, [nextCursor, loading, onMore, expanded, paginationKey])
+  }, [nextCursor, loading, onMore, expanded, paginationKey, activeRemoval])
   return (
     <section
       className={`mison-teachers${expanded ? " is-sidebar" : ""}`}
@@ -295,124 +379,142 @@ export function TeacherList({
       aria-busy={loading}
     >
       <div className="mison-list-heading">
-        <h2>可约老师{total === null ? "" : ` · ${total}`}</h2>
+        <h2>可约老师{displayedTotal === null ? "" : ` · ${displayedTotal}`}</h2>
         {!expanded ? <p>选择老师，查看可约时段。</p> : null}
       </div>
-      <div
-        ref={scrollport}
-        className="mison-teacher-scroll"
-        role="region"
-        aria-label="老师列表"
-        tabIndex={0}
-        onScroll={(event) => {
-          positions.current[expanded ? "sidebar" : "gallery"] = event.currentTarget.scrollTop
-        }}
-      >
-        <div className="mison-teacher-grid">
-          {teachers.map((teacher) => (
-            <Card
-              key={teacher.id}
-              size="sm"
-              className="mison-teacher-card"
-              data-selected={expanded && teacher.id === selectedId}
-            >
-              {expanded ? (
-                <Button
-                  className="mison-sidebar-card-trigger"
-                  variant="ghost"
-                  aria-label={`查看${teacherName(teacher.name)}档期`}
-                  aria-pressed={teacher.id === selectedId}
-                  data-book-teacher={teacher.id}
-                  onClick={() => onBook(teacher)}
-                />
-              ) : null}
-              <CardHeader className="mison-teacher-main">
+      <div className="mison-teacher-viewport">
+        <div
+          ref={scrollport}
+          className="mison-teacher-scroll"
+          data-animate-favorites={animateFavorites || undefined}
+          role="region"
+          aria-label="老师列表"
+          tabIndex={0}
+          onScroll={(event) => {
+            const viewport = event.currentTarget
+            const motion = running.current
+            if (motion && Math.abs(viewport.scrollTop - motion.scrollTop) > 1) {
+              motion.clear()
+              running.current = null
+              setRemoval(null)
+            }
+            if (tail.current) releaseTeacherListTail(viewport, tail.current)
+            positions.current[expanded ? "sidebar" : "gallery"] = viewport.scrollTop
+          }}
+        >
+          <div ref={grid} className="mison-teacher-grid">
+            {teachers.map((teacher) => (
+              <Card
+                key={teacher.id}
+                size="sm"
+                className="mison-teacher-card"
+                data-teacher-id={teacher.id}
+                data-selected={expanded && teacher.id === selectedId}
+              >
                 {expanded ? (
-                  <Avatar name={teacher.name} url={teacher.avatarUrl} compact />
-                ) : (
                   <Button
+                    className="mison-sidebar-card-trigger"
                     variant="ghost"
-                    className={`mison-avatar-trigger rounded-full ${expanded ? "size-16" : "size-20"}`}
-                    size="icon"
-                    aria-label={`查看${teacherName(teacher.name)}档案`}
-                    onClick={() => onProfile(teacher)}
-                  >
-                    <Avatar name={teacher.name} url={teacher.avatarUrl} large={!expanded} />
-                  </Button>
-                )}
-                <div className="mison-teacher-copy">
-                  <CardTitle>
-                    {expanded ? (
-                      teacher.name.replace(/\s*老师$/, "")
-                    ) : (
+                    aria-label={`查看${teacherName(teacher.name)}档期`}
+                    aria-pressed={teacher.id === selectedId}
+                    data-book-teacher={teacher.id}
+                    onClick={() => onBook(teacher)}
+                  />
+                ) : null}
+                <CardHeader className="mison-teacher-main">
+                  {expanded ? (
+                    <Avatar name={teacher.name} url={teacher.avatarUrl} compact />
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      className={`mison-avatar-trigger rounded-full ${expanded ? "size-16" : "size-20"}`}
+                      size="icon"
+                      aria-label={`查看${teacherName(teacher.name)}档案`}
+                      onClick={() => onProfile(teacher)}
+                    >
+                      <Avatar name={teacher.name} url={teacher.avatarUrl} large={!expanded} />
+                    </Button>
+                  )}
+                  <div className="mison-teacher-copy">
+                    <CardTitle>
+                      {expanded ? (
+                        teacher.name.replace(/\s*老师$/, "")
+                      ) : (
+                        <Button
+                          variant="link"
+                          className="h-auto p-0"
+                          onClick={() => onProfile(teacher)}
+                        >
+                          {teacher.name.replace(/\s*老师$/, "")}
+                        </Button>
+                      )}
+                    </CardTitle>
+                    <div className="mison-tags">
+                      {teacher.labels.slice(0, 3).map((label) => (
+                        <Badge variant="secondary" key={label.id}>
+                          {label.name}
+                        </Badge>
+                      ))}
+                    </div>
+                    <small className="mison-next-available">
+                      {teacher.nextAvailable ? (
+                        <>
+                          最近可约：{dateLabel(teacher.nextAvailable.date)}{" "}
+                          {teacher.nextAvailable.time}
+                        </>
+                      ) : (
+                        "暂无可约时间"
+                      )}
+                    </small>
+                  </div>
+                  <CardAction>
+                    <Button
+                      variant="ghost"
+                      className="mison-star"
+                      size="icon-sm"
+                      aria-label={`${teacher.favorite ? "取消收藏" : "收藏"}${teacher.name}`}
+                      aria-pressed={teacher.favorite}
+                      aria-busy={favoriteBusy === teacher.id || undefined}
+                      aria-disabled={favoriteBusy === teacher.id || undefined}
+                      disabled={teacher.favoriteAvailable === false}
+                      onClick={() => {
+                        if (!favoriteBusy) onFavorite(teacher)
+                      }}
+                    >
+                      <Star
+                        data-icon="inline-start"
+                        fill={teacher.favorite ? "currentColor" : "none"}
+                      />
+                    </Button>
+                  </CardAction>
+                </CardHeader>
+                {!expanded ? (
+                  <CardFooter className="mison-card-footer">
+                    <div className="mison-actions">
                       <Button
                         variant="link"
-                        className="h-auto p-0"
-                        onClick={() => onProfile(teacher)}
+                        size="sm"
+                        data-book-teacher={teacher.id}
+                        onClick={() => onBook(teacher)}
                       >
-                        {teacher.name.replace(/\s*老师$/, "")}
+                        预约
                       </Button>
-                    )}
-                  </CardTitle>
-                  <div className="mison-tags">
-                    {teacher.labels.slice(0, 3).map((label) => (
-                      <Badge variant="secondary" key={label.id}>
-                        {label.name}
-                      </Badge>
-                    ))}
-                  </div>
-                  <small className="mison-next-available">
-                    {teacher.nextAvailable ? (
-                      <>
-                        最近可约：{dateLabel(teacher.nextAvailable.date)}{" "}
-                        {teacher.nextAvailable.time}
-                      </>
-                    ) : (
-                      "暂无可约时间"
-                    )}
-                  </small>
-                </div>
-                <CardAction>
-                  <Button
-                    variant="ghost"
-                    className="mison-star"
-                    size="icon-sm"
-                    aria-label={`${teacher.favorite ? "取消收藏" : "收藏"}${teacher.name}`}
-                    aria-pressed={teacher.favorite}
-                    disabled={favoriteBusy === teacher.id || teacher.favoriteAvailable === false}
-                    onClick={() => onFavorite(teacher)}
-                  >
-                    <Star
-                      data-icon="inline-start"
-                      fill={teacher.favorite ? "currentColor" : "none"}
-                    />
-                  </Button>
-                </CardAction>
-              </CardHeader>
-              {!expanded ? (
-                <CardFooter className="mison-card-footer">
-                  <div className="mison-actions">
-                    <Button
-                      variant="link"
-                      size="sm"
-                      data-book-teacher={teacher.id}
-                      onClick={() => onBook(teacher)}
-                    >
-                      预约
-                    </Button>
-                  </div>
-                </CardFooter>
-              ) : null}
-            </Card>
-          ))}
-        </div>
-        {nextCursor ? (
-          <div ref={sentinel} className="mison-load-more" role="status">
-            {loading ? "正在加载更多老师…" : "滚动继续查看老师"}
+                    </div>
+                  </CardFooter>
+                ) : null}
+              </Card>
+            ))}
           </div>
-        ) : null}
+          {nextCursor ? (
+            <div ref={sentinel} className="mison-load-more" role="status">
+              {loading ? "正在加载更多老师…" : "滚动继续查看老师"}
+            </div>
+          ) : null}
+          <div ref={tail} className="mison-teacher-tail" aria-hidden="true" />
+        </div>
+        <div ref={motionLayer} className="mison-teacher-motion" aria-hidden="true" inert />
       </div>
-      {!teachers.length ? (
+      {!teachers.length && !activeRemoval ? (
         <Empty
           title={loading ? "正在查找老师…" : nextCursor ? "继续查找匹配的老师" : "没有匹配的老师"}
         >

@@ -44,7 +44,7 @@ export function SchedulePanel({
   onChange,
   onPreview,
   onContinue,
-  onBookings,
+  onOpenCalendar,
   onReconcile,
 }: {
   teacher: Teacher
@@ -73,7 +73,7 @@ export function SchedulePanel({
   onChange(start: string): void
   onPreview(start: string): void
   onContinue(): void
-  onBookings(): void
+  onOpenCalendar(): void
   onReconcile(): void
 }) {
   const onlyAvailableId = useId()
@@ -213,7 +213,7 @@ export function SchedulePanel({
               <Button variant="outline" onClick={onContinue}>
                 继续预约
               </Button>
-              <Button onClick={onBookings}>查看我的预约</Button>
+              <Button onClick={onOpenCalendar}>查看我的预约</Button>
             </div>
           </Empty>
         </div>

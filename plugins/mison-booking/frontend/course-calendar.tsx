@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { CalendarDays, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react"
-import { Avatar, Button, Notice, Overlay } from "./ui"
-import { request } from "./api"
+import { Avatar, Button, Notice } from "./ui"
+import { BookingDetails } from "./booking-details"
 import {
   ContinuousMonthCalendar,
   monthWindow,
@@ -9,21 +9,17 @@ import {
   type CalendarPosition,
 } from "./calendar-views"
 import { fmtFull, parseDate, rangeDates, shiftMonth } from "./calendar-date"
-import { reloadBookingSource, useBookingSource } from "./booking-source"
-import type { Booking, PluginContext, Resource } from "./types"
+import { reloadBookingSource, updateBookingCourseware, useBookingSource } from "./booking-source"
+import type { Booking, PluginContext } from "./types"
 
 const labels = { upcoming: "已预约", completed: "已上课" }
 
 function Lesson({
   booking,
-  opening,
-  blocked,
   onOpen,
 }: {
   booking: Booking
-  opening: boolean
-  blocked: boolean
-  onOpen(booking: Booking): void
+  onOpen(booking: Booking, trigger: HTMLButtonElement): void
 }) {
   const status = booking.status === "completed" ? "completed" : "upcoming"
   const name = booking.teacher.name.replace(/\s*老师\s*$/, "").trim() || "未命名"
@@ -35,14 +31,11 @@ function Lesson({
       data-status={status}
       data-booking-key={booking.key}
       title={`${name} · ${booking.timeLabel} · ${title} · ${labels[status]}`}
-      aria-label={`查看课程PDF：${name}，${booking.timeLabel}，${title}，${labels[status]}`}
-      aria-busy={opening}
-      aria-disabled={blocked}
+      aria-label={`查看课程详情：${name}，${booking.timeLabel}，${title}，${labels[status]}`}
+      aria-haspopup="dialog"
       onClick={(event) => {
-        if (!blocked) {
-          event.currentTarget.focus({ preventScroll: true })
-          onOpen(booking)
-        }
+        event.currentTarget.focus({ preventScroll: true })
+        onOpen(booking, event.currentTarget)
       }}
     >
       <Avatar name={booking.teacher.name} url={booking.teacher.avatarUrl} compact />
@@ -62,7 +55,8 @@ export function CourseCalendar({
   active,
   upcomingCount,
   onBookings,
-  onResource,
+  onScheduleChanged,
+  onOperationUnresolved,
 }: {
   context: PluginContext
   bindingRevision: number
@@ -70,59 +64,16 @@ export function CourseCalendar({
   active: boolean
   upcomingCount: number | null
   onBookings(): void
-  onResource(resource: Resource): void
+  onScheduleChanged(): void
+  onOperationUnresolved(): void
 }) {
-  const [opening, setOpening] = useState<string | null>(null)
-  const [pdfError, setPdfError] = useState("")
-  const [materials, setMaterials] = useState<Resource[] | null>(null)
-  const pdfGeneration = useRef(0)
-  const pdfLock = useRef(false)
+  const [selection, setSelection] = useState<{
+    booking: Booking
+    trigger: HTMLButtonElement
+  } | null>(null)
   useEffect(() => {
-    if (!active) {
-      setOpening(null)
-      setPdfError("")
-      setMaterials(null)
-    }
-    return () => {
-      pdfGeneration.current++
-      pdfLock.current = false
-    }
-  }, [active, context])
-  async function openPdf(booking: Booking) {
-    if (pdfLock.current || !active) return
-    setPdfError("")
-    if (!booking.cid || booking.actions.materials?.allowed === false) {
-      setPdfError(booking.actions.materials?.reason || "该课程暂无可用的PDF资料。")
-      return
-    }
-    pdfLock.current = true
-    const generation = ++pdfGeneration.current
-    const current = () => generation === pdfGeneration.current && !context.signal.aborted
-    setOpening(booking.key)
-    try {
-      const result = await request<{ items: Resource[] }>(
-        context,
-        `bookings/${encodeURIComponent(booking.key)}/resources`,
-      )
-      if (!current()) return
-      const pdfs = result.items.filter((item) => item.mimeType === "application/pdf")
-      if (pdfs.length === 1) onResource(pdfs[0])
-      else if (pdfs.length > 1) setMaterials(pdfs)
-      else if (
-        result.items.length === 1 &&
-        ["instructions", "unavailable"].includes(result.items[0].action)
-      )
-        onResource(result.items[0])
-      else setPdfError("该课程暂无可预览的PDF。")
-    } catch (error) {
-      if (current()) setPdfError(`${(error as Error).message} 请点击课程卡片重试。`)
-    } finally {
-      if (current()) {
-        pdfLock.current = false
-        setOpening(null)
-      }
-    }
-  }
+    if (!active) setSelection(null)
+  }, [active])
   const [cursor, setCursor] = useState(serverDate)
   const [navigation, setNavigation] = useState(0)
   const [visibleMonth, setVisibleMonth] = useState(serverDate.slice(0, 7))
@@ -157,6 +108,12 @@ export function CourseCalendar({
     }
     return result
   }, [upcoming.items, completed.items])
+  const selectedBooking =
+    selection &&
+    (byDay
+      .get(selection.booking.startsAt?.slice(0, 10) ?? "")
+      ?.find((item) => item.key === selection.booking.key) ??
+      selection.booking)
   const onRange = useCallback(
     (from: string, to: string) =>
       setMonthRange((old) => (old.from === from && old.to === to ? old : { from, to })),
@@ -224,7 +181,6 @@ export function CourseCalendar({
         </div>
       </div>
       <div className="mison-calendar-feedback" aria-live="polite">
-        {pdfError ? <Notice error>{pdfError}</Notice> : null}
         {(
           [
             ["upcoming", upcoming],
@@ -258,9 +214,12 @@ export function CourseCalendar({
             <div
               key={date}
               data-cell-day={date}
+              role="group"
+              tabIndex={-1}
+              aria-label={fmtFull(date)}
               className={`mison-calendar-month-cell${parseDate(date).getDay() % 6 === 0 ? " mison-calendar-weekend" : ""}${date === serverDate ? " mison-calendar-today" : ""}`}
             >
-              <div className="mison-calendar-day" aria-label={fmtFull(date)}>
+              <div className="mison-calendar-day">
                 <span>
                   {date.endsWith("-01")
                     ? `${Number(date.slice(5, 7))}月1日`
@@ -272,9 +231,7 @@ export function CourseCalendar({
                   <Lesson
                     key={booking.key}
                     booking={booking}
-                    opening={opening === booking.key}
-                    blocked={opening !== null}
-                    onOpen={(booking) => void openPdf(booking)}
+                    onOpen={(booking, trigger) => setSelection({ booking, trigger })}
                   />
                 ))}
               </div>
@@ -282,20 +239,26 @@ export function CourseCalendar({
           ))
         }
       </ContinuousMonthCalendar>
-      {materials ? (
-        <Overlay title="选择课程PDF" onClose={() => setMaterials(null)}>
-          <div className="mison-account-form">
-            {materials.map((item, index) => (
-              <Button
-                key={`${item.id}-${index}`}
-                variant="outline"
-                onClick={() => onResource(item)}
-              >
-                {item.title}
-              </Button>
-            ))}
-          </div>
-        </Overlay>
+      {active && selection && selectedBooking ? (
+        <BookingDetails
+          booking={selectedBooking}
+          trigger={selection.trigger}
+          context={context}
+          bindingRevision={bindingRevision}
+          onClose={() => setSelection(null)}
+          onCancelled={() => {
+            setSelection((current) => (current === selection ? null : current))
+            onScheduleChanged()
+          }}
+          onCoursewareChanged={(updated, previousCoursewareId) => {
+            updateBookingCourseware(scope, updated, previousCoursewareId)
+            setSelection((current) =>
+              current?.booking.key === updated.key ? { ...current, booking: updated } : current,
+            )
+            onScheduleChanged()
+          }}
+          onOperationUnresolved={onOperationUnresolved}
+        />
       ) : null}
     </section>
   )

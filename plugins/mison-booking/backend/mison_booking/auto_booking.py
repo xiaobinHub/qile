@@ -14,7 +14,6 @@ from .upstream import Client
 
 STOP_ERRORS = {'RECONNECT_REQUIRED', 'CONTRACT_SELECTION_REQUIRED', 'NO_ACTIVE_CONTRACT',
                'COURSEWARE_REQUIRED', 'COURSEWARE_UNAVAILABLE', 'QUERY_TOO_LARGE', 'OWNER_REQUIRED', 'BINDING_CHANGED', 'AUTO_BOOKING_ACCOUNT_BUSY'}
-TEACHER_UNAVAILABLE_MESSAGE = '该老师由于个人原因暂时无法预约'
 
 
 def host(context, action, payload=None):
@@ -67,7 +66,7 @@ def save(context, body):
     new_ids = {teacher.get('id') for teacher in body['teachers'] if isinstance(teacher, dict)} - {teacher['id'] for teacher in current['teachers']} if isinstance(body.get('teachers'), list) else set()
     if new_ids:
         client = Client(context)
-        favorites = {read_api.identifier(row.get('tid')): row for row in read_api.rows(client.call('getTeacherCollect', {'userid': client.userid}).get('data'))}
+        favorites = read_api.favorite_teachers(client)
         if new_ids - set(favorites):
             read_api.invalid('只能从收藏列表添加目标老师。')
     return host(context, 'save', {key: body[key] for key in ('operationId', 'bindingRevision', 'expectedRevision')} | {'config': {key: body[key] for key in fields}})
@@ -442,10 +441,6 @@ def book_candidate(context, client, state, cursor):
     return checkpoint(context, state, cursor)
 
 
-def teacher_unavailable(error):
-    return error.code == 'UPSTREAM_REJECTED' and str(error).strip().rstrip('。！!') == TEACHER_UNAVAILABLE_MESSAGE
-
-
 def teacher_info(client, teacher_id, day):
     return client.call('onevoneGetTeacherInfo', {'tid': int(teacher_id), 'userid': client.userid, 'ddate': day}).get('data')
 
@@ -457,7 +452,7 @@ def get_snapshot(context, body):
         try:
             teacher_info(Client(context), teacher['id'], read_api.now().date().isoformat())
         except AuthError as error:
-            if teacher_unavailable(error):
+            if read_api.teacher_unavailable(error):
                 return {**result, 'teacher': {**teacher, 'bookingUnavailable': True}}
     return result
 
@@ -477,7 +472,7 @@ def capture(context, client, state, cursor):
             try:
                 window_days = client.call('onevoneGetDaysAvailable', {'tid': int(teacher['id']), 'userid': client.userid}).get('data')
             except AuthError as error:
-                if not teacher_unavailable(error):
+                if not read_api.teacher_unavailable(error):
                     raise
                 window_days, booking_unavailable = [], True
             if not isinstance(window_days, list) or len(window_days) > 60 or not all(type(value) is int and value in (0, 1) for value in window_days):
@@ -506,7 +501,7 @@ def capture(context, client, state, cursor):
                     days.append({'date': day, 'state': 'ready', 'slots': visible_slots(day_slots(client, teacher['id'], day))})
                 snapshot['dayIndex'] += 1
         except AuthError as error:
-            if not teacher_unavailable(error):
+            if not read_api.teacher_unavailable(error):
                 raise
             booking_unavailable = True
             days = []
