@@ -142,7 +142,7 @@ export type TeacherProfile = Teacher & { introVideo: Resource | null }
 export type Category = { id: string; name: string; children: Category[] }
 export type Operation = {
   operationId: string
-  kind?: "book" | "preview" | "cancel" | "change-draft" | "change-courseware" | "favorite"
+  kind?: "book" | "preview" | "cancel" | "change-draft" | "change-courseware" | "favorite" | "adjust-order"
   state:
     | "prepared"
     | "dispatching"

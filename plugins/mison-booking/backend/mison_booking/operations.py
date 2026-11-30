@@ -55,6 +55,8 @@ def pdf(url,title='课件预览'):
 
 def output(client,op):
     result=deepcopy(op.get('result') or {})
+    if op['kind'] == 'adjust-order':
+        result['bookingKeys'] = [item['bookingKey'] for item in op['canonicalRequest']['request']['items']]
     if result.get('_pdfUrl'):
         try: result['resource']=pdf(result['_pdfUrl'],result.get('_pdfTitle') or '课件预览')
         except AuthError:
@@ -352,6 +354,68 @@ def changeable_booking(client, key, snapshot_version):
     reserved = {course_id for item in upcoming
                 for course_id in course_sync.courseware_ids(item.get('courseware_id'))}
     return booking, row, reserved
+
+
+def order_selection(client, versions):
+    contract = read_api.contracts(client)
+    current = {}
+    for row in live_rows(client):
+        booking = read_api.booking(client, contract, 'upcoming', row)
+        if booking['key'] in versions:
+            current[booking['key']] = booking
+    for key, version in versions.items():
+        booking = current.get(key)
+        if booking is None or booking['snapshotVersion'] != version:
+            raise AuthError('REVISION_CONFLICT', '所选预约已更新，请刷新后重新勾选。')
+        action = booking['actions']['adjustOrder']
+        if not action['allowed']:
+            raise AuthError('ACTION_UNAVAILABLE', action['reason'])
+    return sorted(current.values(), key=lambda booking: booking['startsAt'])
+
+
+def adjust_order(client, body):
+    if set(body) != {'operationId', 'bindingRevision', 'items'}:
+        read_api.invalid()
+    items = body['items']
+    if not isinstance(items, list) or not 1 <= len(items) <= 50:
+        read_api.invalid('请选择 1 至 50 笔预约。')
+    versions = {}
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {'bookingKey', 'snapshotVersion'}:
+            read_api.invalid('预约选项不正确。')
+        key, version = item['bookingKey'], item['snapshotVersion']
+        if not all(isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value) for value in (key, version)):
+            read_api.invalid('预约选项不正确。')
+        if key in versions:
+            read_api.invalid('同一笔预约只能选择一次。')
+        versions[key] = version
+
+    body = {**body, 'items': sorted(items, key=lambda item: item['bookingKey'])}
+    previous = replay(client, body)
+    if previous:
+        return previous
+    drafts.binding(client, body['bindingRevision'])
+    bookings = order_selection(client, versions)
+    baseline = {'bookings': [
+        {'cid': booking['cid'], 'startsAt': booking['startsAt'], 'coursewareId': booking['courseware']['id']}
+        for booking in bookings
+    ]}
+    op = begin(client, 'adjust-order', body, {}, baseline)
+    try:
+        # Recheck after acquiring the account lease, since another write may have completed.
+        bookings = order_selection(client, versions)
+    except AuthError as error:
+        return output(client, finish(client, op, 'failed', str(error), errorCode=error.code))
+
+    op = advance(client, op, 'mark-dispatch', stage='course_sort_sent')
+    try:
+        client.mutate('courseSort', {'cid': ','.join(booking['cid'] for booking in bookings)})
+    except AuthError as error:
+        if error.code in ('UPSTREAM_REJECTED', 'RECONNECT_REQUIRED', 'UPSTREAM_RATE_LIMITED'):
+            return output(client, finish(client, op, 'failed', str(error), errorCode=error.code))
+        # An unchanged ordering can also be a successful sort. A later read cannot prove dispatch.
+        return output(client, finish(client, op, 'uncertain', '排序结果待核对，请在美森 App 确认课件顺序。'))
+    return output(client, finish(client, op, 'succeeded', '课程已排序。'))
 
 
 def booked_courseware_choices(client, key, params):

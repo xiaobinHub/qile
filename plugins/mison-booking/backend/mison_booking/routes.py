@@ -74,6 +74,8 @@ def handle(context, path, method, body):
     match = re.fullmatch(r'courseware/([1-9][0-9]{0,17})/preview', path)
     if match and method == 'POST': return success(operations.preview(client, match[1], body))
     if path == 'bookings' and method == 'POST': return success(operations.book(client, body))
+    if path == 'bookings/adjust-order' and method == 'POST':
+        return success(operations.adjust_order(client, body))
     match = re.fullmatch(r'operations/([a-f0-9-]{36})/acknowledge', path)
     if match and method == 'POST': return success(operations.acknowledge(client, match[1], body))
     match = re.fullmatch(r'operations/([a-f0-9-]{36})', path)
@@ -130,6 +132,7 @@ def _bootstrap(context):
     if connection['status'] == 'connected' and 'plugin.external-operations' in context.get('capabilities', []):
         from .auth import bridge
         unresolved = bridge(context, 'operation.list', {})['operations']
+    native_features = ('book', 'multiLesson', 'preview', 'changeCourseware', 'adjustOrder')
     return {
         "connection": connection,
         "timezone": "Asia/Shanghai",
@@ -137,9 +140,9 @@ def _bootstrap(context):
         "upcomingCount": count,
         "readError": read_error,
         "bookingLimits": {"maxContiguousLessons": 38},
-        "features": {key: {"mode": "native" if key in ("book", "multiLesson", "preview", "changeCourseware") else "unavailable", "reason": None if key in ("book", "multiLesson", "preview", "changeCourseware") else "请在美森App继续。"}
-                     for key in ("book", "multiLesson", "preview", "changeCourseware", "adjustOrder",
-                                 "classroom", "replay", "prestudy", "homework")},
+        "features": {key: {"mode": "native" if key in native_features else "unavailable",
+                           "reason": None if key in native_features else "请在美森App继续。"}
+                     for key in (*native_features, "classroom", "replay", "prestudy", "homework")},
         "unresolvedOperations": [{"operationId": item['operationId'], "kind": item['kind'], "state": item['state'],
                                   "stageVersion": item['stageVersion'], "message": "上次操作待核对，请勿重复提交。", "result": None}
                                  for item in unresolved],

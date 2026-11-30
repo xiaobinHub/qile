@@ -231,30 +231,36 @@ async function exerciseMisonTouch({ page, browserContext, origin, entryUrl, out,
     await scrolls(picker.locator("section[aria-label='选择课件']"), "courseware choices")
     await picker.getByRole("button", { name: "取消", exact: true }).click()
     await page.getByRole("tab", { name: "课程日历", exact: true }).click()
-    await page.getByRole("button", { name: /我的预约/ }).click()
+    const calendar = page.getByRole("region", { name: "课程日历", exact: true })
+    await calendar.getByRole("button", { name: "已取消", exact: true }).click()
     const bookings = page.getByRole("dialog", {
-      name: "我的预约",
+      name: "已取消",
       exact: true,
       includeHidden: true,
     })
     await bookings.locator(".mison-booking-card").first().waitFor()
-    const tabs = await bookings.getByRole("tablist").boundingBox()
-    const list = bookings.locator(".mison-booking-list")
-    await scrolls(list, "bookings drawer")
-    assert.ok(Math.abs((await bookings.getByRole("tablist").boundingBox()).y - tabs.y) < 1)
-    await list.evaluate((element) => (element.scrollTop = 0))
-    await bookings.getByRole("button", { name: "课程资料", exact: true }).first().click()
+    const historyHeader = bookings.locator(".mison-overlay-header")
+    const headerBefore = await historyHeader.boundingBox()
+    await scrolls(bookings.getByRole("region", { name: "已取消课程" }), "cancelled bookings drawer")
+    assert.ok(Math.abs((await historyHeader.boundingBox()).y - headerBefore.y) < 1)
+    await bookings.getByRole("button", { name: "关闭已取消", exact: true }).click()
+    await bookings.waitFor({ state: "hidden" })
+    const calendarScroll = calendar.locator(".mison-calendar-month-scroll")
+    await calendar.locator('[data-booking-key="touch-booking-upcoming-0"]').click()
+    const details = page.getByRole("dialog", { name: "课程详情", exact: true })
+    const viewPdf = details.getByRole("button", { name: "查看课件", exact: true })
+    await viewPdf.click()
     const pdf = page.getByRole("dialog", { name: "触控课件", exact: true })
     await pdf.getByText("共 8 页", { exact: true }).waitFor()
     await pdf.locator('[data-pdf-page="1"][data-rendered="true"]').waitFor()
     assert.equal(await pdf.locator("iframe").count(), 0)
     const pdfScroll = pdf.locator(".pdf-preview-scroll")
-    const listTop = await list.evaluate((element) => element.scrollTop)
+    const calendarTop = await calendarScroll.evaluate((element) => element.scrollTop)
     await scrolls(pdfScroll, "PDF pages")
     assert.equal(
-      await list.evaluate((element) => element.scrollTop),
-      listTop,
-      "PDF doesn't scroll underlying sheet",
+      await calendarScroll.evaluate((element) => element.scrollTop),
+      calendarTop,
+      "PDF keeps the calendar's scroll position",
     )
     await pdf.locator(".mison-overlay-header").getByText("共 8 页", { exact: true }).waitFor()
     assert.equal(await pdf.locator(".pdf-preview-tools").count(), 0)
@@ -273,6 +279,15 @@ async function exerciseMisonTouch({ page, browserContext, origin, entryUrl, out,
     )
     await download.delete()
     await page.setViewportSize({ width: 820, height: 1180 })
+    // Wait for the dialog to finish resizing before choosing native touch coordinates.
+    await page.waitForFunction((element) => {
+      const { left, right, top, bottom } = element.getBoundingClientRect()
+      const dialog = element.closest('[role="dialog"]')
+      return (
+        left >= 0 && right <= innerWidth && top >= 0 && bottom <= innerHeight &&
+        !dialog.getAnimations().some((animation) => animation.playState === "running")
+      )
+    }, await pdfScroll.elementHandle())
     await pdf.locator('[data-pdf-page="1"][data-rendered="true"]').waitFor()
     await scrolls(pdfScroll, "PDF portrait after rotation")
     await pdfScroll.evaluate((element) => (element.scrollTop = element.scrollHeight))
@@ -284,8 +299,7 @@ async function exerciseMisonTouch({ page, browserContext, origin, entryUrl, out,
     await screenshot("pdf-last-page")
     await pdf.getByRole("button", { name: "关闭触控课件", exact: true }).click()
     await pdf.waitFor({ state: "hidden" })
-    assert.equal(await bookings.isVisible(), true)
-    await scrolls(list, "bookings after closing PDF")
+    assert.equal(await details.isVisible(), true)
     // The first direct CDN response is invalid; retry loads the fixture again.
     let invalidPdf = true
     await page.route("https://file.mison.cn/fixtures/touch-courseware.pdf", async (route) => {
@@ -309,14 +323,13 @@ async function exerciseMisonTouch({ page, browserContext, origin, entryUrl, out,
         body: "invalid PDF",
       })
     })
-    await list.evaluate((element) => (element.scrollTop = 0))
-    await bookings.getByRole("button", { name: "课程资料", exact: true }).first().click()
+    await viewPdf.click()
     await pdf.getByRole("alert").waitFor()
     await pdf.getByRole("button", { name: "重试", exact: true }).click()
     await pdf.locator('[data-pdf-page="1"][data-rendered="true"]').waitFor()
     await pdf.getByRole("button", { name: "关闭触控课件", exact: true }).click()
-    await bookings.getByRole("button", { name: "关闭我的预约", exact: true }).click()
-    await bookings.waitFor({ state: "hidden" })
+    await details.getByRole("button", { name: "关闭课程详情", exact: true }).click()
+    await details.waitFor({ state: "hidden" })
     assert.equal(await page.locator(".pdf-preview").count(), 0)
     await page.waitForFunction(() => !document.body.hasAttribute("data-scroll-locked"))
     const retainedPage = await page.locator(".plugin-page").elementHandle()

@@ -231,6 +231,8 @@ async function main() {
           )
         if (calendarFixture && /^bookings\/[^/]+\/cancel$/.test(relative))
           return json(calendarFixture.cancel(relative, options))
+        if (calendarFixture && relative === "bookings/adjust-order")
+          return json(await calendarFixture.order(options))
         if (calendarFixture && /^bookings\/[^/]+\/courseware(?:\?|$)/.test(relative))
           return json(await calendarFixture.courseware(relative, options))
         if (calendarFixture && relative.startsWith("operations/")) {
@@ -341,7 +343,7 @@ async function main() {
             const status = new URLSearchParams(relative.split("?")[1] || "").get("status")
             const count = items.length ? 60 : 0
             response.data.items = Array.from({ length: count }, (_, index) => {
-              const offset = status === "upcoming" ? index : 400 - index
+              const offset = status === "upcoming" ? index : (status === "cancelled" ? 120 : 400) - index
               const day = 1 + Math.floor(offset / 2)
               const month = 9 + Math.floor((day - 1) / 28)
               const dayOfMonth = ((day - 1) % 28) + 1
@@ -412,8 +414,11 @@ async function main() {
             },
           ]
         if (restoredPending && relative === `operations/${restoredPending}`) restoredPending = null
-        if (relative === "bootstrap" && calendarFixture)
+        if (relative === "bootstrap" && calendarFixture) {
           response.data.upcomingCount = calendarFixture.upcomingCount
+          response.data.features.adjustOrder = { mode: "native", reason: null }
+          response.data.unresolvedOperations = calendarFixture.unresolvedOrders
+        }
         if (relative === "bootstrap" && !misonLoggedIn)
           response.data.connection = {
             ...response.data.connection,
@@ -531,7 +536,7 @@ async function main() {
       const tab = page.getByRole("tab", { name: "课程日历", exact: true })
       assert.equal(await tab.getAttribute("aria-selected"), "true")
       assert.equal(await tab.evaluate((element) => document.activeElement === element), true)
-      assert.equal(await page.getByRole("dialog", { name: "我的预约", exact: true }).count(), 0)
+      assert.equal(await page.getByRole("dialog", { name: "已取消", exact: true }).count(), 0)
       return calendar
     }
     const screenshot = (name) =>
@@ -589,7 +594,7 @@ async function main() {
         throw error
       })
     assert.equal(await page.locator(".mison-header").count(), 0)
-    assert.equal(await page.getByRole("button", { name: "我的预约" }).count(), 0)
+    assert.equal(await page.getByRole("button", { name: "已取消", exact: true }).count(), 0)
     assert.equal(await page.locator(".mison-teacher-card").count(), 0)
     const loginForm = page.getByRole("form", { name: "美森账号登录" })
     if (development) {
@@ -1460,50 +1465,22 @@ async function main() {
     assert.ok(Math.abs((await viewportPanel()).height - galleryPanel.height) < 2)
     assert.equal(bookingCalls, 1)
     const bookingCalendar = await openBookedCalendar()
-    await bookingCalendar.getByRole("button", { name: /^我的预约/ }).click()
-    await page.locator(".mison-booking-card").first().waitFor()
-    const bookingsSheet = page.getByRole("dialog", { name: "我的预约" })
+    await bookingCalendar.getByRole("button", { name: "已取消", exact: true }).click()
+    const bookingsSheet = page.getByRole("dialog", { name: "已取消", exact: true })
+    await bookingsSheet.locator(".mison-booking-card").first().waitFor()
+    assert.equal(await bookingsSheet.getByRole("tablist").count(), 0)
     assert.equal(await bookingsSheet.getByText("关闭后保留当前约课选择").count(), 0)
     assert.equal(await bookingsSheet.getByRole("button", { name: "继续约课" }).count(), 0)
     assert.equal(await bookingsSheet.getByRole("button", { name: "去上课" }).count(), 0)
     assert.equal(await bookingsSheet.locator(".mison-booking-date").count(), 0)
     await bookingsSheet
-      .getByText(/11月4日/)
+      .getByText(/10月28日/)
       .first()
       .waitFor()
-    const bookingActions = bookingsSheet.locator(".mison-booking-toolbar .mison-actions button")
-    assert.equal(await bookingActions.nth(0).getAttribute("aria-label"), "预约日期筛选")
-    assert.equal(await bookingActions.nth(1).getAttribute("aria-label"), "刷新预约")
-    const bookingTabs = await bookingsSheet.getByRole("tablist", { name: "预约状态" }).boundingBox()
-    await bookingsSheet.locator(".mison-booking-list").evaluate((element) => {
-      element.scrollTop = element.scrollHeight
-    })
-    const bookingTabsAfter = await bookingsSheet
-      .getByRole("tablist", { name: "预约状态" })
-      .boundingBox()
-    assert.ok(
-      Math.abs(bookingTabsAfter.y - bookingTabs.y) < 1,
-      "booking tabs stay fixed while the list scrolls",
-    )
     assert.equal(await bookingsSheet.getAttribute("data-slot"), "sheet-content")
-    await bookingsSheet.getByRole("button", { name: "预约日期筛选" }).click()
-    await page.locator(".shared-calendar").waitFor()
-    await page
-      .locator(".shared-calendar")
-      .getByRole("button", { name: /年.*月.*日/ })
-      .first()
-      .click()
-    await page.waitForFunction(() => !document.querySelector(".shared-calendar"))
-    assert.equal(await bookingsSheet.isVisible(), true, "nested calendar leaves sheet open")
-    assert.equal(
-      await bookingsSheet
-        .getByRole("button", { name: "预约日期筛选" })
-        .evaluate((el) => el === document.activeElement),
-      true,
-    )
-    await bookingsSheet.getByRole("button", { name: "预约日期筛选" }).click()
-    await page.locator('.shared-calendar [aria-selected="true"] button').click()
-    await page.waitForFunction(() => !document.querySelector(".shared-calendar"))
+    for (const name of ["预约日期筛选", "刷新预约", "加载更多课程"]) {
+      assert.equal(await bookingsSheet.getByRole("button", { name, exact: true }).count(), 0)
+    }
     await screenshot("04-bookings")
     const axe = await new AxeBuilder({ page })
       .include('.mison-overlay[data-state="open"]')
@@ -1513,16 +1490,12 @@ async function main() {
       axe.violations.map((v) => ({ id: v.id, nodes: v.nodes.length })),
       [],
     )
-    await page.getByRole("tab", { name: "已上课" }).click()
-    const completedCard = bookingsSheet.locator(".mison-booking-card").filter({ hasText: "已上课" })
-    await completedCard.waitFor()
-    assert.equal(await completedCard.getByRole("button", { name: "课程资料" }).count(), 1)
-    assert.equal(await bookingsSheet.getByRole("button", { name: "观看课程" }).count(), 0)
-    assert.equal(await bookingsSheet.getByRole("button", { name: "课后作业" }).count(), 0)
+    assert.equal(await bookingsSheet.getByRole("button", { name: "课程资料" }).count(), 0)
     assert.equal(await bookingsSheet.getByRole("button", { name: "取消预约" }).count(), 0)
     assert.equal(await bookingsSheet.getByRole("button", { name: "去上课" }).count(), 0)
     await page.keyboard.press("Escape")
     await bookingsSheet.waitFor({ state: "hidden" })
+    await bookingCalendar.getByRole("button", { name: "已取消", exact: true }).and(page.locator(":focus")).waitFor()
     await page.getByRole("tab", { name: "教师与约课", exact: true }).click()
     if (await page.locator(".mison-stage").count())
       await page.getByRole("button", { name: "收起约课区", exact: true }).click()
@@ -1678,8 +1651,11 @@ async function main() {
     await page.locator('[data-view="plugin:mison-booking"]').click()
     await ready()
     await page.getByRole("button", { name: "核对上次操作", exact: true }).click()
-    await page.getByRole("dialog", { name: "我的预约" }).waitFor()
+    const restoredCalendar = page.getByRole("region", { name: "课程日历", exact: true })
+    await restoredCalendar.locator(`[data-booking-key="new-${lastBookingOperationId}-0"]`).waitFor()
     assert.equal(bookingCalls, 1, "restoring an operation only reads its receipt")
+    await restoredCalendar.getByRole("button", { name: "已取消", exact: true }).click()
+    await page.getByRole("dialog", { name: "已取消", exact: true }).waitFor()
     await page.evaluate(() => document.querySelector('[data-view="settings"]').click())
     await page.waitForFunction(
       () =>
@@ -1759,9 +1735,9 @@ async function main() {
             "write timeout no resend",
             "booking success opens the course calendar",
             "reload restores unresolved booking without another POST",
-            "bookings tabs",
+            "cancelled booking history",
             "shared shadcn primitives and scoped host styles",
-            "nested calendar in sheet and restored opener focus",
+            "cancelled history restores opener focus",
             "plugin disposal removes portals and scroll lock",
             "profile and keyboard focus",
             "axe drawer",

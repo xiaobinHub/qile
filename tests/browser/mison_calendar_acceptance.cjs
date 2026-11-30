@@ -6,12 +6,16 @@ exports.createCalendarFixture = function () {
   let mode = "normal"
   let resourceMode = "normal"
   let changeMode = "normal"
+  let orderMode = "normal"
   let currentCategoryId = "starter"
   const calls = []
   const resourceCalls = []
   const cancellations = []
   const reconciliations = []
   const changes = []
+  const orders = []
+  const orderChecks = []
+  const pendingOrders = new Map()
   const coursewarePages = []
   const pendingChanges = new Map()
   const staleBookings = new Map()
@@ -45,6 +49,10 @@ exports.createCalendarFixture = function () {
         reason: key === "calendar-1" ? "临近上课，请在美森App确认取消规则。" : null,
       },
       changeCourseware: { allowed: status === "upcoming" && key !== "grouped", reason: null },
+      adjustOrder: {
+        allowed: status === "upcoming" && key !== "overlap",
+        reason: key === "overlap" ? "预约课件信息不完整。" : null,
+      },
     },
   })
   const records = Array.from({ length: 65 }, (_, i) =>
@@ -59,6 +67,9 @@ exports.createCalendarFixture = function () {
   records.push(lesson("completed-previous-month", "2026-10-31", "23:30", "completed"))
   records.push(lesson("overlap", "2026-11-04", "10:10"))
   records.push(lesson("cancelled-hidden", "2026-11-04", "13:00", "cancelled"))
+  for (let day = 1; day <= 25; day++) {
+    records.push(lesson(`cancelled-october-${day}`, `2026-10-${String(day).padStart(2, "0")}`, "13:00", "cancelled"))
+  }
   records.push({
     ...lesson("grouped", "2026-11-18", "19:00"),
     timeLabel: "19:00–19:55",
@@ -86,9 +97,52 @@ exports.createCalendarFixture = function () {
     cancellations,
     reconciliations,
     changes,
+    orders,
+    orderChecks,
     coursewarePages,
     setChangeMode(value) {
       changeMode = value
+    },
+    setOrderMode(value) {
+      orderMode = value
+    },
+    get unresolvedOrders() {
+      return Array.from(pendingOrders.values(), (result) => result.data)
+    },
+    async order({ method, body }) {
+      assert.equal(method, "POST")
+      assert.equal(body.bindingRevision, 1)
+      const chosen = body.items.map(({ bookingKey, snapshotVersion }) => {
+        const booking = records.find((item) => item.key === bookingKey)
+        assert.equal(booking.status, "upcoming")
+        assert.equal(booking.actions.adjustOrder.allowed, true)
+        assert.equal(booking.snapshotVersion, snapshotVersion)
+        return booking
+      })
+      assert.deepEqual(chosen.map((booking) => booking.startsAt), chosen.map((booking) => booking.startsAt).sort())
+      orders.push(body)
+      const uncertain = orderMode === "uncertain"
+      await new Promise((resolve) => setTimeout(resolve, 140))
+      const receipt = {
+        ok: true,
+        data: {
+          operationId: body.operationId,
+          kind: "adjust-order",
+          state: uncertain ? "uncertain" : "succeeded",
+          message: uncertain ? "模拟排序结果待核对" : "课程已排序。",
+          stageVersion: 1,
+          result: { bookingKeys: chosen.map((booking) => booking.key) },
+        },
+      }
+      if (uncertain) pendingOrders.set(body.operationId, receipt)
+      else {
+        const assignments = chosen.map((booking) => booking.courseware).reverse()
+        chosen.forEach((booking, index) => {
+          booking.courseware = assignments[index]
+          booking.snapshotVersion = String(Number(booking.snapshotVersion) + 1)
+        })
+      }
+      return receipt
     },
     setCurrentCategoryId(value) {
       currentCategoryId = value
@@ -194,6 +248,10 @@ exports.createCalendarFixture = function () {
     },
     reconcile(relative) {
       const operationId = relative.split("/")[1]
+      if (pendingOrders.has(operationId)) {
+        orderChecks.push(operationId)
+        return pendingOrders.get(operationId)
+      }
       const change = pendingChanges.get(operationId)
       if (change) {
         pendingChanges.delete(operationId)
@@ -284,6 +342,10 @@ exports.createCalendarFixture = function () {
           ? []
           : records
               .filter((item) => item.status === status)
+              .filter((item) =>
+                captured !== "order-small" || status !== "upcoming" ||
+                [records[1].key, records[2].key, records[3].key, "overlap"].includes(item.key),
+              )
               .sort((left, right) =>
                 status === "upcoming"
                   ? left.startsAt.localeCompare(right.startsAt)
@@ -294,14 +356,15 @@ exports.createCalendarFixture = function () {
                   ? { ...item, courseware: { ...item.courseware, title: "过期响应" } }
                   : (staleBookings.get(item.key) ?? item),
               )
+      const pageSize = status === "cancelled" ? 24 : 100
       return {
         ok: true,
         data: {
           status,
           page,
-          pageSize: 100,
-          complete: true,
-          items,
+          pageSize,
+          complete: status !== "cancelled" || page * pageSize >= items.length,
+          items: status === "cancelled" ? items.slice((page - 1) * pageSize, page * pageSize) : items,
         },
       }
     },
@@ -357,13 +420,37 @@ exports.exerciseCalendar = async function ({ page, out, fixture }) {
     ["completed:1", "upcoming:1"],
     "calendar loads one page of each visible status",
   )
-  const sharedCalls = fixture.calls.length
-  await page.getByRole("button", { name: /我的预约/ }).click()
-  const sharedDrawer = page.getByRole("dialog", { name: "我的预约", exact: true })
-  await sharedDrawer.locator(".mison-booking-card").first().waitFor()
-  await sharedDrawer.getByRole("button", { name: "关闭我的预约", exact: true }).click()
-  await sharedDrawer.waitFor({ state: "hidden" })
-  assert.equal(fixture.calls.length, sharedCalls, "the bookings drawer reuses the calendar pages")
+  const cancelledButton = calendar.getByRole("button", { name: "已取消", exact: true })
+  const cancelledDrawer = page.getByRole("dialog", { name: "已取消", exact: true })
+  const closeCancelled = async () => {
+    await cancelledDrawer.getByRole("button", { name: "关闭已取消", exact: true }).click()
+    await cancelledDrawer.waitFor({ state: "hidden" })
+    await cancelledButton.and(page.locator(":focus")).waitFor()
+  }
+  const readsBeforeHistory = fixture.calls.length
+  await cancelledButton.click()
+  await cancelledDrawer.getByText("Power up 课程 cancelled-hidden", { exact: true }).waitFor()
+  const cancelledList = cancelledDrawer.getByRole("region", { name: "已取消课程", exact: true })
+  const cancelledCards = cancelledList.locator(".mison-booking-card")
+  assert.equal(await cancelledCards.count(), 20)
+  assert.equal(await cancelledDrawer.getByRole("tablist").count(), 0)
+  for (const name of ["预约日期筛选", "刷新预约", "加载更多课程"]) {
+    assert.equal(await cancelledDrawer.getByRole("button", { name, exact: true }).count(), 0)
+  }
+  const historyReads = () => fixture.calls.slice(readsBeforeHistory).map((call) => `${call.status}:${call.page}`)
+  const reachHistoryEnd = () => cancelledList.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+    return el.scrollTop
+  })
+  assert.deepEqual(historyReads(), ["cancelled:1"])
+  const listPosition = await reachHistoryEnd()
+  await cancelledCards.nth(23).waitFor()
+  assert.deepEqual(historyReads(), ["cancelled:1"], "scrolling first reveals cached records")
+  assert.ok(Math.abs((await cancelledList.evaluate((el) => el.scrollTop)) - listPosition) < 3)
+  await reachHistoryEnd()
+  await cancelledCards.nth(25).waitFor()
+  assert.deepEqual(historyReads(), ["cancelled:1", "cancelled:2"], "scrolling past the cache loads one more page")
+  await closeCancelled()
   await mixed.locator('[data-booking-key="calendar-0"]').scrollIntoViewIfNeeded()
   await mixed.locator('[data-booking-key="calendar-0"] img').waitFor()
   await screenshot("calendar-month-desktop")
@@ -642,13 +729,14 @@ exports.exerciseCalendar = async function ({ page, out, fixture }) {
   await grouped.waitFor({ state: "detached" })
   await ready()
   await focused(groupDay)
-  const bookingsButton = calendar.getByRole("button", { name: /^我的预约/ })
-  await bookingsButton.getByText("66", { exact: true }).waitFor()
+  await frame()
   assert.equal(fixture.cancellations.length, 1)
   assert.deepEqual(fixture.reconciliations, [fixture.cancellations[0].operationId])
   assert.equal(await calendar.locator("h2").innerText(), groupMonth)
+  const restoredGroupDayTop = await groupDay.evaluate((el) => el.getBoundingClientRect().top)
   assert.ok(
-    Math.abs((await groupDay.evaluate((el) => el.getBoundingClientRect().top)) - groupDayTop) < 3,
+    Math.abs(restoredGroupDayTop - groupDayTop) < 3,
+    `Cancellation keeps the calendar day in place (${groupDayTop} → ${restoredGroupDayTop})`,
   )
 
   await upcoming.click()
@@ -657,11 +745,14 @@ exports.exerciseCalendar = async function ({ page, out, fixture }) {
   await upcoming.waitFor({ state: "detached" })
   await ready()
   await focused(mixed)
-  await bookingsButton.getByText("65", { exact: true }).waitFor()
   assert.deepEqual(
     fixture.cancellations.map((call) => call.key),
     ["grouped", "calendar-0"],
   )
+  await cancelledButton.click()
+  await cancelledDrawer.getByText("Power up 课程 grouped", { exact: true }).waitFor()
+  await cancelledDrawer.getByText(/^PU027 U3 Food shopping/).waitFor()
+  await closeCancelled()
 
   await calendar.getByRole("button", { name: "今天", exact: true }).click()
   await calendar.getByRole("button", { name: "下个月", exact: true }).click()
@@ -768,4 +859,70 @@ exports.exerciseCalendar = async function ({ page, out, fixture }) {
     axe.violations.map((v) => v.id),
     [],
   )
+  await exerciseBookingOrder({ page, fixture, calendar, ready, screenshot })
+}
+
+async function exerciseBookingOrder({ page, fixture, calendar, ready, screenshot }) {
+  const order = calendar.getByRole("button", { name: "排序", exact: true })
+  const refresh = calendar.getByRole("button", { name: "刷新课程", exact: true })
+  const dialog = page.getByRole("dialog", { name: "课程排序", exact: true })
+  const submit = dialog.getByRole("button", { name: "一键排序", exact: true })
+  const exit = dialog.getByRole("button", { name: "退出排序", exact: true })
+  const first = dialog.getByRole("checkbox", { name: /^Power up 课程 calendar-1/ })
+  const second = dialog.getByRole("checkbox", { name: /^测试新课件 B/ })
+  const laterBooking = `calendar-${2}`
+  const count = (number) => dialog.getByText(`已选 ${number} 节`, { exact: true }).waitFor()
+  const close = async () => {
+    await exit.click()
+    await dialog.waitFor({ state: "hidden" })
+    await order.and(page.locator(":focus")).waitFor()
+  }
+
+  fixture.setMode("order-small")
+  await page.setViewportSize({ width: 1060, height: 891 })
+  await refresh.click()
+  await ready()
+  const orderBox = await order.boundingBox()
+  const refreshBox = await refresh.boundingBox()
+  assert.ok(orderBox.x + orderBox.width <= refreshBox.x)
+  await order.click()
+  await count(0)
+  assert.equal(await submit.isDisabled(), true)
+  assert.equal(await dialog.getByRole("checkbox", { name: /^Power up 课程 overlap/ }).isDisabled(), true)
+  const all = dialog.getByRole("checkbox", { name: "全选", exact: true })
+  await all.check()
+  await count(3)
+  await close()
+  assert.equal(fixture.orders.length, 0)
+
+  await order.click()
+  await count(0)
+  await second.check()
+  await first.check()
+  await count(2)
+  await screenshot("calendar-order-desktop")
+  await submit.dblclick()
+  await dialog.waitFor({ state: "hidden" })
+  assert.equal(fixture.orders.length, 1, "a double click sends one sorting request")
+  assert.deepEqual(fixture.orders[0].items.map(({ bookingKey }) => bookingKey), ["calendar-1", laterBooking])
+  await calendar.locator('[data-booking-key="calendar-1"]').getByText("测试新课件 B", { exact: true }).waitFor()
+  await calendar.locator(`[data-booking-key="${laterBooking}"]`).getByText(/^Power up 课程 calendar-1$/).waitFor()
+  await calendar.locator('[data-booking-key="calendar-3"]').getByText(/^Power up 课程 calendar-3$/).waitFor()
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  fixture.setOrderMode("uncertain")
+  await order.click()
+  await first.check()
+  const box = await dialog.boundingBox()
+  assert.ok(box.x >= 0 && box.x + box.width <= 390 && box.y + box.height <= 845)
+  await screenshot("calendar-order-mobile")
+  await submit.click()
+  await dialog.getByText("模拟排序结果待核对", { exact: true }).waitFor()
+  assert.equal(await submit.isDisabled(), true)
+  await dialog.getByRole("button", { name: "核对排序结果", exact: true }).click()
+  await dialog.getByText("模拟排序结果待核对", { exact: true }).waitFor()
+  await close()
+  await page.getByText(/上次课程排序结果待核对/).waitFor()
+  assert.deepEqual(fixture.orderChecks, [fixture.orders[1].operationId])
+  assert.equal(fixture.orders.length, 2, "checking an uncertain sort does not resend it")
 }

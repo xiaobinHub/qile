@@ -258,10 +258,10 @@ def booking(client, contract, status, row):
               'name': text(row.get('teachername'), 100) or '老师', 'avatarUrl': row.get('headerUrl') if isinstance(row.get('headerUrl'), str) else None},
               'courseware': {'id': course_id, 'title': text(row.get('course_name'), 300), 'categoryName': ''} if row.get('course_name') else None,
               'status': status, 'startsAt': start, 'timeLabel': start[11:16] + ('–' + end if end else ''), 'actions': {}}
-    if status == 'upcoming' and cid and ',' in course_id:
+    if status == 'upcoming':
         from .course_sync import courseware_ids
         count = len(courseware_ids(course_id))
-        if count > 1:
+        if cid and count > 1:
             result['lessonCount'] = count
             result['lessonTimes'] = grouped_lesson_times(datetime.fromisoformat(start), end, count)
     if status != 'cancelled':
@@ -284,6 +284,13 @@ def booking(client, contract, status, row):
             else:
                 reason = None
             result['actions']['changeCourseware'] = {'allowed': reason is None, 'mode': 'native', 'reason': reason}
+            if start_time <= current_time:
+                sort_reason = '课程已开始。'
+            elif not cid or not count or not result['courseware']:
+                sort_reason = '预约课件信息不完整。'
+            else:
+                sort_reason = None
+            result['actions']['adjustOrder'] = {'allowed': sort_reason is None, 'mode': 'native', 'reason': sort_reason}
         if status == 'completed': result['actions']['homework'] = {'allowed': True, 'mode': 'instructions', 'reason': '请在美森App继续。'}
     result['snapshotVersion'] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
     return result

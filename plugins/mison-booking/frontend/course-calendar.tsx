@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { CalendarDays, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react"
+import { CalendarX, ChevronLeft, ChevronRight, ListOrdered, RefreshCw } from "lucide-react"
 import { Avatar, Button, Notice } from "./ui"
 import { BookingDetails } from "./booking-details"
+import { BookingOrder } from "./booking-order"
 import {
   ContinuousMonthCalendar,
   monthWindow,
@@ -53,8 +54,8 @@ export function CourseCalendar({
   bindingRevision,
   serverDate,
   active,
-  upcomingCount,
-  onBookings,
+  orderAvailable,
+  onCancelledBookings,
   onScheduleChanged,
   onOperationUnresolved,
 }: {
@@ -62,8 +63,8 @@ export function CourseCalendar({
   bindingRevision: number
   serverDate: string
   active: boolean
-  upcomingCount: number | null
-  onBookings(): void
+  orderAvailable: boolean
+  onCancelledBookings(): void
   onScheduleChanged(): void
   onOperationUnresolved(): void
 }) {
@@ -71,8 +72,12 @@ export function CourseCalendar({
     booking: Booking
     trigger: HTMLButtonElement
   } | null>(null)
+  const [ordering, setOrdering] = useState(false)
   useEffect(() => {
-    if (!active) setSelection(null)
+    if (!active) {
+      setSelection(null)
+      setOrdering(false)
+    }
   }, [active])
   const [cursor, setCursor] = useState(serverDate)
   const [navigation, setNavigation] = useState(0)
@@ -165,10 +170,30 @@ export function CourseCalendar({
           <span data-status="upcoming">已预约</span>
         </div>
         <div className="mison-calendar-actions">
-          <Button variant="outline" onClick={onBookings}>
-            <CalendarDays />
-            我的预约{upcomingCount != null ? <b>{upcomingCount}</b> : null}
+          <Button
+            variant="outline"
+            aria-haspopup="dialog"
+            onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true })
+              onCancelledBookings()
+            }}
+          >
+            <CalendarX />
+            已取消
           </Button>
+          {orderAvailable ? (
+            <Button
+              variant="outline"
+              aria-haspopup="dialog"
+              onClick={(event) => {
+                event.currentTarget.focus({ preventScroll: true })
+                setOrdering(true)
+              }}
+            >
+              <ListOrdered />
+              排序
+            </Button>
+          ) : null}
           <Button
             variant="ghost"
             size="icon"
@@ -239,6 +264,18 @@ export function CourseCalendar({
           ))
         }
       </ContinuousMonthCalendar>
+      {active && ordering && orderAvailable ? (
+        <BookingOrder
+          context={context}
+          bindingRevision={bindingRevision}
+          onClose={() => setOrdering(false)}
+          onSorted={(keys) => {
+            reloadBookingSource(scope, ["upcoming"], keys)
+            onScheduleChanged()
+          }}
+          onUnresolved={onOperationUnresolved}
+        />
+      ) : null}
       {active && selection && selectedBooking ? (
         <BookingDetails
           booking={selectedBooking}

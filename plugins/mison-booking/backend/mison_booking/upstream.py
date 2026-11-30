@@ -15,7 +15,8 @@ MP = {'onevoneSearchTeacher', 'onevoneGetDaysAvailable', 'onevoneGetTeacherInfo'
       'getTeacherLabelGroups', 'onevoneTimeTemplateV2', 'getTeacherCollect', 'onevoneGetCancelLesson',
       'getRecommendCourseware', 'getCoursewareCategoryTree', 'getCoursewareList',
       'onevoneGetChangeCoursewareTimes', 'onevoneGetCancelCourseware'}
-WRITES = {'teacherCollect', 'onevoneAppointment', 'cancelLesson', 'onevoneSaveCancelLesson', 'onevoneChangeCourseware'}
+WRITES = {'teacherCollect', 'onevoneAppointment', 'cancelLesson', 'onevoneSaveCancelLesson',
+          'onevoneChangeCourseware', 'courseSort'}
 
 class Client:
     def __init__(self, context):
@@ -80,7 +81,9 @@ class Client:
         if code in (13000, 50000): self.expired()
         if writing and (http_status >= 500 or http_status in (301, 302, 307, 308) or type(code) is not int):
             raise AuthError('RESULT_UNCERTAIN', '美森响应异常，请核对操作结果。')
-        if http_status != 200 or code != (0 if endpoint in API else 200):
+        # The captured courseSort response uses HTTP 200 with business code 501.
+        success_code = 0 if endpoint in API else 501 if endpoint == 'courseSort' else 200
+        if http_status != 200 or code != success_code:
             message = re.sub(r'<[^>]*>', '', str(value.get('msg') or '美森查询失败，请稍后刷新。'))
             raise AuthError('UPSTREAM_REJECTED', message.replace(self.session['token'], '***')[:160])
         return value

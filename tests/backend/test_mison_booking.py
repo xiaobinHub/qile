@@ -116,6 +116,13 @@ class BookingApiTests(DatabaseFixture):
                     raise auth.AuthError('UPSTREAM_REJECTED', self.courseware_rejection)
                 self.changed_courseware[body['cid']] = str(body['new_courseware_id'])
                 data = None
+            elif endpoint == 'courseSort':
+                by_cid = {str(row['cid']): row for row in self.live}
+                chosen = [by_cid[cid] for cid in body['cid'].split(',')]
+                assignments = sorted((row['courseware_id'], row['course_name']) for row in chosen)
+                for row, (course_id, title) in zip(chosen, assignments):
+                    row['courseware_id'], row['course_name'] = course_id, title
+                data = None
             elif endpoint=='cancelLesson':
                 row=next(r for r in self.live if r['cid']==body['cid']);self.cancel_target=deepcopy(row);self.live.remove(row);data={'status':1}
             elif endpoint=='onevoneSaveCancelLesson':
@@ -130,6 +137,8 @@ class BookingApiTests(DatabaseFixture):
             if endpoint==self.drop:raise auth.AuthError('RESULT_UNCERTAIN','模拟上游已写入但响应丢失')
             if endpoint == 'onevoneChangeCourseware':
                 return {'code': 200, 'msg': '更换成功'}
+            if endpoint == 'courseSort':
+                return {'code': 501, 'msg': '您的排序操作已成功'}
             return {'code':200,'data':data}
         with patch.object(auth.BridgeClient,'call',side_effect=invoke),patch.object(Client,'call',read),patch.object(Client,'mutate',mutate),patch.object(auth,'upstream_login',return_value={'token':token(),'userid':'42','expiresAt':(read_api.now()+timedelta(days=29)).isoformat(),'maskedAccount':'fixture'}):
             if not self.bridge.handle(self.ctx,'session.get',{})['data']['status']=='connected':
@@ -155,6 +164,59 @@ class BookingApiTests(DatabaseFixture):
         body = {'operationId': str(uuid.uuid4()), 'bindingRevision': 1,
                 'snapshotVersion': booking['snapshotVersion'], 'coursewareId': '502'}
         return booking, path, body
+
+    def order_request(self):
+        for cid, time, course_id in ((9010, '19:00', '503'), (9001, '19:30', '501'), (9002, '20:00', '502')):
+            self.live.append({**self.fake.record(cid, f'{self.day} {time}'), 'courseware_id': course_id,
+                              'course_name': f'合成课件{course_id}'})
+        bookings = self.run_api('bookings/pages?status=upcoming')['items']
+        return {'operationId': str(uuid.uuid4()), 'bindingRevision': 1, 'items': [
+            {'bookingKey': booking['key'], 'snapshotVersion': booking['snapshotVersion']}
+            for booking in (bookings[2], bookings[0])
+        ]}
+
+    def test_adjust_order_dispatches_only_selected_cids_in_time_order(self):
+        with self.connected():
+            body = self.order_request()
+            self.assertEqual(self.run_api('bootstrap')['features']['adjustOrder']['mode'], 'native')
+            result = self.run_api('bookings/adjust-order', 'POST', body)
+            self.assertEqual(result['state'], 'succeeded')
+            self.assertEqual(result['kind'], 'adjust-order')
+            self.assertCountEqual(result['result']['bookingKeys'], [item['bookingKey'] for item in body['items']])
+            updated = self.run_api('bookings/pages?status=upcoming')['items']
+            self.assertEqual([booking['courseware']['id'] for booking in updated], ['502', '501', '503'])
+            replay = {**body, 'items': list(reversed(body['items']))}
+            self.assertEqual(self.run_api('bookings/adjust-order', 'POST', replay), result)
+            self.assertEqual(self.sent, [('courseSort', {'cid': '9010,9002'})])
+
+    def test_adjust_order_checks_revisions_after_acquiring_the_account_lease(self):
+        with self.connected():
+            body = self.order_request()
+            duplicate = {**body, 'items': [body['items'][0]] * 2}
+            rejected = handle_request(self.ctx, 'bookings/adjust-order', 'POST', duplicate)
+            self.assertEqual(rejected['error']['code'], 'VALIDATION_ERROR')
+            begin = operations.begin
+
+            def begin_with_changed_courseware(*args, **kwargs):
+                operation = begin(*args, **kwargs)
+                self.live[0]['courseware_id'] = '505'
+                return operation
+
+            with patch.object(operations, 'begin', side_effect=begin_with_changed_courseware):
+                rejected = self.run_api('bookings/adjust-order', 'POST', body)
+            self.assertEqual(rejected['state'], 'failed')
+            self.assertEqual(rejected['result']['errorCode'], 'REVISION_CONFLICT')
+            self.assertEqual(self.sent, [])
+
+    def test_adjust_order_lost_response_can_be_read_but_is_not_replayed(self):
+        with self.connected():
+            body = self.order_request()
+            self.drop = 'courseSort'
+            pending = self.run_api('bookings/adjust-order', 'POST', body)
+            self.assertEqual(pending['state'], 'uncertain')
+            self.assertEqual(self.run_api(f"operations/{pending['operationId']}"), pending)
+            self.assertEqual(self.run_api('bookings/adjust-order', 'POST', body), pending)
+            self.assertEqual(self.sent, [('courseSort', {'cid': '9010,9002'})])
 
     def test_booked_courseware_change_at_zero_quota_confirms_materials_before_list_sync(self):
         with self.connected():
@@ -662,6 +724,21 @@ class UpstreamWriteTests(unittest.TestCase):
         with patch('mison_booking.upstream.urllib.request.build_opener',return_value=opener),self.assertRaises(auth.AuthError) as caught:
             self.client().mutate('onevoneAppointment',{})
         self.assertEqual(caught.exception.code,'RESULT_UNCERTAIN');opener.open.assert_called_once()
+
+    def test_course_sort_recognizes_the_captured_business_code(self):
+        import io
+        from unittest.mock import Mock
+        opener = Mock()
+        opener.open.side_effect = [io.BytesIO(b'{"code":501}'), io.BytesIO(b'{"code":501}')]
+        client = self.client()
+        with patch('mison_booking.upstream.urllib.request.build_opener', return_value=opener):
+            self.assertEqual(client.mutate('courseSort', {'cid': '9010,9002'})['code'], 501)
+            with self.assertRaises(auth.AuthError) as rejected:
+                client.mutate('onevoneAppointment', {})
+        request = opener.open.call_args_list[0].args[0]
+        self.assertEqual(request.full_url, 'https://mp.mison.cn/wechatapi/courseSort')
+        self.assertEqual(json.loads(request.data), {'cid': '9010,9002'})
+        self.assertEqual(rejected.exception.code, 'UPSTREAM_REJECTED')
 
     def test_business_rejection_is_sanitized_and_not_retried(self):
         import io

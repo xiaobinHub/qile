@@ -29,7 +29,7 @@ import {
   type TeacherListHandle,
 } from "./teacher-list"
 import { SchedulePanel, type Step } from "./schedule-panel"
-import { BookingsDrawer } from "./bookings-drawer"
+import { CancelledBookingsDrawer } from "./bookings-drawer"
 import { CoursewarePicker } from "./courseware-picker"
 import { LoginForm } from "./login-form"
 import { AccountDialog, ProfileDrawer, ResourceViewer } from "./profile-and-account"
@@ -116,7 +116,7 @@ export function App({ context }: { context: PluginContext }) {
     [operation, setOperation] = useState<Operation | null>(null)
   const [favoriteBusy, setFavoriteBusy] = useState<string | null>(null)
   const [profile, setProfile] = useState<Teacher | null>(null),
-    [bookingsOpen, setBookingsOpen] = useState(false)
+    [cancelledBookingsOpen, setCancelledBookingsOpen] = useState(false)
   const [endPending, setEndPending] = useState<Operation | null>(null)
   const [accountOpen, setAccountOpen] = useState(false),
     [courseStart, setCourseStart] = useState<string | null>(null)
@@ -663,7 +663,11 @@ export function App({ context }: { context: PluginContext }) {
     try {
       const value = await request<Operation>(context, `operations/${pending.operationId}`)
       if (!active()) return
-      if (pending.kind === "favorite" || pending.kind === "change-courseware") {
+      if (pending.kind === "adjust-order") {
+        context.notify(value.message)
+        reloadBookingSource(`${context.child.id}:${bindingRevision}`, ["upcoming"], value.result?.bookingKeys)
+        if (value.state === "succeeded") void syncCourses()
+      } else if (pending.kind === "favorite" || pending.kind === "change-courseware") {
         if (value.state !== "succeeded") context.notify(value.message)
       } else setError(value.state === "succeeded" ? "" : value.message)
       if (operation?.operationId === pending.operationId) acceptOperation(value)
@@ -673,7 +677,8 @@ export function App({ context }: { context: PluginContext }) {
           `${context.child.id}:${bindingRevision}`,
           pending.kind === "cancel" ? ["upcoming", "cancelled"] : ["upcoming"],
         )
-        setBookingsOpen(true)
+        if (pending.kind === "cancel") setCancelledBookingsOpen(true)
+        else openCourseCalendar()
         setScheduleRefresh((n) => n + 1)
       }
       if (value.state === "succeeded" && pending.kind === "favorite" && value.result?.teacherId) {
@@ -696,7 +701,7 @@ export function App({ context }: { context: PluginContext }) {
       await reloadBootstrap()
     } catch (e) {
       if (active()) {
-        if (pending.kind === "favorite" || pending.kind === "change-courseware")
+        if (pending.kind === "favorite" || pending.kind === "change-courseware" || pending.kind === "adjust-order")
           context.notify((e as Error).message)
         else setError((e as Error).message)
       }
@@ -730,6 +735,10 @@ export function App({ context }: { context: PluginContext }) {
         draftOperationId.current = null
         setStep("schedule")
       }
+      if (endPending.kind === "adjust-order") {
+        reloadBookingSource(`${context.child.id}:${bindingRevision}`, ["upcoming"], value.result?.bookingKeys)
+        void syncCourses()
+      }
       setEndPending(null)
       setError("")
       setScheduleRefresh((n) => n + 1)
@@ -748,7 +757,7 @@ export function App({ context }: { context: PluginContext }) {
     setBootstrap((old) => (old ? { ...old, connection } : old))
     setError("")
     setAccountOpen(false)
-    setBookingsOpen(false)
+    setCancelledBookingsOpen(false)
     listGeneration.current++
     setTeachersReady(false)
     setListEpoch((value) => value + 1)
@@ -765,6 +774,10 @@ export function App({ context }: { context: PluginContext }) {
     setView(value)
     if (value === "calendar") setCalendarVisited(true)
     if (value === "auto-booking") setAutoBookingVisited(true)
+  }
+  function openCourseCalendar() {
+    changeView("calendar")
+    calendarTab.current?.focus({ preventScroll: true })
   }
   function scheduleChanged() {
     void reloadBootstrap()
@@ -819,7 +832,9 @@ export function App({ context }: { context: PluginContext }) {
                         ? "上次预约"
                         : item.kind === "cancel"
                           ? "上次取消"
-                          : "上次课件操作"}
+                          : item.kind === "adjust-order"
+                            ? "上次课程排序"
+                            : "上次课件操作"}
                       结果待核对，请勿重复操作。
                       <Button
                         variant="outline"
@@ -955,10 +970,7 @@ export function App({ context }: { context: PluginContext }) {
                             draftOperationId.current = null
                             setDate(schedule?.date)
                           }}
-                          onOpenCalendar={() => {
-                            changeView("calendar")
-                            calendarTab.current?.focus({ preventScroll: true })
-                          }}
+                          onOpenCalendar={openCourseCalendar}
                           onReconcile={() => void reconcile()}
                         />
                       ) : null}
@@ -977,8 +989,8 @@ export function App({ context }: { context: PluginContext }) {
                         bindingRevision={bindingRevision}
                         serverDate={bootstrap.serverDate}
                         active={view === "calendar"}
-                        upcomingCount={bootstrap.upcomingCount}
-                        onBookings={() => setBookingsOpen(true)}
+                        orderAvailable={bootstrap.features.adjustOrder?.mode === "native"}
+                        onCancelledBookings={() => setCancelledBookingsOpen(true)}
                         onScheduleChanged={scheduleChanged}
                         onOperationUnresolved={reloadBootstrap}
                       />
@@ -1033,14 +1045,11 @@ export function App({ context }: { context: PluginContext }) {
               favoriteBusy={favoriteBusy !== null}
             />
           ) : null}
-          {bookingsOpen && bootstrap ? (
-            <BookingsDrawer
+          {cancelledBookingsOpen && bootstrap ? (
+            <CancelledBookingsDrawer
               context={context}
               bindingRevision={bindingRevision}
-              onClose={() => setBookingsOpen(false)}
-              onResource={setResource}
-              onScheduleChanged={scheduleChanged}
-              onCancellationUnresolved={reloadBootstrap}
+              onClose={() => setCancelledBookingsOpen(false)}
             />
           ) : null}
           {accountOpen && bootstrap ? (
@@ -1082,7 +1091,7 @@ export function App({ context }: { context: PluginContext }) {
               }
             >
               <p>
-                {endPending.kind === "change-courseware"
+                {endPending.kind === "change-courseware" || endPending.kind === "adjust-order"
                   ? "请先在美森 App 确认课件的实际状态。结束核对仅关闭本次跟踪。"
                   : "请先在美森App确认课程和预览次数的实际状态。结束核对只关闭本次跟踪，不会取消课程、退还次数或重发请求。"}
               </p>

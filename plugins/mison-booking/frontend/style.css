@@ -126,9 +126,6 @@
   align-items: center;
   gap: 8px;
 }
-.mison-calendar-actions b {
-  margin-left: 8px;
-}
 .mison-calendar-toolbar {
   flex: none;
   flex-wrap: wrap;
@@ -818,35 +815,58 @@
 .mison-overlay-body .mison-notice {
   margin: 16px 0;
 }
-.mison-booking-sheet {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  min-height: 0;
-}
-.mison-booking-pinned {
-  flex: none;
-  background: var(--popover);
-}
-.mison-booking-tabs {
-  width: 100%;
-  margin-bottom: 4px;
-}
-.mison-booking-toolbar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin: 8px 0 0;
-}
 .mison-booking-list {
+  flex: 1;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
   touch-action: pan-y pinch-zoom;
   /* Card rings and shadows paint outside the box; keep them inside the scrollport. */
   padding: 12px 4px 4px;
+}
+.mison-cancelled-bookings .mison-overlay-body {
+  padding-block-start: 0;
+}
+.mison-cancelled-bookings .mison-booking-list {
+  padding-block-start: 4px;
+}
+.mison-booking-list-end {
+  height: 1px;
+  overflow-anchor: none;
+}
+.mison-booking-order-tools,
+.mison-booking-order-item,
+.mison-booking-order-item > label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.mison-booking-order-tools {
+  flex-wrap: wrap;
+  padding: 0 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.mison-booking-order-tools > label {
+  cursor: pointer;
+}
+.mison-booking-order-item {
+  padding: 16px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.mison-booking-order-item[data-selected="true"] {
+  background: color-mix(in srgb, var(--primary) 12%, var(--card));
+}
+.mison-booking-order-item > label {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.mison-booking-order-item > label > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mison-booking-order-item small {
+  display: block;
 }
 .mison-booking-card {
   --card-spacing: 14px;
@@ -858,12 +878,6 @@
   flex-direction: column;
   gap: 12px;
   padding-block: 2px;
-}
-.mison-booking-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
 }
 .mison-booking-when {
   display: flex;
@@ -878,9 +892,6 @@
   color: var(--muted-foreground);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-}
-.mison-booking-meta [data-slot="badge"] {
-  margin-left: auto;
 }
 .mison-booking-person {
   display: flex;
@@ -911,14 +922,6 @@
   width: 56px;
   height: 56px;
   flex: none;
-}
-.mison-booking-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
 }
 .mison-booking-details .mison-booking-person [data-slot="badge"] {
   margin-inline-start: auto;
@@ -1361,9 +1364,6 @@
     max-height: none;
     border-right: 0;
     border-bottom: 1px solid var(--border);
-  }
-  .mison-booking-toolbar > small {
-    display: none;
   }
   .mison-booking-when {
     gap: 6px;

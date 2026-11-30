@@ -195,11 +195,17 @@ export function syncBookingSource(
   })
 }
 
-export function loadNextBookingPage(context: PluginContext, scope: string, status: BookingStatus) {
+export function loadNextBookingPage(
+  context: PluginContext,
+  scope: string,
+  status: BookingStatus,
+  retry = false,
+) {
   const chain = ensure(scope, status)
   return enqueue(chain, async () => {
     const generation = chain.generation
-    if (context.signal.aborted || chain.complete || chain.error || chain.pages.length >= 100) return
+    if (context.signal.aborted || chain.complete || (chain.error && !retry) || chain.pages.length >= 100) return
+    chain.error = ""
     chain.loading = true
     emit()
     try {
@@ -213,10 +219,15 @@ export function loadNextBookingPage(context: PluginContext, scope: string, statu
   })
 }
 
-export function reloadBookingSource(scope: string, statuses: BookingStatus[]) {
+export function reloadBookingSource(
+  scope: string,
+  statuses: BookingStatus[],
+  changedCoursewareKeys: readonly string[] = [],
+) {
   for (const status of statuses) {
     const chain = chains.get(keyOf(scope, status))
     if (!chain) continue
+    for (const key of changedCoursewareKeys) chain.coursewareChanges.delete(key)
     chain.generation += 1
     chain.pages = []
     chain.complete = false
