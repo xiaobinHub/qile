@@ -79,25 +79,36 @@ def bootstrap_details(context):
     total = data.get('allRow')
     return public_contract(contract), total if type(total) is int and total >= 0 else None
 
-def filters(client):
-    key = ('filters', *client.scope)
+def label_groups(client):
+    key = ('teacher-label-groups', *client.scope)
     saved = memo.get(key)
-    if saved: return saved
+    if saved is not None: return saved
     groups = rows(client.call('getTeacherLabelGroups', {})['data'])
+    result = [{'id': identifier(g['category_id']), 'name': text(g.get('name'), 100),
+               'labels': [{'id': identifier(label['label_id']), 'name': text(label.get('name'), 100)}
+                          for label in rows(g.get('list'))]}
+              for g in groups]
+    return memo.put(key, result)
+
+def time_slots(client):
+    key = ('teacher-time-slots', *client.scope)
+    saved = memo.get(key)
+    if saved is not None: return saved
     times = client.call('onevoneTimeTemplateV2', {})['data']
     if not isinstance(times, list) or not all(isinstance(t, str) and re.fullmatch(r'(?:[01][0-9]|2[0-3]):[03]0', t) for t in times): schema()
-    result = {'labelGroups': [{'id': identifier(g['category_id']), 'name': text(g.get('name'), 100),
-               'labels': [{'id': identifier(label['label_id']), 'name': text(label.get('name'), 100)} for label in rows(g.get('list'))]}
-               for g in groups], 'timeSlots': times}
-    return memo.put(key, result)
+    return memo.put(key, times)
+
+def filters(client):
+    return {'labelGroups': label_groups(client), 'timeSlots': time_slots(client)}
 
 def labels(client, values):
     if not isinstance(values, list): return []
     mapping = {}
-    for group in filters(client)['labelGroups']:
-        for label in group['labels']:
-            name = label['name']
-            mapping[name] = label['id'] if name not in mapping else None
+    if any(isinstance(value, str) for value in values):
+        for group in label_groups(client):
+            for label in group['labels']:
+                name = label['name']
+                mapping[name] = label['id'] if name not in mapping else None
     result = []
     for value in values:
         if isinstance(value, str):
@@ -134,8 +145,8 @@ def teacher_query(client, query):
     label_ids = query.get('labelIds', '')
     if not isinstance(times, str) or not isinstance(label_ids, str): invalid()
     times_set, label_set = set(filter(None, times.split(','))), set(filter(None, label_ids.split(',')))
-    options = filters(client)
-    if times_set - set(options['timeSlots']) or label_set - {l['id'] for g in options['labelGroups'] for l in g['labels']}: invalid()
+    if times_set and not times_set.issubset(time_slots(client)): invalid()
+    if label_set and not label_set.issubset(label['id'] for group in label_groups(client) for label in group['labels']): invalid()
     if query.get('favoritesOnly', '0') not in ('0', '1'): invalid()
     contract = contracts(client)
     conditions = {'nickname': nickname.strip(), 'date': date_filter, 'times': sorted(times_set),
@@ -147,8 +158,10 @@ def teacher_query(client, query):
         state['items'] = [row for row in found if conditions['nickname'].casefold() in row['name'].casefold()
                           and label_set <= {label['id'] for label in row['labels']}]
         state['matched'] = len(state['items']); state['complete'] = True
+    # Show the first batch as soon as available. Continuations still fill a full page when possible.
+    minimum_items = 1 if not query else 20
     for _ in range(3):
-        if len(state['items']) >= 20 or state['complete']: break
+        if len(state['items']) >= minimum_items or state['complete']: break
         value = client.call('onevoneSearchTeacher', {'t_type': contract['teacherType'], 'user1v1_id': contract['id'], 'can_date': 1,
                     'ddate': date_filter, 'dtime': ','.join(sorted(times_set)), 'nickname': conditions['nickname'],
                     'label_id': ','.join(sorted(label_set)), 'page': state['page'], 'limit': 10})

@@ -23,7 +23,7 @@ def handle(context, path, method, body):
     path = parsed.path
     body = {**body, **{key: values[0] for key, values in parse_qs(parsed.query).items()}}
     if path == "bootstrap" and method == "GET":
-        return success(_bootstrap(context))
+        return success(_bootstrap(context, include_details=body.get('details') != '0'))
     if path == "connection/login" and method == "POST":
         from .auth import login
         return success(login(context, body))
@@ -113,11 +113,11 @@ def _now():
     return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
 
 
-def _bootstrap(context):
+def _bootstrap(context, *, include_details=True):
     from .auth import session, public_connection
     connection = public_connection(session(context))
     count, read_error = None, None
-    if connection['status'] == 'connected':
+    if include_details and connection['status'] == 'connected':
         from .read_api import bootstrap_details
         from .auth import AuthError
         try:

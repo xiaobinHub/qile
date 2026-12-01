@@ -9,6 +9,7 @@ const root = path.resolve(__dirname, "../..")
 const out = fs.mkdtempSync(path.join(os.tmpdir(), "mison-frontend-"))
 async function main() {
   const touchAcceptance = process.env.IPAD_TOUCH_ACCEPTANCE === "1"
+  const startupAcceptance = process.env.MISON_STARTUP_ACCEPTANCE === "1"
   const calendarAcceptance = process.env.CALENDAR_ACCEPTANCE === "1"
   const autoBookingAcceptance = process.env.AUTO_BOOKING_ACCEPTANCE === "1"
   const autoBookingFixture = autoBookingAcceptance
@@ -80,11 +81,14 @@ async function main() {
     failBooking = false,
     bootstrapFailure = false,
     bookingCalls = 0,
-    misonLoggedIn = false,
+    misonLoggedIn = startupAcceptance,
     loginCalls = 0
   let scheduleMode = "normal"
   let cdnAvatarRequests = 0
-  let paginationProbe = false,
+  const startupTeachers = startupAcceptance ? Promise.withResolvers() : null
+  const moreStartupTeachers = startupAcceptance ? Promise.withResolvers() : null
+  const startupFilters = startupAcceptance ? Promise.withResolvers() : null
+  let paginationProbe = startupAcceptance,
     paginationCalls = 0
   let lastBookingOperationId = null,
     restoredPending = null
@@ -155,7 +159,10 @@ async function main() {
     const entryUrl = `${origin}${installedBuild ? "/" : "/parent-assets/"}`
     browser = await engine.launch({ headless: true })
     const browserContext = await browser.newContext({
-      viewport: { width: 1440, height: 1000 },
+      viewport:
+        startupAcceptance && touchAcceptance
+          ? { width: 1194, height: 834 }
+          : { width: 1440, height: 1000 },
       locale: "zh-CN",
       ...(touchAcceptance ? { hasTouch: true, isMobile: engine.name() !== "webkit" } : {}),
     })
@@ -206,8 +213,12 @@ async function main() {
           assert.equal(req.headers()["x-plugin-dev-session"], session)
           assert.equal(req.headers()["x-plugin-dev-revision"], "1")
         }
-        const relative = url.pathname.slice(prefix.length) + url.search
-        if (bootstrapFailure && relative === "bootstrap")
+        const operation = url.pathname.slice(prefix.length)
+        const relative = operation + url.search
+        if (operation === "teachers" && startupTeachers)
+          await (url.searchParams.has("cursor") ? moreStartupTeachers : startupTeachers).promise
+        if (operation === "teacher-filters" && startupFilters) await startupFilters.promise
+        if (bootstrapFailure && operation === "bootstrap")
           return json({
             ok: false,
             error: { code: "UPSTREAM_UNAVAILABLE", message: "真实接口读取失败" },
@@ -402,7 +413,7 @@ async function main() {
           if (cursor) paginationProbe = false
         }
 
-        if (relative === "bootstrap" && misonLoggedIn && restoredPending)
+        if (operation === "bootstrap" && misonLoggedIn && restoredPending)
           response.data.unresolvedOperations = [
             {
               operationId: restoredPending,
@@ -414,12 +425,12 @@ async function main() {
             },
           ]
         if (restoredPending && relative === `operations/${restoredPending}`) restoredPending = null
-        if (relative === "bootstrap" && calendarFixture) {
+        if (operation === "bootstrap" && calendarFixture) {
           response.data.upcomingCount = calendarFixture.upcomingCount
           response.data.features.adjustOrder = { mode: "native", reason: null }
           response.data.unresolvedOperations = calendarFixture.unresolvedOrders
         }
-        if (relative === "bootstrap" && !misonLoggedIn)
+        if (operation === "bootstrap" && !misonLoggedIn)
           response.data.connection = {
             ...response.data.connection,
             status: "unbound",
@@ -572,6 +583,56 @@ async function main() {
         )
       })
     await page.goto(entryUrl)
+    if (startupAcceptance) {
+      const prefix = "/api/children/a/plugins/mison-booking/runtime/"
+      const firstTeachers = page.waitForRequest((request) => {
+        const url = new URL(request.url())
+        return url.pathname === prefix + "teachers" && !url.searchParams.has("cursor")
+      })
+      await page.locator('[data-view="plugin:mison-booking"]').click()
+      await firstTeachers
+      await page.locator(".mison-startup").waitFor()
+      assert.deepEqual(
+        requests
+          .map((request) => new URL(request))
+          .filter((url) => url.pathname.startsWith(prefix))
+          .map((url) => url.pathname.slice(prefix.length) + url.search),
+        ["bootstrap?details=0", "teachers"],
+        "only the lightweight bootstrap and the first teachers start before the list is ready",
+      )
+      const afterTeachers = ["teacher-filters", "course-sync/run"].map((operation) =>
+        page.waitForRequest((request) => new URL(request.url()).pathname === prefix + operation),
+      )
+      const continuation = page.waitForRequest((request) => {
+        const url = new URL(request.url())
+        return url.pathname === prefix + "teachers" && url.searchParams.has("cursor")
+      })
+      startupTeachers.resolve()
+      const firstBooking = page.locator('[data-book-teacher="demo-0"]')
+      await firstBooking.waitFor()
+      assert.equal(await firstBooking.isEnabled(), true)
+      await Promise.all(afterTeachers)
+      await count(3)
+      const timeFilter = page.getByRole("button", { name: "筛选时段", exact: true })
+      assert.equal(await timeFilter.isDisabled(), true)
+      await page.getByRole("region", { name: "老师列表" }).evaluate((element) => {
+        element.scrollTop = element.scrollHeight
+      })
+      await continuation
+      await screenshot("startup-first-teachers")
+      await firstBooking.click()
+      await slot("10:00").waitFor()
+
+      moreStartupTeachers.resolve()
+      startupFilters.resolve()
+      await ready()
+      await timeFilter.click()
+      await page.getByRole("button", { name: "09:00", exact: true }).waitFor()
+      assert.equal(paginationCalls, 2)
+      assert.deepEqual(errors, [])
+      console.log(JSON.stringify({ passed: true, engine: engine.name(), evidence: out }))
+      return
+    }
     await page.locator('[data-view="settings"]').waitFor()
     await page.locator('[data-view="calendar"]').click()
     await page.locator(".calendar-panel").waitFor()
@@ -1754,6 +1815,9 @@ async function main() {
       ),
     )
   } finally {
+    startupTeachers?.resolve()
+    moreStartupTeachers?.resolve()
+    startupFilters?.resolve()
     await browser?.close()
     await server.close()
     await sourceServer?.close()

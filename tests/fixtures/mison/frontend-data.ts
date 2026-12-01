@@ -159,7 +159,10 @@ export function createFixtureContext(): PluginContext {
       if (path === "bootstrap")
         data = {
           ...bootstrap,
-          upcomingCount: bookings.filter((b) => b.status === "upcoming").length,
+          upcomingCount:
+            url.searchParams.get("details") === "0"
+              ? null
+              : bookings.filter((b) => b.status === "upcoming").length,
         }
       else if (path === "course-sync" && method === "GET") data = syncSettings
       else if (path === "course-sync/run")

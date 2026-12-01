@@ -210,7 +210,7 @@ canRetryOriginal仅表示“用户可重新发起这类业务”，只在明确�
 
 | 方法 / 相对路径 | 输入 | 返回data / 行为 |
 |---|---|---|
-| GET `bootstrap` | 无 | Bootstrap；未连接仍能调用，返回权限和连接状态 |
+| GET `bootstrap` | `details?` | Bootstrap，未连接仍能调用。传 `details=0` 时读取连接、权限和待核对操作，省去美森课程详情和待上课数量查询 |
 | POST `connection/authenticate` | `{operationId,bindingRevision,username,password}` | PendingConnection；只登录一次，临时token留服务端 |
 | GET `connection/candidates` | `pendingConnectionId,cursor?` | PendingConnection；复用候选token，不再login |
 | PUT `connection` | `{operationId,bindingRevision,pendingConnectionId,candidateKey}` | Connection；负责人、候选归属/TTL检查，CAS换绑并撤销旧票据 |
@@ -243,6 +243,7 @@ PUT/DELETE connection必须使用实施方案的binding.commit/disconnect一次�
 **完整查询规则：**
 
 - 非收藏：第1页返回普通池+推荐第1页；后续只追加去重后的推荐池。总数未知时null，smart_count变化不作为稳定快照承诺。以G06核验的终止条件标complete=true；连续两页未产生新tid但终止条件未满足，返回UPSTREAM_SCHEMA_CHANGED并保留已见结果，不能伪装完整结束或死循环。
+- 无筛选的首批查询在取得第一批老师后即可返回，后续结果沿用 `nextCursor` 继续读取。
 - 收藏且没有日期/时段：读取getTeacherCollect完整收藏，再在服务端按昵称与标签ID筛选；以报告字段核验标签AND，缺失标签不能按名字猜匹配。
 - 收藏叠加日期/时段：用相同搜索条件扫描完整普通/推荐池与收藏集合求交；每请求最多3个源页，未扫描完返回nextCursor和complete=false，即使本页items为空也显示“继续查找”，不下结论为空。
 - 教师列表分页不设固定有效期，按childId、bindingRevision和规范化筛选单独保存；课程日历和课件分页不能使该游标失效。筛选或绑定变化后旧游标失效。取消收藏后使相关查询失效并重建，不能继续拼接旧快照。

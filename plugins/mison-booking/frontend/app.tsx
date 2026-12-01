@@ -92,13 +92,13 @@ export function App({ context }: { context: PluginContext }) {
   const [teachers, setTeachers] = useState<Teacher[]>([]),
     [teacher, setTeacher] = useState<Teacher | null>(null)
   const [filters, setFilters] = useState<Filters>(emptyFilters),
-    [options, setOptions] = useState<TeacherFilters | null>(null)
+    [options, setOptions] = useState<TeacherFilters | null>()
   const [search, setSearch] = useState(""),
     [refresh, setRefresh] = useState(0)
   const [nextCursor, setNextCursor] = useState<string | null>(null),
     [total, setTotal] = useState<number | null>(null)
   const [listLoading, setListLoading] = useState(false),
-    [teachersReady, setTeachersReady] = useState(false),
+    [teacherListRevision, setTeacherListRevision] = useState<number | null>(null),
     [listEpoch, setListEpoch] = useState(0),
     [error, setError] = useState("")
   const [expanded, setExpanded] = useState(false),
@@ -144,17 +144,20 @@ export function App({ context }: { context: PluginContext }) {
   }, [])
   const active = () => live.current && !context.signal.aborted
 
-  const reloadBootstrap = useCallback(async () => {
-    setBootstrapError("")
-    try {
-      const r = await getBootstrap(context)
-      if (!context.signal.aborted && live.current) setBootstrap(r)
-    } catch (e) {
-      if (!context.signal.aborted && live.current) setBootstrapError((e as Error).message)
-    }
-  }, [context])
+  const reloadBootstrap = useCallback(
+    async ({ includeDetails = true } = {}) => {
+      setBootstrapError("")
+      try {
+        const r = await getBootstrap(context, { includeDetails })
+        if (!context.signal.aborted && live.current) setBootstrap(r)
+      } catch (e) {
+        if (!context.signal.aborted && live.current) setBootstrapError((e as Error).message)
+      }
+    },
+    [context],
+  )
   useEffect(() => {
-    void reloadBootstrap()
+    void reloadBootstrap({ includeDetails: false })
   }, [reloadBootstrap])
   useEffect(
     () =>
@@ -166,6 +169,7 @@ export function App({ context }: { context: PluginContext }) {
   )
   const connected = bootstrap?.connection.status === "connected"
   const bindingRevision = bootstrap?.connection.bindingRevision ?? 0
+  const teachersReady = teacherListRevision === bindingRevision
   const syncCourses = useCallback(async () => {
     if (!live.current || context.signal.aborted) return
     if (syncing.current) {
@@ -198,8 +202,8 @@ export function App({ context }: { context: PluginContext }) {
     return pending
   }, [context])
   useEffect(() => {
-    if (connected) void syncCourses()
-  }, [connected, bindingRevision, syncCourses])
+    if (connected && teachersReady) void syncCourses()
+  }, [connected, bindingRevision, teachersReady, syncCourses])
   const unresolvedBooking =
     !!operation &&
     ["prepared", "dispatching", "uncertain", "partially_succeeded", "needs_repair"].includes(
@@ -294,7 +298,7 @@ export function App({ context }: { context: PluginContext }) {
       } finally {
         if (seq === listGeneration.current && !context.signal.aborted && live.current) {
           setListLoading(false)
-          if (!cursor) setTeachersReady(true)
+          if (!cursor) setTeacherListRevision(bindingRevision)
         }
       }
     },
@@ -314,19 +318,22 @@ export function App({ context }: { context: PluginContext }) {
     }
   }, [connected, loadTeachers, refresh, listEpoch])
   useEffect(() => {
+    if (!connected || !teachersReady) {
+      setOptions(undefined)
+      return
+    }
     let alive = true
-    if (connected)
-      request<TeacherFilters>(context, "teacher-filters")
-        .then((r) => {
-          if (alive) setOptions(r)
-        })
-        .catch(() => {
-          if (alive) setOptions(null)
-        })
+    void request<TeacherFilters>(context, "teacher-filters")
+      .then((r) => {
+        if (alive) setOptions(r)
+      })
+      .catch(() => {
+        if (alive) setOptions(null)
+      })
     return () => {
       alive = false
     }
-  }, [context, connected, bindingRevision])
+  }, [context, connected, bindingRevision, teachersReady])
   useEffect(() => {
     let alive = true
     if (!teacher || !connected) return
@@ -759,7 +766,7 @@ export function App({ context }: { context: PluginContext }) {
     setAccountOpen(false)
     setCancelledBookingsOpen(false)
     listGeneration.current++
-    setTeachersReady(false)
+    setTeacherListRevision(null)
     setListEpoch((value) => value + 1)
     setTeachers([])
     setTeacher(null)
@@ -768,7 +775,7 @@ export function App({ context }: { context: PluginContext }) {
     setDraft(null)
     setOperation(null)
     setExpanded(false)
-    void reloadBootstrap()
+    void reloadBootstrap({ includeDetails: false })
   }
   function changeView(value: string) {
     setView(value)
@@ -816,7 +823,10 @@ export function App({ context }: { context: PluginContext }) {
               {bootstrapError ? (
                 <Notice error>
                   {bootstrapError}
-                  <Button variant="outline" onClick={() => void reloadBootstrap()}>
+                  <Button
+                    variant="outline"
+                    onClick={() => void reloadBootstrap({ includeDetails: !!bootstrap })}
+                  >
                     <RefreshCw />
                     重试连接
                   </Button>

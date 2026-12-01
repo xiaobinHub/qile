@@ -692,8 +692,26 @@ async function run() {
     await memberPage.locator('[data-view="calendar"]').click()
     checks.push("second family member reads shared config, uses pages, has no management controls")
 
-    await page.locator('[data-view="plugin:page-demo"]').click()
+    const pageStyles = gate("asset:page-demo:1.0.0:style.css")
+    try {
+      await Promise.all([
+        page.waitForRequest("**/plugin-assets/page-demo/1.0.0/style.css"),
+        page.locator('[data-view="plugin:page-demo"]').click(),
+      ])
+      await pageStyles.captured
+      await page.waitForFunction(() => window.__moduleEvaluations?.includes("page-demo:1.0.0"))
+      assert.equal(await page.locator("[data-plugin-root], [data-plugin-overlay]").count(), 0)
+      assert.equal(
+        await page.evaluate(
+          () => window.__pluginEvents?.includes("mount:a:page-demo:1.0.0") ?? false,
+        ),
+        false,
+      )
+    } finally {
+      pageStyles.release()
+    }
     await page.getByText("应用儿童：甲", { exact: true }).waitFor()
+    checks.push("native module evaluates during pending CSS and mounts after CSS loads")
     await page.locator("[data-plugin-api]").click()
     await page.waitForFunction(() => window.__pluginEvents?.includes("api:响应-a"))
     assert.equal(state.runtimeCalls.at(-1).release, "page-demo-r1")
@@ -842,11 +860,22 @@ async function run() {
     )
 
     getPlugin("a", "slow-demo").version = "1.0.1"
+    const slowStyles = gate("asset:slow-demo:1.0.1:style.css")
     const slow = gate("asset:slow-demo:1.0.1:entry.js")
-    await page.locator('[data-view="plugin:slow-demo"]').click()
-    await slow.captured
-    await switchChild(page, "b")
-    slow.release()
+    try {
+      await Promise.all([
+        page.waitForRequest("**/plugin-assets/slow-demo/1.0.1/entry.js*"),
+        page.waitForRequest("**/plugin-assets/slow-demo/1.0.1/style.css"),
+        page.locator('[data-view="plugin:slow-demo"]').click(),
+      ])
+      await Promise.all([slow.captured, slowStyles.captured])
+      await switchChild(page, "b")
+      assert.equal(await page.locator('link[href*="/plugin-assets/"]').count(), 0)
+      assert.equal(await page.locator("[data-plugin-overlay]").count(), 0)
+    } finally {
+      slowStyles.release()
+      slow.release()
+    }
     await page.waitForFunction(() => window.__moduleEvaluations?.includes("slow-demo:1.0.1"))
     assert.equal(await page.locator("[data-plugin-root]").count(), 0)
     assert.equal(
@@ -856,7 +885,7 @@ async function run() {
       false,
     )
     assert.equal(await page.locator('[data-view="plugin:service-demo"]').count(), 0)
-    checks.push("slow native import after child switch never mounts old child")
+    checks.push("child switch removes pending CSS and late native import never mounts old child")
 
     await switchChild(page, "a")
     await settings(page)

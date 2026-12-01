@@ -55,7 +55,7 @@ export function TeacherFilterBar({
 }: {
   value: Filters
   onChange(value: Filters): void
-  options: TeacherFilters | null
+  options: TeacherFilters | null | undefined
   onSearch(): void
   onReset(): void
 }) {
@@ -120,11 +120,12 @@ export function TeacherFilterBar({
       <TimeFilter
         values={value.times}
         options={options?.timeSlots ?? []}
+        disabled={options === undefined}
         onChange={(times) => onChange({ ...value, times })}
       />
       <Popover open={labelsOpen} onOpenChange={setLabelsOpen}>
         <PopoverTrigger asChild>
-          <Button variant="outline">
+          <Button variant="outline" disabled={options === undefined}>
             <SlidersHorizontal data-icon="inline-start" />
             标签{value.labels.length ? ` · ${value.labels.length}` : ""}
           </Button>
@@ -193,17 +194,24 @@ export function TeacherFilterBar({
 function TimeFilter({
   values,
   options,
+  disabled,
   onChange,
 }: {
   values: string[]
   options: string[]
+  disabled: boolean
   onChange(values: string[]): void
 }) {
   const [open, setOpen] = useState(false)
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button variant="outline" className="mison-time-trigger" aria-label="筛选时段">
+        <Button
+          variant="outline"
+          className="mison-time-trigger"
+          aria-label="筛选时段"
+          disabled={disabled}
+        >
           <Clock3 data-icon="inline-start" />
           {values.length ? `已选 ${values.length} 个时段` : "全部时段"}
           <ChevronDown data-icon="inline-end" />

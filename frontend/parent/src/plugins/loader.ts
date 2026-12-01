@@ -61,6 +61,39 @@ function moduleLoadInterrupted(error: unknown) {
   )
 }
 
+async function loadPluginModule(
+  entryUrl: string,
+  dev: PluginDevelopment | undefined,
+  assertActive: () => void,
+): Promise<{ module: PluginModule; developmentStyles?: string }> {
+  try {
+    try {
+      return { module: (await import(/* @vite-ignore */ entryUrl)) as PluginModule }
+    } catch (error) {
+      if (dev?.compiledEntry === undefined || !moduleLoadInterrupted(error)) throw error
+      assertActive()
+      const compiledUrl = compiledDevelopmentUrl(dev.compiledEntry, dev.base)
+      const preview = (await import(/* @vite-ignore */ compiledUrl)) as PluginModule & {
+        developmentStyles?: string
+      }
+      assertActive()
+      if (typeof preview.developmentStyles !== "string") throw new Error("应用预览资源格式不正确。")
+      return { module: preview, developmentStyles: preview.developmentStyles }
+    }
+  } catch (error) {
+    // A fresh document can retry URLs in the browser's failed module graph.
+    if (moduleLoadInterrupted(error)) {
+      throw new ApiError(
+        "应用资源加载中断，请刷新页面后重试。",
+        "connection",
+        0,
+        "plugin_module_load_failed",
+      )
+    }
+    throw error
+  }
+}
+
 function businessPath(path: string) {
   const relative = path.replace(/^\/(?!\/)/, "")
   if (!relative || /[:#\\\x00-\x20]/.test(relative) || path.startsWith("//"))
@@ -112,6 +145,7 @@ export async function mountPlugin(options: {
   onDevelopmentError?: (message: string) => void
 }): Promise<{ dispose(): void; setActive(active: boolean): void }> {
   const { host, plugin, child, epoch, signal, notify } = options
+  const styleController = new AbortController()
   const links: HTMLLinkElement[] = []
   const root = document.createElement("div")
   root.dataset.pluginRoot = plugin.id
@@ -148,6 +182,7 @@ export async function mountPlugin(options: {
   const dispose = () => {
     if (disposed) return
     disposed = true
+    styleController.abort()
     window.clearTimeout(monitor)
     developmentStatus?.remove()
     compiledStyles?.remove()
@@ -198,44 +233,17 @@ export async function mountPlugin(options: {
       ? developmentUrl(entry.entry, plugin.id, dev)
       : pluginAssetUrl(entry.entry, plugin.id, entry.version)
     const styles = entry.styles.map((value) => pluginAssetUrl(value, plugin.id, entry.version))
-    await Promise.all(styles.map((href) => stylesheet(href, signal, links)))
-    assertActive()
-    let module: PluginModule
-    let compiled = false
-    try {
-      try {
-        module = (await import(/* @vite-ignore */ entryUrl)) as PluginModule
-      } catch (error) {
-        if (dev?.compiledEntry === undefined || !moduleLoadInterrupted(error)) throw error
-        assertActive()
-        const compiledUrl = compiledDevelopmentUrl(dev.compiledEntry, dev.base)
-        const preview = (await import(/* @vite-ignore */ compiledUrl)) as PluginModule & {
-          developmentStyles?: string
-        }
-        assertActive()
-        if (typeof preview.developmentStyles !== "string") throw Error("应用预览资源格式不正确。")
-        if (preview.developmentStyles) {
-          compiledStyles = document.createElement("style")
-          compiledStyles.textContent = preview.developmentStyles
-          document.head.append(compiledStyles)
-        }
-        module = preview
-        compiled = true
-      }
-    } catch (error) {
-      // A fresh document can retry URLs in the browser's failed module graph.
-      if (moduleLoadInterrupted(error)) {
-        throw new ApiError(
-          "应用资源加载中断，请刷新页面后重试。",
-          "connection",
-          0,
-          "plugin_module_load_failed",
-        )
-      }
-      throw error
-    }
+    const [, { module, developmentStyles }] = await Promise.all([
+      Promise.all(styles.map((href) => stylesheet(href, styleController.signal, links))),
+      loadPluginModule(entryUrl, dev, assertActive),
+    ])
     assertActive()
     if (typeof module.mount !== "function") throw new Error("应用入口缺少挂载方法，请联系管理员。")
+    if (developmentStyles) {
+      compiledStyles = document.createElement("style")
+      compiledStyles.textContent = developmentStyles
+      document.head.append(compiledStyles)
+    }
     document.body.append(overlay)
     const context: PluginContext = {
       child: { ...child },
@@ -286,6 +294,7 @@ export async function mountPlugin(options: {
       },
     }
     if (dev) {
+      const compiled = developmentStyles !== undefined
       developmentStatus = document.createElement("p")
       developmentStatus.setAttribute("role", "status")
       developmentStatus.textContent = `开发模式 · ${compiled ? "前端编译预览，刷新获取改动" : "前端源码热更新"} · 后端${dev.backend ? "源码运行" : "已安装版本"}`

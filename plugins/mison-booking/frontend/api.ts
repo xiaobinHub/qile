@@ -56,7 +56,8 @@ type PluginContextLike = {
   ): Promise<T>
 }
 
-export const getBootstrap = (context: PluginContextLike) => request<Bootstrap>(context, "bootstrap")
+export const getBootstrap = (context: PluginContextLike, { includeDetails = true } = {}) =>
+  request<Bootstrap>(context, includeDetails ? "bootstrap" : "bootstrap?details=0")
 export const getTeachers = (
   context: PluginContextLike,
   query: URLSearchParams,

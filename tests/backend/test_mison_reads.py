@@ -88,6 +88,54 @@ class ReadAdapterTests(unittest.TestCase):
         with self.assertRaises(auth.AuthError) as failure: api.contracts(self.client)
         self.assertEqual(failure.exception.code, 'CONTRACT_SELECTION_REQUIRED')
 
+    def test_startup_bootstrap_reads_binding_and_pending_operations_without_mison(self):
+        context = {'capabilities': ['plugin.external-operations']}
+        session = {'status': 'connected', 'bindingRevision': 7, 'token': 'synthetic-credential'}
+        pending = {'operationId': 'pending', 'kind': 'book', 'state': 'uncertain', 'stageVersion': 1}
+        with patch.object(auth, 'session', return_value=session), \
+             patch.object(auth, 'bridge', return_value={'operations': [pending]}) as bridge, \
+             patch.object(api, 'Client', return_value=self.client):
+            startup = handle_request(context, 'bootstrap?details=0', 'GET', {})['data']
+            self.assertEqual(startup['connection']['status'], 'connected')
+            self.assertEqual(startup['connection']['bindingRevision'], 7)
+            self.assertNotIn('token', startup['connection'])
+            self.assertEqual(startup['unresolvedOperations'][0]['operationId'], 'pending')
+            bridge.assert_called_once_with(context, 'operation.list', {})
+            self.assertIsNone(startup['upcomingCount'])
+            self.assertEqual(self.client.calls, [])
+
+            details = handle_request(context, 'bootstrap', 'GET', {})['data']
+            self.assertEqual(details['upcomingCount'], 0)
+            self.assertEqual(details['connection']['contract']['id'], '70001')
+            self.assertEqual([name for name, _ in self.client.calls],
+                             ['myOneToOneList', 'myCourseList', 'getLiveList'])
+
+    def test_unfiltered_first_page_returns_before_loading_more_teachers_or_time_slots(self):
+        self.client.smart_count = 30
+        self.client.search_pages = {
+            1: [self.client.teacher(i) for i in range(101, 111)],
+            2: [self.client.teacher(i) for i in range(106, 116)],
+            3: [self.client.teacher(i) for i in range(116, 126)],
+        }
+        first = api.teacher_query(self.client, {})
+        self.assertEqual([name for name, _ in self.client.calls],
+                         ['myOneToOneList', 'myCourseList', 'onevoneSearchTeacher', 'getTeacherLabelGroups'])
+        self.assertEqual([row['id'] for row in first['items']], [str(i) for i in range(101, 111)])
+        self.assertFalse(first['complete'])
+        self.assertIsNone(first['total'])
+        self.assertIsNotNone(first['nextCursor'])
+
+        self.client.calls.clear()
+        self.assertEqual(api.filters(self.client)['timeSlots'], ['19:00', '19:30'])
+        self.assertEqual(self.client.calls, [('onevoneTimeTemplateV2', {})])
+        self.client.calls.clear()
+        rest = api.teacher_query(self.client, {'cursor': first['nextCursor']})
+        self.assertEqual([(name, body['page']) for name, body in self.client.calls],
+                         [('onevoneSearchTeacher', 2), ('onevoneSearchTeacher', 3)])
+        self.assertEqual([row['id'] for row in rest['items']], [str(i) for i in range(111, 126)])
+        self.assertEqual(rest['total'], 25)
+        self.assertTrue(rest['complete'])
+
     def test_teacher_pagination_deduplicates_repeated_normal_pool(self):
         ordinary = [self.client.teacher(i) for i in range(101, 121)]
         self.client.smart_count = 20
@@ -298,7 +346,10 @@ class ReadAdapterTests(unittest.TestCase):
         for query in ({'date': 'yesterday'}, {'times': '99:99'}, {'labelIds': '99999'}, {'favoritesOnly': True}):
             with self.subTest(query=query), self.assertRaises(auth.AuthError): api.teacher_query(self.client, query)
         self.client.smart_count = 1000
-        with self.assertRaises(auth.AuthError) as error: api.teacher_query(self.client, {})
+        first = api.teacher_query(self.client, {})
+        self.assertIsNotNone(first['nextCursor'])
+        with self.assertRaises(auth.AuthError) as error:
+            api.teacher_query(self.client, {'cursor': first['nextCursor']})
         self.assertEqual(error.exception.code, 'UPSTREAM_SCHEMA_CHANGED')
 
     def test_avatars_are_direct_allowlisted_cdn_urls(self):
