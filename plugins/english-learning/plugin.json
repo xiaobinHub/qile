@@ -1,0 +1,18 @@
+{
+  "manifestVersion": 1,
+  "id": "english-learning",
+  "version": "1.0.25",
+  "type": "page",
+  "name": "英语学习",
+  "description": "整理单词、记录读写、生成字帖，收录句子和短对话。",
+  "instructions": "在单词书批量录入单词、记录会读和会写的情况，或选词生成字帖。在句子练习录入文本，直接在列表卡片上阅读全文并标记掌握情况。",
+  "platformApi": { "major": 1, "minMinor": 4 },
+  "frontendApi": { "major": 1, "minMinor": 1 },
+  "frontend": { "entry": "frontend/entry.js", "styles": ["frontend/style.css"] },
+  "backend": { "entryModule": "english_learning_plugin", "requestTimeoutSeconds": 15 },
+  "configSchema": "schemas/config.json",
+  "dataSchemaVersion": 1,
+  "capabilities": ["plugin.private-state"],
+  "tasks": [],
+  "events": []
+}

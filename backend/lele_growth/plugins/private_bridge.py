@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import time
 import uuid
 
 from lele_growth.child_service import require
@@ -27,6 +28,11 @@ class PluginBridge:
         job = actor_id is None and isinstance(context.get('jobId'), str)
         require(isinstance(plugin_id, str) and isinstance(child_id, str) and (isinstance(actor_id, str) or job),
                 403, '插件上下文不正确。', 'plugin_context_invalid')
+
+        if plugin_id == 'english-learning' or action.startswith('english.'):
+            require(plugin_id == 'english-learning' and action.startswith('english.'),
+                    403, '此插件不能执行该学习操作。', 'plugin_capability_denied')
+            return self._english(context, action.removeprefix('english.'), payload)
 
         def work(cur):
             current = active_context(cur, plugin_id, child_id)
@@ -109,6 +115,65 @@ class PluginBridge:
                 operation_context = admitted_context(cur, current, context, action, payload)
             return self._operation(cur, current, operation_context, action, payload)
         return self.service.transaction(work)
+
+    def _english(self, context, action, payload):
+        from lele_growth.english_learning import domain, generation
+
+        actor = context.get('actorId')
+        job_id = context.get('jobId')
+        is_job = job_id is not None
+        require((is_job and actor is None and action == 'generate') or
+                (not is_job and isinstance(actor, str) and action != 'generate'),
+                403, '学习任务无权执行该操作。', 'plugin_capability_denied')
+        settings = action in {'settings', 'settings-save', 'settings-test'}
+        needed = {'plugin.private-state'}
+        if settings or is_job:
+            needed.add('plugin.credentials')
+        if is_job:
+            needed.add('plugin.jobs.schedule')
+            try:
+                job_id = str(uuid.UUID(job_id))
+            except (ValueError, TypeError, AttributeError):
+                require(False, 403, '学习任务身份不正确。', 'plugin_job_revoked')
+            require(type(context.get('jobAttempt')) is int and context['jobAttempt'] > 0,
+                    403, '学习任务身份不正确。', 'plugin_job_revoked')
+
+        def transact(callback):
+            def work(cur):
+                current = active_context(cur, 'english-learning', context['childId'])
+                assert_fences(current, context)
+                require(time.time() < context.get('expiresAt', 0) and current['version'] == context.get('version'),
+                        403, '学习操作已到期。', 'plugin_context_revoked')
+                require(needed <= set(current['capabilities']) and needed <= set(context.get('capabilities', [])),
+                        403, '插件未获学习操作能力。', 'plugin_capability_denied')
+                if is_job:
+                    cur.execute("""SELECT 1 FROM lele.plugin_jobs WHERE id=%s AND plugin_id=%s AND child_id=%s
+                        AND task_id='generate-learning' AND status='running' AND NOT cancel_requested
+                        AND lease_until>now() AND attempt=%s AND generation=%s AND config_revision=%s
+                        AND release_epoch=%s AND release_id=%s FOR SHARE""",
+                        (job_id, current['plugin_id'], current['child_id'], context['jobAttempt'],
+                         current['generation'], current['configRevision'], current['releaseEpoch'], current['releaseId']))
+                    require(cur.fetchone() is not None, 409, '生成任务已失效。', 'plugin_job_revoked')
+                else:
+                    cur.execute("""SELECT 1 FROM lele.memberships m JOIN lele.users u ON u.id=m.user_id
+                        WHERE m.child_id=%s AND m.user_id=%s AND u.status='active' AND u.role='parent'
+                        AND NOT u.must_change_password
+                        FOR SHARE OF m,u""", (current['child_id'], actor))
+                    require(cur.fetchone() is not None, 403, '没有此孩子的访问权限。', 'membership_revoked')
+                current['canConfigure'] = actor == current['owner_id']
+                current['actorId'] = actor
+                require(not settings or current['canConfigure'], 403, '仅负责人可以配置模型。', 'OWNER_REQUIRED')
+                result = callback(cur, current)
+                if action == 'library':
+                    result['canConfigure'] = current['canConfigure']
+                return result
+            return self.service.transaction(work)
+
+        if settings or is_job:
+            result = generation.handle(transact, action, payload, self.service, self.vault)
+        else:
+            result = domain.handle(transact, action, payload)
+        return {'ok': True, 'data': result}
 
     @staticmethod
     def _job_access(cur, current, context, action, payload=None):

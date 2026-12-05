@@ -22,12 +22,13 @@ class PluginManifestTests(unittest.TestCase):
             self.assertEqual(value,validated); validated['capabilities'].clear()
             self.assertEqual(len(value['capabilities']),2)
 
-    def test_platform_13_supports_auto_booking_and_older_plugins_without_changing_frontend_protocol(self):
+    def test_platform_14_supports_english_learning_and_older_plugins_without_changing_frontend_protocol(self):
         value = {**manifest(), 'platformApi': {'major': 1, 'minMinor': 2}}
         self.assertEqual(validate_manifest(value), value)
         self.assertEqual(validate_manifest({**value, 'platformApi': {'major': 1, 'minMinor': 3}})['platformApi']['minMinor'], 3)
+        self.assertEqual(validate_manifest({**value, 'platformApi': {'major': 1, 'minMinor': 4}})['platformApi']['minMinor'], 4)
         with self.assertRaises(ApiError):
-            validate_manifest({**value, 'platformApi': {'major': 1, 'minMinor': 4}})
+            validate_manifest({**value, 'platformApi': {'major': 1, 'minMinor': 5}})
 
     def test_invalid_identity_version_api_capability_unknown_fields_and_entries(self):
         edits=[{'id':'../escape'},{'id':'Upper'},{'version':'01.0.0'},{'version':'1.0.0/dev'},

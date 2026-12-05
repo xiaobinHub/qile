@@ -1,0 +1,54 @@
+.els-form {
+  width: min(100%, 650px);
+  margin: clamp(22px, 4vw, 48px) auto;
+}
+.els-form > .el-fields {
+  display: grid;
+  gap: 17px;
+}
+.els-field {
+  display: grid;
+  align-items: baseline;
+  grid-template-columns: minmax(95px, 0.32fr) minmax(0, 1fr);
+  gap: 7px 18px;
+}
+.els-field :is(input, select) {
+  width: 100%;
+}
+.els-field small {
+  display: block;
+  margin-top: 6px;
+}
+.els-note {
+  margin: 0;
+}
+.els-preview {
+  padding-top: 18px;
+  margin-top: 24px;
+  border-top: 1px solid var(--border);
+}
+.els-preview img {
+  display: block;
+  width: auto;
+  max-height: 290px;
+  max-width: 100%;
+  border-radius: var(--radius-card);
+}
+.els-preview audio {
+  width: min(100%, 380px);
+}
+.els-sense,
+.els-preview .el-stack {
+  margin-block: 12px;
+}
+.els-sense p {
+  margin: 3px 0;
+}
+@media (max-width: 540px) {
+  .els-field {
+    grid-template-columns: 1fr;
+  }
+  .els-form {
+    margin: 22px auto;
+  }
+}

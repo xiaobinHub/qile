@@ -1,0 +1,317 @@
+import { memo, useCallback, useRef, useState } from "react"
+import { Plus, Printer, Search } from "lucide-react"
+import { Switch } from "@shared/components/ui/switch"
+import { EntryDialog } from "./entry-dialog"
+import { EntryMenu, type EntryChange } from "./entry-menu"
+import { useListPosition, type WorkspaceViewport } from "./list-position"
+import { PageHeading } from "./page-heading"
+import { invoke, message, type Context, type Word } from "./shared"
+import { WordPrint } from "./word-print"
+import { defaultSheet } from "./word-sheet"
+import "./words.css"
+
+const wordSkills = [
+  { key: "canRead", label: "会读" },
+  { key: "canWrite", label: "会写" },
+] as const
+type WordSkill = (typeof wordSkills)[number]["key"]
+
+function skillKey(id: string, skill: WordSkill) {
+  return `${id}:${skill}`
+}
+
+export function useWordSkills(
+  context: Context,
+  patchWord: (id: string, patch: Partial<Pick<Word, WordSkill>>) => void,
+) {
+  const requests = useRef(new Map<string, boolean>())
+  const [pending, setPending] = useState<ReadonlyMap<string, boolean>>(() => new Map())
+
+  const save = useCallback(
+    async (id: string, skill: WordSkill, value: boolean) => {
+      const key = skillKey(id, skill)
+      const active = requests.current
+      if (active.has(key)) return
+      active.set(key, value)
+      setPending(new Map(active))
+      try {
+        await invoke(context, "wordbook-mastery", { id, [skill]: value })
+        if (!context.signal.aborted) patchWord(id, { [skill]: value })
+      } catch (error) {
+        if (!context.signal.aborted) context.notify(message(error))
+      } finally {
+        active.delete(key)
+        if (!context.signal.aborted) setPending(new Map(active))
+      }
+    },
+    [context, patchWord],
+  )
+
+  return { pending, save }
+}
+
+const WordSkillSwitch = memo(function WordSkillSwitch({
+  id,
+  skill,
+  label,
+  checked,
+  pending,
+  save,
+}: {
+  id: string
+  skill: WordSkill
+  label: string
+  checked: boolean
+  pending: boolean
+  save: ReturnType<typeof useWordSkills>["save"]
+}) {
+  return (
+    <Switch
+      className="cursor-pointer align-middle after:-inset-y-3.5 aria-disabled:cursor-wait aria-disabled:opacity-60"
+      aria-label={label}
+      checked={checked}
+      aria-disabled={pending}
+      onCheckedChange={(value) => void save(id, skill, value)}
+    />
+  )
+})
+
+export function Words({
+  context,
+  words,
+  skills,
+  refresh,
+  viewport,
+  openImport,
+  home,
+}: {
+  context: Context
+  words: Word[]
+  skills: ReturnType<typeof useWordSkills>
+  refresh: () => Promise<void>
+  viewport: WorkspaceViewport
+  openImport: () => void
+  home: () => void
+}) {
+  const [search, setSearch] = useState("")
+  const [skillFilters, setSkillFilters] = useState({ canRead: "", canWrite: "" })
+  const [selected, setSelected] = useState(new Set<string>())
+  const [sheet, setSheet] = useState<string[]>()
+  const [sheetOptions, setSheetOptions] = useState(defaultSheet)
+  const [operation, setOperation] = useState<EntryChange>()
+  const listViewport = useRef<HTMLDivElement>(null)
+  const { captureListPosition, headingRef } = useListPosition(viewport, !!sheet, listViewport)
+  const query = search.trim().toLowerCase()
+  const visible = words.filter(
+    (word) =>
+      word.source.toLowerCase().includes(query) &&
+      wordSkills.every(
+        ({ key }) => !skillFilters[key] || word[key] === (skillFilters[key] === "yes"),
+      ),
+  )
+  const checked = visible.filter((word) => selected.has(word.id)).length
+  const chosen = words.filter((word) => selected.has(word.id))
+
+  function select(ids: string[], checked: boolean) {
+    setSelected((previous) => {
+      const next = new Set(previous)
+      for (const id of ids) {
+        if (checked) next.add(id)
+        else next.delete(id)
+      }
+      return next
+    })
+  }
+  return (
+    <section className={`english-learning elw ${sheet ? "elw-sheet-page" : "elw-wordbook"}`}>
+      {sheet ? (
+        <>
+          <PageHeading
+            title="字帖预览"
+            back={{ label: "返回单词书", onClick: () => setSheet(undefined) }}
+            headingRef={headingRef}
+          />
+          <div className="elw-body">
+            <WordPrint
+              context={context}
+              words={sheet}
+              options={sheetOptions}
+              onOptionsChange={setSheetOptions}
+            />
+          </div>
+        </>
+      ) : (
+        <>
+          <PageHeading
+            title="单词书"
+            count={
+              visible.length === words.length
+                ? `共 ${words.length} 个单词`
+                : `${visible.length} / ${words.length} 个单词`
+            }
+            back={{ label: "返回英语学习", onClick: home }}
+            headingRef={headingRef}
+            actions={
+              <button type="button" onClick={openImport}>
+                <Plus size={17} aria-hidden="true" /> 批量录入
+              </button>
+            }
+          />
+          <div className="elw-body">
+            <div className="elw-toolbar">
+              <div className="elw-filters">
+                <label className="elw-search">
+                  <Search size={17} aria-hidden="true" />
+                  <input
+                    type="search"
+                    aria-label="搜索单词"
+                    placeholder="搜索单词"
+                    value={search}
+                    onChange={(event) => setSearch(event.target.value)}
+                  />
+                </label>
+                <div className="elw-skill-filters">
+                  {wordSkills.map(({ key, label }) => (
+                    <label key={key} className="elw-skill-filter">
+                      <span>{label}</span>
+                      <select
+                        aria-label={`按${label}筛选`}
+                        value={skillFilters[key]}
+                        onChange={(event) => {
+                          const value = event.target.value
+                          setSkillFilters((previous) => ({ ...previous, [key]: value }))
+                        }}
+                      >
+                        <option value="">全部</option>
+                        <option value="yes">是</option>
+                        <option value="no">否</option>
+                      </select>
+                    </label>
+                  ))}
+                </div>
+              </div>
+              <div className="elw-actions">
+                {chosen.length > 0 && <span className="elw-muted">已选 {chosen.length} 个</span>}
+                {chosen.length > 0 && (
+                  <button type="button" className="elw-link" onClick={() => setSelected(new Set())}>
+                    清空
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="elw-primary"
+                  disabled={!chosen.length}
+                  onClick={() => {
+                    captureListPosition()
+                    setSheet(chosen.map((word) => word.source))
+                  }}
+                >
+                  <Printer size={16} /> 生成字帖
+                </button>
+              </div>
+            </div>
+            <div
+              className="elw-word-scroll"
+              ref={listViewport}
+              role="region"
+              aria-label="单词列表"
+              tabIndex={0}
+            >
+              <table className="elw-table">
+                <thead>
+                  <tr>
+                    <th scope="col">
+                      <input
+                        type="checkbox"
+                        aria-label="全选当前结果"
+                        disabled={!visible.length}
+                        checked={checked > 0 && checked === visible.length}
+                        ref={(input) => {
+                          if (input) input.indeterminate = checked > 0 && checked < visible.length
+                        }}
+                        onChange={(event) =>
+                          select(
+                            visible.map((word) => word.id),
+                            event.target.checked,
+                          )
+                        }
+                      />
+                    </th>
+                    <th scope="col">单词</th>
+                    {wordSkills.map(({ key, label }) => (
+                      <th key={key} scope="col" className="elw-skill-column">
+                        {label}
+                      </th>
+                    ))}
+                    <th scope="col" className="elw-menu-column">
+                      <span className="sr-only">操作</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visible.map((word) => (
+                    <tr key={word.id} data-selected={selected.has(word.id)}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          aria-label={`选中 ${word.source}`}
+                          checked={selected.has(word.id)}
+                          onChange={(event) => select([word.id], event.target.checked)}
+                        />
+                      </td>
+                      <td>
+                        <span className="elw-spelling" lang="en">
+                          {word.source}
+                        </span>
+                      </td>
+                      {wordSkills.map(({ key, label }) => {
+                        const pending = skills.pending.get(skillKey(word.id, key))
+                        return (
+                          <td key={key}>
+                            <WordSkillSwitch
+                              id={word.id}
+                              skill={key}
+                              label={`${label} ${word.source}`}
+                              checked={pending ?? word[key]}
+                              pending={pending !== undefined}
+                              save={skills.save}
+                            />
+                          </td>
+                        )
+                      })}
+                      <td className="elw-menu-column">
+                        <EntryMenu
+                          context={context}
+                          entry={word}
+                          label={`操作 ${word.source}`}
+                          onChoose={setOperation}
+                        />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {!visible.length && (
+                <p className="elw-empty">
+                  {words.length ? "没有符合条件的单词。" : "单词书还是空的，可以一次粘贴多个单词。"}
+                </p>
+              )}
+            </div>
+          </div>
+          {operation && (
+            <EntryDialog
+              context={context}
+              kind="word"
+              change={operation}
+              close={() => setOperation(undefined)}
+              saved={async () => {
+                if (operation.action === "delete") select([operation.entry.id], false)
+                await refresh()
+              }}
+            />
+          )}
+        </>
+      )}
+    </section>
+  )
+}

@@ -7,4 +7,5 @@ httpx==0.28.1
 websockets==15.0.1
 oss2==2.19.1
 Pillow==13.0.0
+miniaudio==1.73
 certifi>=2026.10.19

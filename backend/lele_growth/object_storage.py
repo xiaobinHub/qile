@@ -79,7 +79,9 @@ class ObjectStorage:
             raise StoreError(HTTPStatus.BAD_REQUEST, '文件位置不正确。')
         return path
 
-    def put(self, key, image):
+    def put(self, key, image, *, max_bytes=MAX_IMAGE_BYTES):
+        if not 0 < len(image.content) <= max_bytes:
+            raise StoreError(HTTPStatus.BAD_REQUEST, '文件大小不正确。')
         if not self.config:
             raise StoreError(HTTPStatus.SERVICE_UNAVAILABLE, '图片存储尚未配置，请联系管理员。')
         if self.config['provider'] == 'test-filesystem':
@@ -100,29 +102,35 @@ class ObjectStorage:
             except Exception:
                 raise StoreError(HTTPStatus.SERVICE_UNAVAILABLE, '图片上传暂时失败，请保留输入并重试原上传。') from None
         # Verify actual bytes before the database can reference the object.
-        if self.get(key, image.sha256) != image.content:
+        if self.get(key, image.sha256, max_bytes=max_bytes) != image.content:
             raise StoreError(HTTPStatus.SERVICE_UNAVAILABLE, '图片上传校验失败，请重试。')
 
-    def get(self, key, sha256):
+    def get(self, key, sha256, *, max_bytes=MAX_IMAGE_BYTES):
         if not self.config:
             raise StoreError(HTTPStatus.SERVICE_UNAVAILABLE, '图片存储尚未配置，请联系管理员。')
         try:
             if self.config['provider'] == 'test-filesystem':
-                with self._path(key).open('rb') as stream:
-                    content = stream.read(MAX_IMAGE_BYTES + 1)
+                stream = self._path(key).open('rb')
             else:
-                result = self.bucket.get_object(key)
-                try:
-                    content = result.read(MAX_IMAGE_BYTES + 1)
-                finally:
-                    result.close()
+                stream = self.bucket.get_object(key)
+            try:
+                # OSS may return a short chunk before EOF. Read one extra byte
+                # so a longer object can never pass as its valid prefix.
+                content = bytearray()
+                while len(content) <= max_bytes:
+                    chunk = stream.read(min(64 * 1024, max_bytes + 1 - len(content)))
+                    if not chunk:
+                        break
+                    content.extend(chunk)
+            finally:
+                stream.close()
         except StoreError:
             raise
         except Exception:
             raise StoreError(HTTPStatus.SERVICE_UNAVAILABLE, '图片暂时无法读取，请稍后重试。') from None
-        if len(content) > MAX_IMAGE_BYTES or hashlib.sha256(content).hexdigest() != sha256:
+        if len(content) > max_bytes or hashlib.sha256(content).hexdigest() != sha256:
             raise StoreError(HTTPStatus.SERVICE_UNAVAILABLE, '图片完整性校验失败，请联系管理员。')
-        return content
+        return bytes(content)
 
     def delete(self, key):
         if not self.config:
