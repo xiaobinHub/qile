@@ -11,7 +11,7 @@ const net = require("node:net")
 const crypto = require("node:crypto")
 const assert = require("node:assert/strict")
 const root = path.resolve(__dirname, "../..")
-const python = path.join(root, ".venv/bin/python")
+const python = process.env.LELE_TEST_PYTHON || path.join(root, ".venv/bin/python")
 const fixture = path.join(root, "data/testing/demo-plugins")
 const out = "/tmp/lele-demo-plugin-qa"
 const ports = { parent: 19087, admin: 19088 }
@@ -1099,6 +1099,12 @@ async function independentDeployments() {
     const otherWorker = await probe("health", other, "1.0.0")
     assert.ok(originalWorker.ok && Number.isInteger(originalWorker.pid))
     let oldRelease = prior.releaseId
+    const draft = id === "demo-page" ? dad.getByLabel("Demo 记录内容", { exact: true }) : null
+    if (draft) {
+      await mount()
+      await draft.fill("发布切换期间的未提交草稿")
+      await draft.evaluate((node) => { node.dataset.releaseDraft = "retained" })
+    }
     const before = await snapshot()
     const ownCollection = id === "demo-page" ? "entries" : "isolation"
     const ownData = durableRecords(before, id, ownCollection)
@@ -1116,8 +1122,9 @@ async function independentDeployments() {
       const info = ok(await runtime(id, "info"))
       assert.equal(info.version, expected)
       assert.deepEqual(info.config, beforeConfig)
-      const old = await runtime(id, "info", "GET", undefined, { release: oldRelease })
-      assert.equal(old.kind, "plugin_version_changed")
+      const old = ok(await runtime(id, "info", "GET", undefined, { release: oldRelease }))
+      assert.equal(old.releaseId, info.releaseId)
+      assert.equal(old.version, expected)
       oldRelease = info.releaseId
       const worker = await probe("health", id, expected)
       assert.ok(worker.ok && Number.isInteger(worker.pid))
@@ -1147,13 +1154,20 @@ async function independentDeployments() {
       )
       assert.ok(processes.every((child) => child.exitCode === null && !child.killed))
       evidence[id + "-" + mode] = { deployment: result, worker, corePids: pids }
-      if (id === "demo-page") {
-        await dad.reload()
-        await dad.locator('[data-view="plugin:demo-page"]').waitFor()
-        await mount()
-        assert.equal(JSON.parse(await dad.locator("[data-info]").textContent()).version, expected)
+      if (draft) {
         await applications(dad)
+        await mount()
+        assert.equal(await draft.inputValue(), "发布切换期间的未提交草稿")
+        assert.equal(await draft.getAttribute("data-release-draft"), "retained")
+        await dad.getByRole("button", { name: "刷新记录", exact: true }).click()
+        await eventually("mounted page reads the current version", async () =>
+          JSON.parse(await dad.locator("[data-info]").textContent()).version === expected,
+        )
       }
+    }
+    if (draft) {
+      await draft.fill("")
+      await applications(dad)
     }
   }
 }
@@ -1276,7 +1290,7 @@ const scenarios = [
     disposalAndResponsive,
   ],
   [
-    "each plugin independently updates 1.0.0→1.0.1 and rolls back, unchanged data/schema/config/core PIDs, stale release denied",
+    "each plugin updates and rolls back independently while old pages and requests use the active release",
     independentDeployments,
   ],
   [

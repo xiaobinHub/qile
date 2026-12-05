@@ -5,6 +5,7 @@ This is intentionally independent of the minimal-example browser fixtures.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -32,7 +33,7 @@ def main():
     assert all(not part.is_symlink() for part in [FOLDER, *FOLDER.parents])
     FOLDER.mkdir(parents=True, exist_ok=True, mode=0o700)
     FOLDER.chmod(0o700)
-    base = load_config(ROOT / "data/development/config.json")
+    base = load_config(os.environ.get("LELE_TEST_CONFIG") or ROOT / "data/development/config.json")
     assert base["environment"] == "development"
     connect = {**base["_connect"], "dbname": DATABASE}
     assert DATABASE == "lele_test_demo_plugins"

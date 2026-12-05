@@ -66,8 +66,6 @@ class PluginRuntimeService:
         self.enabled = set()
 
     def call(self, context, action, payload, *, timeout=None, development=None):
-        require(action in ('handle_request', 'handle_job', 'cancel_job') and isinstance(context, dict) and isinstance(payload, dict), 400)
-        (self.transport_signer or self.gateway.signer).verify(context)
         def check(cur):
             current = active_context(cur, context.get('pluginId'), context.get('childId'))
             assert_fences(current, context)
@@ -79,18 +77,27 @@ class PluginRuntimeService:
             selected = min(10, maximum) if timeout is None else timeout
             require(type(selected) in (int, float) and 0 < selected <= maximum <= 300, 400, '任务超时预算不正确。')
             return selected
-        require(development is None or isinstance(development, dict), 400)
-        fence = development or {}
-        with self.development.admission(context['pluginId'], fence.get('sessionId'), fence.get('revision')) as session:
-            require(session is None or session.get('releaseId') == context.get('releaseId'), 409,
-                    '安装版本已改变，请停止开发会话。', 'plugin_dev_incompatible')
-            selected = self.service.transaction(check)
-            token = self.admitted_generation.set(session)
-            try:
-                return self.supervisor.call(context, action, payload, timeout=selected,
-                                            development=session if session and session['backend'] else None)
-            finally:
-                self.admitted_generation.reset(token)
+        admitted = False
+        try:
+            require(action in ('handle_request', 'handle_job', 'cancel_job') and isinstance(context, dict) and isinstance(payload, dict), 400)
+            (self.transport_signer or self.gateway.signer).verify(context)
+            require(development is None or isinstance(development, dict), 400)
+            fence = development or {}
+            with self.development.admission(context['pluginId'], fence.get('sessionId'), fence.get('revision')) as session:
+                require(session is None or session.get('releaseId') == context.get('releaseId'), 409,
+                        '安装版本已改变，请停止开发会话。', 'plugin_dev_incompatible')
+                selected = self.service.transaction(check)
+                token = self.admitted_generation.set(session)
+                admitted = True
+                try:
+                    return self.supervisor.call(context, action, payload, timeout=selected,
+                                                development=session if session and session['backend'] else None)
+                finally:
+                    self.admitted_generation.reset(token)
+        except ApiError as error:
+            if not admitted:
+                error.dispatch_state = 'not_dispatched'
+            raise
 
     @contextmanager
     def worker_admission(self, context, development):
@@ -319,7 +326,10 @@ def create_app(config_path, root=None):
 
     @app.exception_handler(ApiError)
     async def api_error(request, error):
-        return JSONResponse({'error': error.error, 'kind': error.kind}, status_code=error.status)
+        response = {'error': error.error, 'kind': error.kind}
+        if error.dispatch_state:
+            response['dispatchState'] = error.dispatch_state
+        return JSONResponse(response, status_code=error.status)
 
     @app.post('/{operation}')
     async def operate(operation: str, request: Request):

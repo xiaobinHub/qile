@@ -297,6 +297,7 @@ function Application() {
                   suspendedPlugins.map((item) => (
                     <PluginBoundary key={`${item.childId}:${item.epoch}:${item.pluginId}`}>
                       <PluginPage
+                        actorId={user.id}
                         child={child}
                         epoch={item.epoch}
                         pluginId={item.pluginId}

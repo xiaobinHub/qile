@@ -71,7 +71,7 @@ async function api(page, url, method = "GET", body, headers = {}) {
       const me = await (await fetch("/api/auth/me")).json()
       const response = await fetch(url, {
         method,
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": me.csrfToken, ...headers },
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": me.csrfToken, "X-Plugin-Frontend-Api": "1.1", ...headers },
         body: body === undefined ? undefined : JSON.stringify(body),
       })
       return { status: response.status, ...(await response.json()) }
@@ -92,8 +92,10 @@ async function applications(page) {
   await page.locator("#pluginSearch").waitFor()
 }
 async function refresh(page) {
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")))
-  await wait(200)
+  const restoreApplications = await page.locator("#pluginSearch").isVisible()
+  await page.reload()
+  await page.locator(".topbar").waitFor()
+  if (restoreApplications) await applications(page)
 }
 async function screenshot(page, name) {
   await page.screenshot({ path: path.join(out, name + ".png"), fullPage: true })
@@ -238,7 +240,8 @@ async function eventually(fn) {
     check("admin real UI publishes plugin")
     const scripts = []
     dad.on("request", (request) => {
-      if (request.url().includes("/plugin-assets/") && request.url().endsWith(".js"))
+      const assetPath = new URL(request.url()).pathname
+      if (assetPath.startsWith("/plugin-assets/") && assetPath.endsWith(".js"))
         scripts.push(request.url())
     })
     await login(dad, "plugindad", passwords.dad, "parent", state.childId)

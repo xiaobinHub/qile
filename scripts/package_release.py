@@ -19,6 +19,7 @@ FILES = (
     "README.md", "pyproject.toml", "requirements.txt",
     "deploy/run.py", "deploy/manage.py", "deploy/migrate_legacy.py", "deploy/README.md", "deploy/lele-growth@.service",
     "deploy/plugins.py", "deploy/plugin_runtime.py", "deploy/lele-growth-plugin-runtime.service", "deploy/plugin-runtime.env.example",
+    "deploy/zhishudali_binding.py", "deploy/zhishudali_receipts.py",
     "deploy/nginx.example.conf", "deploy/production.env.example",
     "config/README.md", "config/production.example.json",
     "config/object-storage.example.json", "licenses/Inter-OFL.txt",

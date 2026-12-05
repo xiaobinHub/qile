@@ -1,0 +1,31 @@
+{
+  "manifestVersion": 1,
+  "id": "zhishudali",
+  "version": "1.0.45",
+  "type": "page",
+  "name": "知书达理",
+  "description": "查询佛山图书馆馆藏，收藏图书、免邮借阅和查看订单物流。",
+  "instructions": "连接已绑定的佛山图书馆读者证后，使用找书、全库搜索和我的。免邮借阅需要对应书库的有效优惠券。",
+  "platformApi": { "major": 1, "minMinor": 4 },
+  "frontendApi": { "major": 1, "minMinor": 1 },
+  "frontend": { "entry": "frontend/entry.js", "styles": ["frontend/style.css"] },
+  "backend": { "entryModule": "zhishudali", "requestTimeoutSeconds": 45 },
+  "configSchema": "schemas/config.json",
+  "dataSchemaVersion": 1,
+  "capabilities": [
+    "plugin.private-state",
+    "plugin.credentials",
+    "plugin.external-operations",
+    "plugin.jobs.schedule"
+  ],
+  "tasks": [
+    {
+      "id": "renew-session",
+      "intervalSeconds": 60,
+      "misfirePolicy": "latest",
+      "timeoutSeconds": 35
+    }
+  ],
+  "events": [],
+  "icons": []
+}

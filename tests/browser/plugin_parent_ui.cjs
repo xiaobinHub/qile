@@ -807,30 +807,50 @@ async function run() {
 
     await page.locator('[data-view="plugin:page-demo"]').click()
     await page.getByText("应用儿童：甲", { exact: true }).waitFor()
+    const mountedRoot = page.locator('[data-plugin-root="page-demo"]')
+    await mountedRoot.evaluate((element) => { element.dataset.draft = "preserve" })
+    const updateGate = gate("a:page-demo:runtime")
+    await mountedRoot.locator("[data-plugin-api]").click()
+    await updateGate.captured
     getPlugin("a", "page-demo").operationState = "updating"
     getPlugin("a", "page-demo").effectiveEnabled = false
-    await page.locator('[data-view="calendar"]').click()
-    await page.locator('[data-view="plugin:page-demo"]').click()
-    await page.getByRole("heading", { name: "应用更新中", exact: true }).waitFor()
-    assert.equal(await page.locator('[data-view="plugin:page-demo"]').count(), 1)
-    assert.equal(await page.locator("[data-plugin-root]").count(), 0)
+    async function refreshPluginStatus() {
+      await page.locator('[data-view="calendar"]').click()
+      const status = page.waitForResponse((response) => response.url().endsWith("/api/children/a/plugins/status"))
+      await page.locator('[data-view="plugin:page-demo"]').click()
+      await (await status).finished()
+      await mountedRoot.waitFor({ state: "visible" })
+      assert.equal(await mountedRoot.getAttribute("data-draft"), "preserve")
+    }
+    await refreshPluginStatus()
     Object.assign(getPlugin("a", "page-demo"), {
       operationState: "ready",
       effectiveEnabled: true,
       version: "1.1.0",
       releaseId: "page-demo-r2",
     })
-    await page.locator('[data-view="calendar"]').click()
+    await refreshPluginStatus()
+    updateGate.release()
+    await page.waitForFunction(
+      () => window.__pluginEvents?.filter((e) => e === "api:响应-a").length >= 2,
+    )
+    await mountedRoot.locator("[data-plugin-api]").click()
+    await page.waitForFunction(
+      () => window.__pluginEvents?.filter((e) => e === "api:响应-a").length >= 3,
+    )
+    assert.equal(state.runtimeCalls.at(-1).release, "page-demo-r1")
+    assert.equal(state.assets.includes("/plugin-assets/page-demo/1.1.0/entry.js"), false)
+    await page.goto(`${origin}/parent-assets/`)
     await page.locator('[data-view="plugin:page-demo"]').click()
     await page.getByText("应用儿童：甲", { exact: true }).waitFor()
     assert.ok(state.assets.includes("/plugin-assets/page-demo/1.1.0/entry.js"))
     await page.locator("[data-plugin-api]").click()
     await page.waitForFunction(
-      () => window.__pluginEvents?.filter((e) => e === "api:响应-a").length >= 2,
+      () => window.__pluginEvents?.includes("api:响应-a"),
     )
     assert.equal(state.runtimeCalls.at(-1).release, "page-demo-r2")
     checks.push(
-      "updating tab placeholder survives, old instance disposed, new release mounts with new header",
+      "mounted page and in-flight response survive release changes, fresh entry uses the new bundle",
     )
 
     await settings(page)
@@ -1040,11 +1060,14 @@ async function run() {
 
     await page.locator('[data-view="plugin:page-demo"]').click()
     await page.getByText("应用儿童：甲", { exact: true }).waitFor()
+    await mountedRoot.evaluate((element) => { element.dataset.draft = "before-status-error" })
     state.offlineStatus = true
     await page.locator('[data-view="calendar"]').click()
     await page.locator('[data-view="plugin:page-demo"]').click()
     await page.getByRole("heading", { name: "应用状态未确认", exact: true }).waitFor()
-    assert.equal(await page.locator("[data-plugin-root]").count(), 0)
+    assert.equal(await mountedRoot.count(), 1)
+    assert.equal(await mountedRoot.isVisible(), false)
+    assert.equal(await mountedRoot.getAttribute("data-draft"), "before-status-error")
     assert.equal(await page.locator('[data-view="plugin:page-demo"]').isDisabled(), true)
     const callsBeforeUnconfirmed = state.runtimeCalls.length
     const unconfirmedApi = await page.evaluate(async () => {
@@ -1128,7 +1151,7 @@ async function run() {
     )
     await dialog.getByRole("button", { name: "关闭", exact: true }).last().click()
     checks.push(
-      "unconfirmed status blocks management/config/open/business operations, disposes active code, and refresh recovers without clearing drafts or reloading config",
+      "unconfirmed status pauses plugin access with the mounted page hidden, then refresh restores access",
     )
 
     await page.setViewportSize({ width: 390, height: 844 })
@@ -1164,7 +1187,7 @@ async function run() {
     future.version = "1.0.99"
     future.releaseId = "page-demo-future"
     future.frontendApi = { major: 1, minMinor: 2 }
-    await page.locator('[data-view="calendar"]').click()
+    await page.goto(`${origin}/parent-assets/`)
     await page.locator('[data-view="plugin:page-demo"]').click()
     await page.getByRole("heading", { name: "应用加载失败", exact: true }).waitFor()
     await page.getByText("此应用需要新版页面，请刷新整个页面后重试。", { exact: true }).waitFor()

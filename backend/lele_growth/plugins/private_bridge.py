@@ -5,8 +5,8 @@ from datetime import datetime, timezone
 import uuid
 
 from lele_growth.child_service import require
-from . import private_store
-from .policy import active_context, assert_fences, row_dict
+from . import library_sessions, private_store
+from .policy import active_context, assert_fences, load_context, row_dict
 
 
 class PluginBridge:
@@ -29,11 +29,29 @@ class PluginBridge:
                 403, '插件上下文不正确。', 'plugin_context_invalid')
 
         def work(cur):
+            if plugin_id == library_sessions.PLUGIN_ID and action == 'operation.finish' and not job:
+                from .external_operations import finish_admitted
+                current = load_context(cur, plugin_id, child_id)
+                outcome = finish_admitted(cur, current, context, payload)
+                if outcome is not None:
+                    return outcome
             current = active_context(cur, plugin_id, child_id)
             assert_fences(current, context)
             task_id = None
             if job:
                 task_id = self._job_access(cur, current, context, action, payload)
+            if action.startswith('library.'):
+                require(plugin_id == library_sessions.PLUGIN_ID and action in library_sessions.ACTIONS,
+                        403, '图书馆会话能力不适用于此操作。', 'plugin_capability_denied')
+                for capability in ('plugin.credentials', 'plugin.private-state'):
+                    self._capability(current, capability)
+                    require(capability in context.get('capabilities', []), 403, '请求未获图书馆会话能力。', 'plugin_capability_denied')
+                return library_sessions.handle(cur, current, context, action, payload, self.vault)
+            if plugin_id == library_sessions.PLUGIN_ID:
+                collection = payload.get('collection')
+                require(not action.startswith('session.') and not (action.startswith('private.')
+                        and isinstance(collection, str) and collection in library_sessions.RESERVED_COLLECTIONS),
+                        403, '图书馆登录状态由宿主管理。', 'plugin_capability_denied')
             if action.startswith('autoBooking.'):
                 require(plugin_id == 'mison-booking', 403, '此插件不能自动约课。', 'plugin_capability_denied')
                 for capability in ('plugin.private-state', 'plugin.credentials', 'plugin.jobs.schedule', 'plugin.external-operations'):
@@ -42,7 +60,8 @@ class PluginBridge:
                 return auto_booking.handle(cur, current, context, action, payload, vault=self.vault)
             require(action in ('actor.info', 'private.get', 'private.put', 'private.delete',
                                'credential.get', 'session.get', 'session.begin', 'session.finish', 'session.fail', 'session.disconnect', 'session.invalidate', 'operation.begin', 'operation.mark-dispatch',
-                               'operation.stage', 'operation.finish', 'operation.get', 'operation.list',
+                               'operation.stage', 'operation.finish', 'operation.get', 'operation.list', 'operation.check-dispatch', 'operation.find-order',
+                               'operation.close-member',
                                'courseSync.get', 'courseSync.check', 'courseSync.preview', 'courseSync.save', 'courseSync.run', 'courseSync.purge'),
                     400, '插件Bridge动作不存在。', 'plugin_bridge_action_unavailable')
             if action == 'actor.info':
@@ -114,7 +133,8 @@ class PluginBridge:
     def _job_access(cur, current, context, action, payload=None):
         # Runtime signature and active invocation admission are checked before
         # this bridge. Recheck the live DB lease/attempt in the write transaction.
-        require(current['plugin_id'] == 'mison-booking'
+        is_library = current['plugin_id'] == library_sessions.PLUGIN_ID
+        require((is_library or current['plugin_id'] == 'mison-booking')
             and {'plugin.jobs.schedule', 'plugin.credentials', 'plugin.private-state'} <= set(context.get('capabilities', [])),
             403, '后台任务不能执行此动作。', 'plugin_capability_denied')
         try:
@@ -124,14 +144,16 @@ class PluginBridge:
         attempt = context.get('jobAttempt')
         require(type(attempt) is int and attempt > 0, 403, '后台任务身份不正确。', 'plugin_job_revoked')
         cur.execute("""SELECT task_id FROM lele.plugin_jobs WHERE id=%s AND plugin_id=%s AND child_id=%s
-AND task_id IN ('sync-courses','auto-booking') AND status='running' AND NOT cancel_requested AND lease_until>now()
+AND task_id=ANY(%s) AND status='running' AND NOT cancel_requested AND lease_until>now()
 AND attempt=%s AND generation=%s AND config_revision=%s AND release_epoch=%s AND release_id=%s FOR SHARE""",
-            (job_id, current['plugin_id'], current['child_id'], attempt, current['generation'],
+            (job_id, current['plugin_id'], current['child_id'], ['renew-session'] if is_library else ['sync-courses', 'auto-booking'], attempt, current['generation'],
              current['configRevision'], current['releaseEpoch'], current['releaseId']))
         row = cur.fetchone()
         require(row is not None, 409, '后台任务租约或运行资格已失效。', 'plugin_job_revoked')
         task_id = row[0]
-        if task_id == 'sync-courses':
+        if is_library:
+            allowed = action in library_sessions.JOB_ACTIONS
+        elif task_id == 'sync-courses':
             allowed = action in ('session.get', 'session.invalidate', 'courseSync.get', 'courseSync.run',
                                   'autoBooking.cleanup-logs')
         else:

@@ -1,0 +1,1105 @@
+/* Use Playwright for the installed plugin and its PC/iPad acceptance matrix. */
+const assert = require("node:assert/strict")
+const crypto = require("node:crypto")
+const fs = require("node:fs")
+const net = require("node:net")
+const os = require("node:os")
+const path = require("node:path")
+const { execFileSync, spawn } = require("node:child_process")
+const { chromium, webkit } = require("playwright")
+
+const root = path.resolve(__dirname, "../..")
+const python = process.env.LELE_TEST_PYTHON || path.join(root, ".venv/bin/python")
+const packageFile = process.argv[2]
+if (!packageFile || !process.env.LELE_TEST_CONFIG) {
+  throw Error(
+    "Pass the zhishudali package path and set LELE_TEST_CONFIG to the local test cluster.",
+  )
+}
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zhishudali-qa-"))
+const reportDir = process.env.LELE_ZHISHUDALI_REPORT_DIR || path.join(root, "output/zhishudali-qa")
+fs.mkdirSync(reportDir, { recursive: true })
+const password = "QA7-" + crypto.randomBytes(14).toString("hex")
+const children = []
+const browsers = []
+const checks = []
+const failures = []
+const image =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAE0lEQVR4nGM8cfsUAwwwwVl4OQB6TAJ1n4pjKgAAAABJRU5ErkJggg=="
+
+const PUB = "FS001FG001"
+const SMART = "FS001FG053"
+const libraries = [
+  { code: PUB, name: "预借书库", available: true },
+  { code: SMART, name: "智能立库", available: true },
+]
+const address = {
+  id: "11",
+  name: "样例收件人",
+  phone: "13900000123",
+  province: "广东省",
+  city: "佛山市",
+  area: "禅城区",
+  town: "",
+  detail: "隔离样例地址",
+  isDefault: true,
+}
+const coupon = {
+  id: "31",
+  title: "预借书库免邮券",
+  libraryCode: PUB,
+  libraryName: "预借书库",
+  beginDate: "2020-01-01",
+  endDate: "2099-12-31",
+  claimed: 1,
+  remaining: 1,
+  status: "usable",
+}
+const book = {
+  recordId: "101",
+  id: "101-fslib",
+  title: "南风古灶的故事",
+  author: "验收作者",
+  publisher: "验收出版社",
+  year: "2025",
+  isbn: "9787111128069",
+  place: "预借书库",
+  libCode: PUB,
+  canLoanCount: 3,
+  cover: "https://img1.doubanio.com/mpic/s123.jpg",
+  catalogRef: "fixture-book-ref",
+}
+const records = [
+  book,
+  ...Array.from({ length: 11 }, (_, index) => ({
+    ...book,
+    recordId: String(150 + index),
+    id: `b-${index}`,
+    title: [
+      "岭南民居",
+      "佛山陶艺",
+      "河流笔记",
+      "森林观测",
+      "少年天文学",
+      "读顺德",
+      "园林里的四季",
+      "我们的博物馆",
+      "南方鸟类",
+      "水乡记忆",
+      "小小地理学家",
+    ][index],
+  })),
+]
+const findRecords = [
+  { ...book, place: "佛山市图书馆主馆网络借阅书库·超长名称验收样例".repeat(2) },
+  { ...records[1], cover: "" },
+  ...records.slice(2),
+  ...Array.from({ length: 18 }, (_, index) => ({
+    ...book,
+    recordId: String(200 + index),
+    id: `page-book-${index}`,
+    title: `分页图书 ${index + 1}`,
+  })),
+]
+const selectBook = { recordId: book.recordId, libraryCode: PUB, volume: "1:1" }
+const cartEntry = { book, volume: "1:1", volumeLabel: "全册" }
+const quoteId = "81fd51ea-6481-48af-9d94-63e1bf8cb945"
+const ok = (data) => ({ ok: true, data })
+const pagination = (page, total, pageSize = 12) => ({
+  page,
+  pageSize,
+  total,
+  pages: Math.ceil(total / pageSize),
+  hasNextPage: page * pageSize < total,
+})
+
+function mockLibrary(initial = true, {
+  configured = true, failFirstNextPage = false, holdFirstFavoriteAdd = false, cartInitially = false,
+} = {}) {
+  let connected = initial,
+    favorite = false,
+    cart = cartInitially,
+    receipt = null
+  let submits = 0
+  let removals = 0
+  let removalError
+  let loseRemovalResponse = false
+  let loseSubmitResponse = false
+  let failFirstReceiptLookup = false
+  const operationResults = new Map()
+  let revision = initial ? 2 : 1
+  let captchaCount = 0
+  const seen = []
+  const findRequests = []
+  let releaseFavoriteAdd = () => {}
+  const favoriteAddGate = new Promise((resolve) => {
+    releaseFavoriteAdd = resolve
+  })
+  let holdFavoriteAdd = holdFirstFavoriteAdd
+  const session = () => ({
+    status: connected ? "connected" : "unbound",
+    configured,
+    canManageConnection: true,
+    bindingRevision: revision,
+    maskedAccount: connected ? "****1234" : null,
+  })
+  const member = () => ({
+    favorites: favorite ? [book.recordId] : [],
+    cart: cart ? [selectBook] : [],
+  })
+  async function respond(route) {
+    const request = route.request()
+    const runtimePath = new URL(request.url()).pathname.split("/runtime/")[1]
+    const scoped = /^binding\/([0-9]+)\/(.+)$/.exec(runtimePath)
+    if (!runtimePath.startsWith("auth/")) {
+      assert.equal(Number(scoped?.[1]), session().bindingRevision)
+    }
+    const endpoint = scoped?.[2] || runtimePath
+    const input = request.postDataJSON() ?? {}
+    seen.push(endpoint)
+    let result
+    switch (endpoint) {
+      case "auth/status":
+        result = session()
+        break
+      case "auth/captcha":
+        assert.equal(input.bindingRevision, revision)
+        result = { challengeId: "mock-challenge-" + ++captchaCount, image }
+        break
+      case "auth/login":
+        assert.equal(input.bindingRevision, revision)
+        assert.equal(input.challengeId, "mock-challenge-" + captchaCount)
+        assert.equal(input.username, "QA1234")
+        assert.equal(input.password, "fixture-library-password")
+        assert.equal(input.code, "AB123")
+        connected = true
+        revision++
+        result = session()
+        break
+      case "auth/disconnect":
+        assert.equal(input.bindingRevision, revision)
+        connected = false
+        revision++
+        result = session()
+        break
+      case "catalog/categories":
+        result = {
+          items: [
+            {
+              id: "a",
+              code: "A",
+              name: "文学",
+              children: [{ id: "a1", code: "A1", name: "儿童文学", children: [] }],
+            },
+            { id: "b", code: "B", name: "历史地理", children: [] },
+            { id: "c", code: "C", name: "自然科学", children: [] },
+          ],
+        }
+        break
+      case "catalog/libraries":
+        result = { items: libraries }
+        break
+      case "catalog/find": {
+        const { classno, keyword, page, pageSize } = input
+        assert.ok(classno)
+        assert.equal(pageSize, 20)
+        findRequests.push(input)
+        if (failFirstNextPage && classno === "A" && page === 2) {
+          failFirstNextPage = false
+          return route.fulfill({
+            json: {
+              ok: false,
+              error: { code: "UPSTREAM_TIMEOUT", message: "分页查询超时，请重试。" },
+            },
+          })
+        }
+        const matches = classno === "A" && !keyword ? findRecords : records
+        const start = (page - 1) * pageSize
+        result = {
+          items: matches.slice(start, start + pageSize),
+          pagination: pagination(page, matches.length, pageSize),
+        }
+        break
+      }
+      case "catalog/search":
+        result = {
+          items: [book, { ...book, libCode: SMART, id: "101-smart", place: "智能立库" }],
+          pagination: pagination(1, 2),
+        }
+        break
+      case "catalog/detail":
+        result = {
+          book,
+          description: "走进一座仍在使用的岭南古窑。",
+          warnings: [],
+          holdings: [
+            {
+              libraryCode: PUB,
+              name: "预借书库",
+              available: 3,
+              volumes: [{ value: "1:1", label: "全册" }],
+            },
+          ],
+        }
+        break
+      case "member/state":
+        result = member()
+        break
+      case "member/favorites":
+        result = { items: favorite ? [book] : [] }
+        break
+      case "member/favorites/add":
+        if (holdFavoriteAdd) {
+          holdFavoriteAdd = false
+          await favoriteAddGate
+        }
+        favorite = true
+        result = { ok: true, state: member() }
+        break
+      case "member/favorites/remove":
+        favorite = false
+        result = { ok: true, state: member() }
+        break
+      case "member/cart":
+        result = { items: cart ? [cartEntry] : [] }
+        break
+      case "member/cart/add":
+        assert.ok(input.operationId && input.items[0].volume === "1:1")
+        cart = true
+        result = { state: member(), added: [selectBook], alreadyPresent: [] }
+        break
+      case "member/cart/remove":
+        assert.ok(input.operationId)
+        if (removalError) return route.fulfill(removalError)
+        removals++
+        cart = false
+        operationResults.set(input.operationId, { state: "succeeded" })
+        if (loseRemovalResponse) {
+          return route.fulfill({
+            status: 503,
+            json: { kind: "plugin_updating", error: "应用服务暂不可用，请稍后重试。" },
+          })
+        }
+        result = { state: member() }
+        break
+      case "member/operations/close-if-unstarted":
+        assert.equal(input.path, "member/cart/remove")
+        result = operationResults.get(input.operationId) || { state: "cancelled" }
+        operationResults.set(input.operationId, result)
+        break
+      case "member/addresses":
+        result = { items: [address] }
+        break
+      case "member/coupons":
+        result = {
+          available: [],
+          mine: [coupon],
+          counts: { available: 0, mine: 1 },
+          claimEnabled: false,
+        }
+        break
+      case "checkout/context":
+        result = { cart: [cartEntry], addresses: [address], coupons: [coupon] }
+        break
+      case "checkout/prepare":
+        assert.deepEqual(input, {
+          items: [selectBook],
+          addressId: address.id,
+          coupons: [{ libraryCode: PUB, couponId: coupon.id }],
+        })
+        result = {
+          quote: {
+            id: quoteId,
+            expiresAt: new Date(Date.now() + 180000).toISOString(),
+            address,
+            count: 1,
+            amount: 0,
+            groups: [
+              { libraryCode: PUB, libraryName: "预借书库", items: [cartEntry], amount: 0, coupon },
+            ],
+          },
+        }
+        break
+      case "checkout/submit":
+        assert.equal(input.id, quoteId)
+        submits++
+        receipt = {
+          id: quoteId,
+          status: "submitted",
+          cleanup: "pending",
+          amount: 0,
+          count: 1,
+          message: "借阅订单已提交，借书车还有待清理的图书。",
+        }
+        result = receipt
+        if (loseSubmitResponse) {
+          failFirstReceiptLookup = true
+          return route.fulfill({ json: {} })
+        }
+        break
+      case "checkout/cleanup":
+        assert.equal(input.id, quoteId)
+        receipt = { ...receipt, cleanup: "done", message: "本次选中的图书已移出借书车。" }
+        result = receipt
+        cart = false
+        break
+      case "checkout/receipts":
+        result = { items: receipt?.cleanup === "pending" ? [receipt] : [] }
+        break
+      case `checkout/status/${quoteId}`:
+        if (failFirstReceiptLookup) {
+          failFirstReceiptLookup = false
+          return route.fulfill({ json: {
+            ok: false, error: { code: "ACTION_UNAVAILABLE", message: "借阅回执接口暂不可用。" },
+          } })
+        }
+        result = receipt
+        break
+      case "orders/history":
+        result = {
+          items: [
+            {
+              id: "51",
+              number: "QILE-TEST-51",
+              type: input.type,
+              status: "9",
+              libraryCode: PUB,
+              libraryName: "预借书库",
+              createdAt: "2026-01-01T12:00:00+08:00",
+              amount: 0,
+              waybill: "JD001234",
+              logisticsReference: "test-order-ref",
+              books: [{ ...book, volume: "1:1" }],
+            },
+          ],
+          pagination: pagination(1, 1),
+        }
+        break
+      case "orders/logistics":
+        assert.equal(input.reference, "test-order-ref")
+        result = {
+          waybill: "JD001234",
+          carrier: "京东物流",
+          events: [
+            {
+              time: "2026-01-02 10:30:00",
+              title: "已到佛山转运中心",
+              description: "隔离模拟轨迹",
+              status: "运输中",
+            },
+          ],
+        }
+        break
+      default:
+        if (endpoint.startsWith("member/operations/")) {
+          result = operationResults.get(endpoint.split("/").at(-1))
+          if (!result) {
+            return route.fulfill({ json: { ok: false, error: {
+              code: "OPERATION_NOT_FOUND", message: "找不到本次操作回执。",
+            } } })
+          }
+          break
+        }
+        throw Error(`Unexpected library operation ${endpoint}`)
+    }
+    await route.fulfill({ json: ok(result) })
+  }
+  return {
+    respond, seen, findRequests, releaseFavoriteAdd,
+    submits: () => submits,
+    removals: () => removals,
+    setRemovalError: (response) => { removalError = response },
+    dropRemovalResponse: () => { loseRemovalResponse = true },
+    dropSubmitResponse: () => { loseSubmitResponse = true },
+    restoreCart: () => { cart = true },
+  }
+}
+
+async function port() {
+  const server = net.createServer()
+  await new Promise((resolve, reject) =>
+    server.listen(0, "127.0.0.1", resolve).once("error", reject),
+  )
+  const value = server.address().port
+  await new Promise((resolve) => server.close(resolve))
+  return value
+}
+
+function start(args, env, name) {
+  const log = fs.openSync(path.join(scratch, `${name}.log`), "w")
+  children.push(spawn(python, args, { cwd: root, env, stdio: ["ignore", log, log] }))
+  fs.closeSync(log)
+}
+
+async function ready(origin) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      if ((await fetch(`${origin}/api/health`)).ok) return
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 120))
+  }
+  throw Error(`Host failed to start; see ${scratch}`)
+}
+
+async function signIn(page, origin, childId) {
+  await page.route("**/api/child-avatars", (route) =>
+    route.fulfill({ json: { avatars: [], expiresIn: 3600 } }),
+  )
+  await page.goto(`${origin}/children/${childId}`)
+  await page.locator("#loginName").fill("zhifamily")
+  await page.locator("#loginPassword").fill(password)
+  await page.locator('#loginForm button[type="submit"]').click()
+  await page.locator('[data-view="plugin:zhishudali"]').waitFor()
+}
+
+async function screenshot(page, name) {
+  await page.screenshot({ path: path.join(reportDir, `${name}.png`), animations: "disabled" })
+}
+
+async function noOverflow(page) {
+  const geometry = await page.evaluate(() => ({
+    width: document.documentElement.clientWidth,
+    content: document.documentElement.scrollWidth,
+  }))
+  assert.ok(geometry.content <= geometry.width + 1, JSON.stringify(geometry))
+}
+
+async function mockCoverCdn(page) {
+  await page.route(book.cover, (route) => {
+    assert.equal(route.request().resourceType(), "image")
+    assert.equal(route.request().headers().referer, undefined)
+    return route.fulfill({
+      contentType: "image/png",
+      body: Buffer.from(image.split(",")[1], "base64"),
+    })
+  })
+}
+
+async function verifyDirectCover(page, mock) {
+  const selector = ".zsd-find .zsd-cover img"
+  await page.waitForFunction(
+    ({ selector, url }) => {
+      const image = document.querySelector(selector)
+      return image?.src === url && image.naturalWidth > 0
+    },
+    { selector, url: book.cover },
+  )
+  assert.ok(!mock.seen.includes("catalog/cover"))
+  const imageBackground = await page
+    .locator(selector)
+    .first()
+    .evaluate((img) => getComputedStyle(img.parentElement).backgroundColor)
+  const noCover = page
+    .locator(".zsd-find")
+    .getByRole("button", { name: "查看《岭南民居》馆藏", exact: true })
+    .locator(".zsd-cover")
+  await noCover.locator("svg").waitFor()
+  const placeholderBackground = await noCover.evaluate(
+    (frame) => getComputedStyle(frame).backgroundColor,
+  )
+  assert.equal(imageBackground, "rgba(0, 0, 0, 0)")
+  assert.notEqual(placeholderBackground, imageBackground)
+}
+
+async function verifyFindLayout(page) {
+  const layout = await page.locator(".zsd-find").evaluate((pane) => {
+    const box = (selector) => pane.querySelector(selector).getBoundingClientRect()
+    const panel = pane.closest(".zsd-app")
+    const panelStyle = getComputedStyle(panel)
+    const cover = pane.querySelector(".zsd-book-card .zsd-cover")
+    const coverStyle = getComputedStyle(cover)
+    const scrollport = pane.querySelector(".zsd-find-results")
+    const scrollStyle = getComputedStyle(scrollport)
+    const center = ({ top, height }) => top + height / 2
+    const input = box('input[type="search"]')
+    const search = box('button[type="submit"]')
+    const sort = box('[aria-label="排序方式"]')
+    const selectedSortStyle = getComputedStyle(
+      pane.querySelector('[role="radio"][aria-checked="true"]'),
+    )
+    const inactiveSortStyle = getComputedStyle(
+      pane.querySelector('[role="radio"][aria-checked="false"]'),
+    )
+    const searchStyle = getComputedStyle(pane.querySelector('button[type="submit"]'))
+    return {
+      headerBadges: panel.querySelectorAll('.zsd-nav [data-slot="badge"]').length,
+      categoryLabels: pane.querySelectorAll(".zsd-category-name").length,
+      cornerRadii: ["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map((corner) =>
+        parseFloat(panelStyle[`border${corner}Radius`]),
+      ),
+      inputCenter: center(input),
+      searchCenter: center(search),
+      sortCenter: center(sort),
+      selectedSortColor: selectedSortStyle.backgroundColor,
+      inactiveSortColor: inactiveSortStyle.backgroundColor,
+      primaryColor: searchStyle.backgroundColor,
+      controlsInOrder: input.right <= search.left && search.right <= sort.left,
+      stock: pane.querySelector(".zsd-book-card .zsd-book-info > .zsd-book-meta:last-child").textContent.trim(),
+      coverWidth: cover.getBoundingClientRect().width,
+      coverHeight: cover.getBoundingClientRect().height,
+      coverBorders: ["Top", "Right", "Bottom", "Left"].map((side) =>
+        parseFloat(coverStyle[`border${side}Width`]),
+      ),
+      overflowX: scrollStyle.overflowX,
+      overflowY: scrollStyle.overflowY,
+      overscrollX: scrollStyle.overscrollBehaviorX,
+      touchAction: scrollStyle.touchAction,
+      clientWidth: scrollport.clientWidth,
+      scrollWidth: scrollport.scrollWidth,
+    }
+  })
+  assert.equal(layout.headerBadges, 0)
+  assert.equal(layout.categoryLabels, 0)
+  assert.ok(layout.cornerRadii.every((radius) => radius > 0 && radius === layout.cornerRadii[0]))
+  assert.ok(layout.controlsInOrder, JSON.stringify(layout))
+  assert.ok(Math.abs(layout.inputCenter - layout.searchCenter) <= 1, JSON.stringify(layout))
+  assert.ok(Math.abs(layout.inputCenter - layout.sortCenter) <= 1, JSON.stringify(layout))
+  assert.equal(layout.selectedSortColor, layout.primaryColor)
+  assert.notEqual(layout.selectedSortColor, layout.inactiveSortColor)
+  assert.equal(layout.stock, "可借 3 册")
+  assert.deepEqual([layout.coverWidth, layout.coverHeight], [84, 126])
+  assert.deepEqual(layout.coverBorders, [0, 0, 0, 0])
+  assert.equal(layout.overflowX, "hidden")
+  assert.equal(layout.overflowY, "auto")
+  assert.equal(layout.overscrollX, "none")
+  assert.match(layout.touchAction, /\bpan-y\b/)
+  assert.doesNotMatch(layout.touchAction, /\bpan-x\b/)
+  assert.ok(layout.scrollWidth <= layout.clientWidth + 1, JSON.stringify(layout))
+}
+
+async function verifyFindTouchGestures(page) {
+  const results = page.locator(".zsd-find-results")
+  await results.evaluate((element) => element.scrollTo(0, 0))
+  const box = await results.boundingBox()
+  const x = Math.round(box.x + 200)
+  const y = Math.round(box.y + 180)
+  const position = () =>
+    results.evaluate((element) => [element.scrollLeft, element.scrollTop, scrollX])
+  const before = await position()
+  const cdp = await page.context().newCDPSession(page)
+  async function gesture(dx, dy) {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] })
+    for (let i = 1; i <= 10; i++) {
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [{ x: x - (dx * i) / 10, y: y - (dy * i) / 10 }],
+      })
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)))
+    }
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+  }
+  try {
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true })
+    await gesture(140, 0)
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    )
+    assert.deepEqual(await position(), before)
+    await gesture(0, 140)
+    await page.waitForFunction(() => document.querySelector(".zsd-find-results").scrollTop > 35)
+    const [left, , viewportLeft] = await position()
+    assert.deepEqual([left, viewportLeft], [0, before[2]])
+  } finally {
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false })
+    await cdp.detach()
+    await results.evaluate((element) => element.scrollTo(0, 0))
+  }
+}
+
+async function verifyFindPagination(page, mock, { retry = false } = {}) {
+  const results = page.locator(".zsd-find .zsd-results")
+  const cards = results.locator(".zsd-book-card")
+  const firstQuery = { classno: "A", keyword: "", sort: "new", page: 1, pageSize: 20 }
+  const secondQuery = { ...firstQuery, page: 2 }
+  assert.deepEqual(mock.findRequests[0], firstQuery)
+  assert.equal(await page.getByRole("button", { name: "全部分类", exact: true }).count(), 0)
+  await cards.nth(19).waitFor()
+  const started = Date.now()
+  let place
+  while (!mock.findRequests.some((query) => query.page === 2)) {
+    place = await results.evaluate((scrollport) => {
+      const footer = scrollport.querySelector(".zsd-pagination")
+      const gap = footer
+        ? footer.getBoundingClientRect().top - scrollport.getBoundingClientRect().bottom
+        : null
+      const prefetch = Math.max(720, scrollport.clientHeight)
+      if (footer && gap > prefetch) scrollport.scrollTop += gap - (prefetch - 32)
+      return {
+        scrollTop: scrollport.scrollTop,
+        remaining: scrollport.scrollHeight - scrollport.clientHeight - scrollport.scrollTop,
+      }
+    })
+    if (Date.now() - started > 4000) {
+      throw new Error(`Next page stayed beyond the prefetch window: ${JSON.stringify(place)}`)
+    }
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)))
+  }
+  place ??= await results.evaluate((scrollport) => ({
+    scrollTop: scrollport.scrollTop,
+    remaining: scrollport.scrollHeight - scrollport.clientHeight - scrollport.scrollTop,
+  }))
+  assert.ok(
+    place.scrollTop === 0 || place.remaining > 120,
+    `Next page started at the list end: ${JSON.stringify(place)}`,
+  )
+  if (retry) {
+    await results.getByText("分页查询超时，请重试。", { exact: true }).waitFor()
+    assert.deepEqual(mock.findRequests, [firstQuery, secondQuery])
+    assert.equal(await cards.count(), 20)
+    await results.getByRole("button", { name: "重试", exact: true }).click()
+  }
+  await results.getByRole("button", { name: "查看《分页图书 18》馆藏", exact: true }).waitFor()
+  assert.equal(await cards.count(), findRecords.length)
+  assert.equal(await results.getByRole("button", { name: "加载更多", exact: true }).count(), 0)
+  await results.evaluate((scrollport) => {
+    scrollport.scrollTop = scrollport.scrollHeight
+  })
+  assert.deepEqual(
+    mock.findRequests,
+    retry ? [firstQuery, secondQuery, secondQuery] : [firstQuery, secondQuery],
+  )
+}
+
+async function loginPage(page) {
+  await page.getByRole("heading", { name: "登录佛山图书馆", exact: true }).waitFor()
+  const form = page.getByRole("form", { name: "佛山图书馆登录", exact: true })
+  await form.getByRole("img", { name: "图书馆图片验证码" }).waitFor()
+  const captcha = await form.locator(".zsd-captcha").evaluate((row) => {
+    const [input, image, refresh] = row.children
+    const borders = getComputedStyle(image)
+    return {
+      inputHeight: input.getBoundingClientRect().height,
+      imageHeight: image.getBoundingClientRect().height,
+      hasBorder: [
+        "borderTopWidth",
+        "borderRightWidth",
+        "borderBottomWidth",
+        "borderLeftWidth",
+      ].some((side) => parseFloat(borders[side]) > 0),
+      refreshWidth: refresh.getBoundingClientRect().width,
+      refreshText: refresh.textContent.trim(),
+    }
+  })
+  assert.equal(captcha.imageHeight, captcha.inputHeight)
+  assert.equal(captcha.hasBorder, false)
+  assert.ok(captcha.refreshWidth >= 44)
+  assert.equal(captcha.refreshText, "")
+  assert.equal(await page.getByText("再由管理员登记").count(), 0)
+  assert.ok(await form.getByLabel("读者证号").isEditable())
+  assert.ok(await form.getByLabel("密码", { exact: true }).isEditable())
+  assert.equal(await page.getByRole("tab", { name: "找书", exact: true }).count(), 0)
+  assert.equal(await page.getByRole("tab", { name: "全库搜索", exact: true }).count(), 0)
+  assert.equal(await page.getByRole("tab", { name: "我的", exact: true }).count(), 0)
+  assert.equal(await page.getByRole("button", { name: "图书馆账号", exact: true }).count(), 0)
+  assert.equal(await page.getByRole("button", { name: "登录", exact: true }).isEnabled(), false)
+  return form
+}
+
+async function connectOnHomepage(page, form, touch = false) {
+  await form.getByLabel("读者证号").fill("QA1234")
+  await form.getByLabel("密码", { exact: true }).fill("fixture-library-password")
+  await form.getByLabel("图片验证码", { exact: true }).fill("AB123")
+  const login = page.getByRole("button", { name: "登录", exact: true })
+  if (touch) await login.tap()
+  else await login.click()
+  await page.getByRole("button", { name: /南风古灶的故事/ }).waitFor()
+  assert.equal(await form.count(), 0)
+  assert.equal(
+    await page.getByRole("tab", { name: "找书", exact: true }).getAttribute("aria-selected"),
+    "true",
+  )
+}
+
+function watch(page) {
+  page.on("pageerror", (error) => failures.push(error.message))
+  page.on("console", (message) => {
+    if (message.type() === "error" && !message.location().url.endsWith("/api/auth/me")) {
+      failures.push(`${message.location().url}: ${message.text()}`)
+    }
+  })
+}
+
+async function run() {
+  const parentPort = await port()
+  const adminPort = await port()
+  const origin = `http://127.0.0.1:${parentPort}`
+  const fixture = JSON.parse(
+    execFileSync(
+      python,
+      [
+        "tests/fixtures/plugins/zhishudali_browser.py",
+        scratch,
+        path.resolve(packageFile),
+        String(parentPort),
+        String(adminPort),
+      ],
+      {
+        cwd: root,
+        input: JSON.stringify({ password }),
+        encoding: "utf8",
+        env: { ...process.env, PYTHONPATH: path.join(root, "backend") },
+      },
+    ),
+  )
+  const config = path.join(scratch, "config.json")
+  const env = {
+    ...process.env,
+    PYTHONPATH: path.join(root, "backend"),
+    LELE_ACCOUNTS_CONFIG: config,
+    LELE_PLUGIN_ROOT: path.join(scratch, "runtime"),
+    LELE_PLUGIN_SOCKET_ROOT: path.join(scratch, "sock"),
+    LELE_PLUGIN_VAULT_KEY: path.join(scratch, "vault"),
+    LELE_SURFACE: "parent",
+  }
+  start(["deploy/plugin_runtime.py", "--config", config], env, "worker")
+  start(
+    [
+      "-m",
+      "uvicorn",
+      "lele_growth.accounts_app:create_from_env",
+      "--factory",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(parentPort),
+    ],
+    env,
+    "parent",
+  )
+  await ready(origin)
+
+  const desktop = await chromium.launch()
+  browsers.push(desktop)
+  const firstLogin = await desktop.newPage({ viewport: { width: 1280, height: 800 } })
+  watch(firstLogin)
+  const unconfigured = mockLibrary(false, { configured: false })
+  await firstLogin.route("**/plugins/zhishudali/runtime/**", unconfigured.respond)
+  await signIn(firstLogin, origin, fixture.childId)
+  await firstLogin.locator('[data-view="plugin:zhishudali"]').click()
+  await loginPage(firstLogin)
+  assert.ok(unconfigured.seen.includes("auth/captcha"))
+  await firstLogin.close()
+  checks.push("Reader card, password and CAPTCHA available on the homepage before binding setup")
+
+  const page = await desktop.newPage({ viewport: { width: 1280, height: 800 } })
+  watch(page)
+  await mockCoverCdn(page)
+  await signIn(page, origin, fixture.childId)
+  const mock = mockLibrary(false, { failFirstNextPage: true, holdFirstFavoriteAdd: true })
+  await page.route("**/plugins/zhishudali/runtime/auth/captcha", mock.respond)
+  const realResult = page.waitForResponse((response) =>
+    response.url().endsWith("/plugins/zhishudali/runtime/auth/status"),
+  )
+  await page.locator('[data-view="plugin:zhishudali"]').click()
+  const real = await (await realResult).json()
+  assert.equal(real.data?.status, "unbound", JSON.stringify(real))
+  assert.equal(real.data.configured, true)
+  const denied = await page.evaluate(
+    async ({ childId, releaseId, revision }) => {
+      const prefix = `/api/children/${childId}/plugins/zhishudali/runtime/`
+      const headers = { "X-Plugin-Release": releaseId, "X-Plugin-Frontend-Api": "1.1" }
+      const response = await fetch(`${prefix}binding/${revision + 1}/member/cart`, { headers })
+      return response.json()
+    },
+    { ...fixture, revision: real.data.bindingRevision },
+  )
+  assert.equal(denied.error?.code, "BINDING_CHANGED", JSON.stringify(denied))
+  checks.push("Exact package installed and authenticated status returned by the Python worker")
+
+  await page.route("**/plugins/zhishudali/runtime/**", mock.respond)
+  const login = await loginPage(page)
+  assert.equal(mock.seen.filter((path) => path === "auth/captcha").length, 1)
+  await login.getByLabel("图片验证码", { exact: true }).fill("旧值")
+  await login.getByRole("button", { name: "刷新验证码", exact: true }).click()
+  await login.getByRole("img", { name: "图书馆图片验证码" }).waitFor()
+  assert.equal(mock.seen.filter((path) => path === "auth/captcha").length, 2)
+  assert.equal(await login.getByLabel("图片验证码", { exact: true }).inputValue(), "")
+  await noOverflow(page)
+  await screenshot(page, "pc-login")
+  await page.setViewportSize({ width: 1024, height: 768 })
+  await connectOnHomepage(page, login)
+  await verifyDirectCover(page, mock)
+  const initialCategory = page.getByRole("button", { name: "文学", exact: true })
+  await initialCategory.waitFor()
+  assert.equal(await initialCategory.getAttribute("aria-current"), "page")
+  assert.ok(!mock.seen.includes("catalog/libraries"))
+  await verifyFindPagination(page, mock, { retry: true })
+  checks.push(
+    "PC starts in category A, prefetches the next page before the list end, preserves results on error and retries once",
+  )
+  await page.setViewportSize({ width: 1172, height: 891 })
+  await verifyFindLayout(page)
+  await verifyFindTouchGestures(page)
+  await noOverflow(page)
+  await screenshot(page, "pc-find")
+  const hotSort = page.getByRole("radio", { name: "最热", exact: true })
+  await hotSort.click()
+  assert.equal(await hotSort.getAttribute("aria-checked"), "true")
+  await page.getByRole("button", { name: /南风古灶的故事/ }).waitFor()
+  await verifyFindLayout(page)
+  checks.push("The main yellow highlight follows the selected catalog sort button")
+  checks.push(
+    "Desktop catalog aligns search and sort controls, enlarges borderless covers and displays stock alone",
+  )
+  checks.push("The catalog panel has four rounded corners and omits the redundant header labels")
+  checks.push(
+    "Chromium touch gestures scroll the catalog vertically with a fixed horizontal position",
+  )
+  checks.push("PC login-only homepage, CAPTCHA refresh and workspace after login")
+
+  await desktopFlow(page, mock)
+  assert.ok(mock.seen.includes("catalog/libraries"))
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await noOverflow(page)
+  checks.push("PC search, detail focus, favorites, cart, zero-fee checkout, cleanup and logistics")
+
+  const recovery = await desktop.newPage({ viewport: { width: 1440, height: 900 } })
+  recovery.on("pageerror", (error) => failures.push(error.message))
+  const recoveryMock = mockLibrary(true, { cartInitially: true })
+  await recovery.route("**/plugins/zhishudali/runtime/**", recoveryMock.respond)
+  await mockCoverCdn(recovery)
+  await signIn(recovery, origin, fixture.childId)
+  await verifyMemberRecovery(recovery, recoveryMock, fixture.childId)
+  await verifySubmissionRecovery(recovery, recoveryMock, fixture.childId)
+  await recovery.close()
+  checks.push("Current endpoint errors leave the cart usable, lost removal results query the original receipt")
+  checks.push("Reload after an ambiguous order queries the original quote ID and only retries cart cleanup")
+
+  const tablet = await webkit.launch()
+  browsers.push(tablet)
+  const ipad = await tablet.newPage({
+    viewport: { width: 820, height: 1180 },
+    hasTouch: true,
+    isMobile: true,
+  })
+  watch(ipad)
+  await mockCoverCdn(ipad)
+  const ipadMock = mockLibrary(false)
+  await ipad.route("**/plugins/zhishudali/runtime/**", ipadMock.respond)
+  await signIn(ipad, origin, fixture.childId)
+  await ipad.locator('[data-view="plugin:zhishudali"]').click()
+  const ipadLogin = await loginPage(ipad)
+  await noOverflow(ipad)
+  await screenshot(ipad, "ipad-login-portrait")
+  await ipad.setViewportSize({ width: 1180, height: 820 })
+  await noOverflow(ipad)
+  await screenshot(ipad, "ipad-login-landscape")
+  await ipad.setViewportSize({ width: 1024, height: 768 })
+  await connectOnHomepage(ipad, ipadLogin, true)
+  await verifyDirectCover(ipad, ipadMock)
+  await verifyFindPagination(ipad, ipadMock)
+  await verifyFindLayout(ipad)
+  const ipadScroll = await ipad.locator(".zsd-find-results").evaluate((element) => {
+    element.scrollTo(140, 140)
+    const axes = { left: element.scrollLeft, top: element.scrollTop }
+    element.scrollTo(0, 0)
+    return axes
+  })
+  assert.deepEqual(ipadScroll, { left: 0, top: 140 })
+  await ipad.setViewportSize({ width: 820, height: 1180 })
+  await verifyFindLayout(ipad)
+  await noOverflow(ipad)
+  await screenshot(ipad, "ipad-portrait")
+  const categoryPicker = ipad.getByRole("button", { name: /^图书分类，当前/ })
+  assert.equal((await categoryPicker.textContent())?.trim(), "图书分类")
+  await categoryPicker.tap()
+  const picker = ipad.getByRole("dialog", { name: "图书分类" })
+  assert.equal(
+    await picker.getByRole("button", { name: "文学", exact: true }).getAttribute("aria-current"),
+    "page",
+  )
+  const nextCategory = ipad.waitForResponse((response) => response.url().endsWith("/catalog/find"))
+  await picker.getByRole("button", { name: "历史地理", exact: true }).tap()
+  await picker.waitFor({ state: "hidden" })
+  await nextCategory
+  assert.deepEqual(ipadMock.findRequests.at(-1), {
+    classno: "B",
+    keyword: "",
+    sort: "new",
+    page: 1,
+    pageSize: 20,
+  })
+  checks.push(
+    "iPad WebKit starts in category A, prefetches the next page before the list end and can switch category",
+  )
+  await ipad.setViewportSize({ width: 1180, height: 820 })
+  await verifyFindLayout(ipad)
+  await noOverflow(ipad)
+  await screenshot(ipad, "ipad-landscape")
+  await ipad.setViewportSize({ width: 768, height: 1024 })
+  await verifyFindLayout(ipad)
+  await noOverflow(ipad)
+  await ipad.setViewportSize({ width: 1024, height: 768 })
+  await noOverflow(ipad)
+  checks.push(
+    "iPad WebKit fixes the catalog to vertical scrolling and preserves the layout in both orientations",
+  )
+  await ipad.getByRole("button", { name: "图书馆账号", exact: true }).tap()
+  const account = ipad.getByRole("dialog", { name: "图书馆账号" })
+  await account.getByText("已连接", { exact: true }).waitFor()
+  await account.getByRole("button", { name: "断开连接", exact: true }).tap()
+  await account.getByRole("button", { name: "确认断开", exact: true }).tap()
+  const relogin = await loginPage(ipad)
+  assert.equal(await relogin.getByLabel("读者证号").inputValue(), "")
+  checks.push(
+    "iPad WebKit portrait and landscape login, touch login and return to login after disconnect",
+  )
+
+  assert.ok(!mock.seen.includes("catalog/cover") && !ipadMock.seen.includes("catalog/cover"))
+  checks.push("Chromium and iPad WebKit use direct allowlisted cover requests with no referrer")
+  assert.deepEqual(failures, [])
+}
+
+async function desktopFlow(page, mock) {
+  await page.getByRole("tab", { name: "全库搜索", exact: true }).click()
+  await page.getByRole("search", { name: "全库搜索" }).getByLabel("关键词").fill("南风古灶")
+  await page.getByRole("button", { name: "搜索", exact: true }).click()
+  const match = page.getByRole("button", { name: /南风古灶的故事/ })
+  await match.click()
+  const detail = page.getByRole("dialog", { name: "图书详情" })
+  await detail.getByRole("heading", { name: "作品简介", exact: true }).waitFor()
+  await detail.getByRole("heading", { name: "出版信息", exact: true }).waitFor()
+  await detail.getByText("走进一座仍在使用的岭南古窑。").waitFor()
+  await detail.getByText("预借书库 · 可借 3 本").waitFor()
+  await detail.getByText("索书号", { exact: true }).waitFor()
+  await detail.getByText("暂无记录", { exact: true }).waitFor()
+  const addFavorite = detail.getByRole("button", { name: "加入收藏", exact: true })
+  try {
+    await addFavorite.click()
+    const addFavoriteButton = await addFavorite.elementHandle()
+    assert.ok(addFavoriteButton)
+    await page.waitForFunction((button) => button.disabled, addFavoriteButton)
+    assert.equal(await page.getByText("操作结果待核对").count(), 0)
+    assert.equal(await page.getByRole("button", { name: "正在核对…" }).count(), 0)
+  } finally {
+    mock.releaseFavoriteAdd()
+  }
+  await detail.getByRole("button", { name: "取消收藏", exact: true }).click()
+  await detail.getByRole("button", { name: "加入收藏", exact: true }).waitFor()
+  await detail.getByRole("button", { name: "加入借书车", exact: true }).click()
+  await page.getByText(/已加入借书车/).waitFor()
+  assert.equal(await detail.getByText(/已加入借书车|操作结果待核对/).count(), 0)
+  await page.keyboard.press("Escape")
+  await detail.waitFor({ state: "hidden" })
+  await page.waitForFunction(() =>
+    document.activeElement?.getAttribute("aria-label")?.includes("南风古灶的故事"),
+  )
+  await page.getByRole("tab", { name: "我的", exact: true }).click()
+  await page.getByRole("checkbox", { name: /全选/ }).first().check()
+  await page.getByRole("button", { name: "确认借书", exact: true }).click()
+  await confirmCheckout(page)
+  await page.getByRole("button", { name: "确认提交", exact: true }).click()
+  await page.getByRole("button", { name: "重试清理借书车", exact: true }).first().click()
+  await page.getByText("本次选中的图书已移出借书车。", { exact: true }).first().waitFor()
+  assert.equal(mock.submits(), 1)
+  await page.getByRole("button", { name: "返回借书车", exact: true }).click()
+  await page.getByRole("button", { name: "我的订单", exact: true }).click()
+  await page.getByRole("button", { name: "查看物流", exact: true }).click()
+  const logistics = page.getByRole("dialog", { name: "订单物流" })
+  await logistics.getByText("已到佛山转运中心", { exact: true }).waitFor()
+  await screenshot(page, "pc-logistics")
+}
+
+async function verifyMemberRecovery(page, mock, childId) {
+  const activateCart = async () => {
+    await page.locator('[data-view="plugin:zhishudali"]').click()
+    await page.getByRole("tab", { name: "我的", exact: true }).click()
+    await page.locator(".zsd-cart-row").first().waitFor()
+  }
+  const remove = page.getByRole("button", { name: /从借书车删除/ })
+  const lookup = page.getByRole("button", { name: "核对操作结果", exact: true })
+  const storageKey = `zhishudali:member-operation:${childId}:2`
+  const oldId = crypto.randomUUID()
+  await page.evaluate(({ storageKey, oldId }) => sessionStorage.setItem(storageKey, JSON.stringify({
+    id: oldId, path: "member/cart/remove", label: "移除图书",
+  })), { storageKey, oldId })
+  await activateCart()
+  await page.waitForFunction((key) => sessionStorage.getItem(key) === null, storageKey)
+  assert.ok(mock.seen.includes("member/operations/close-if-unstarted"))
+  assert.equal(mock.removals(), 0)
+  await page.getByRole("checkbox", { name: /全选/ }).first().check()
+  for (const [response, message] of [
+    [{ json: { ok: false, error: { code: "ACTION_UNAVAILABLE", message: "此删除接口已下线。" } } }, "此删除接口已下线。"],
+    [{ json: { ok: false, error: { code: "VALIDATION_ERROR", message: "此删除请求参数无效。" } } }, "此删除请求参数无效。"],
+    [{ status: 503, json: {
+      kind: "plugin_updating", error: "应用服务暂不可用，请稍后重试。", dispatchState: "not_dispatched",
+    } }, "应用服务暂不可用，请稍后重试。"],
+  ]) {
+    mock.setRemovalError(response)
+    await remove.click()
+    await page.getByText(message, { exact: true }).waitFor()
+    assert.equal(await lookup.count(), 0)
+    assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), storageKey), null)
+    assert.ok(await page.getByRole("button", { name: "确认借书", exact: true }).isEnabled())
+    assert.equal(mock.removals(), 0)
+  }
+  mock.setRemovalError(undefined)
+  mock.dropRemovalResponse()
+  await remove.click()
+  await page.locator(".zsd-cart-row").first().waitFor({ state: "detached" })
+  assert.equal(mock.removals(), 1)
+  assert.ok(mock.seen.some((path) => path.startsWith("member/operations/") && path !== `member/operations/${oldId}`))
+  assert.equal(await lookup.count(), 0)
+  assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), storageKey), null)
+}
+
+async function verifySubmissionRecovery(page, mock, childId) {
+  const activateCart = async () => {
+    await page.locator('[data-view="plugin:zhishudali"]').click()
+    await page.getByRole("tab", { name: "我的", exact: true }).click()
+    await page.locator(".zsd-cart-row").first().waitFor()
+  }
+  mock.restoreCart()
+  mock.dropSubmitResponse()
+  await page.reload()
+  await activateCart()
+  await page.getByRole("checkbox", { name: /全选/ }).first().check()
+  await page.getByRole("button", { name: "确认借书", exact: true }).click()
+  await confirmCheckout(page)
+  await page.getByRole("button", { name: "确认提交", exact: true }).click()
+  await page.getByText("借阅回执接口暂不可用。", { exact: true }).waitFor()
+  const storageKey = `zhishudali:checkout-submissions:${childId}:2`
+  assert.deepEqual(await page.evaluate((key) => JSON.parse(sessionStorage.getItem(key)), storageKey), [[quoteId, 1]])
+  await page.reload()
+  await activateCart()
+  await page.waitForFunction((key) => sessionStorage.getItem(key) === null, storageKey)
+  assert.equal(mock.seen.filter((item) => item === `checkout/status/${quoteId}`).length, 2)
+  await page.getByRole("button", { name: "我的订单", exact: true }).click()
+  await page.getByRole("button", { name: "重试清理借书车", exact: true }).first().click()
+  await page.getByText("本次选中的图书已移出借书车。", { exact: true }).first().waitFor()
+  await page.getByRole("button", { name: "借书车", exact: true }).click()
+  await page.locator(".zsd-cart-row").first().waitFor({ state: "detached" })
+  assert.equal(mock.submits(), 1)
+}
+
+async function confirmCheckout(page) {
+  await page.getByRole("button", { name: "核对订单", exact: true }).click()
+}
+
+run()
+  .catch((error) => {
+    process.exitCode = 1
+    console.error(error)
+    console.error(`Isolated service logs: ${scratch}`)
+  })
+  .finally(async () => {
+    await Promise.allSettled(browsers.map((browser) => browser.close()))
+    for (const child of children) child.kill()
+    fs.writeFileSync(
+      path.join(reportDir, "report.json"),
+      JSON.stringify(
+        {
+          artifactSha256: crypto
+            .createHash("sha256")
+            .update(fs.readFileSync(packageFile))
+            .digest("hex"),
+          checks,
+          failures,
+          passed: !process.exitCode,
+        },
+        null,
+        2,
+      ),
+    )
+    for (const check of checks) console.log(`PASS ${check}`)
+  })

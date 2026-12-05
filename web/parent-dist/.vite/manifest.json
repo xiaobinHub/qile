@@ -4,7 +4,7 @@
     "src": "../../node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2"
   },
   "index.html": {
-    "file": "index-BMmvSpig.js",
+    "file": "index-BH5WqDlo.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -30,7 +30,7 @@
     "src": "src/assets/quick-trash/lid.webp"
   },
   "src/features/print.tsx": {
-    "file": "print-DAArlDVr.js",
+    "file": "print-f0Q6QHKf.js",
     "name": "print",
     "src": "src/features/print.tsx",
     "isDynamicEntry": true,
@@ -39,7 +39,7 @@
     ]
   },
   "src/features/store.tsx": {
-    "file": "store-XXepMVmu.js",
+    "file": "store-DCshTUF8.js",
     "name": "store",
     "src": "src/features/store.tsx",
     "isDynamicEntry": true,
