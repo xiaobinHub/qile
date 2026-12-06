@@ -24,7 +24,7 @@ import {
   VolumePicker,
   type CartOption,
 } from "./detail"
-import { groupBooks, libraryName, stockLabel } from "./library-model"
+import { bookPublication, groupBooks, libraryName, stockLabel } from "./library-model"
 import { memberWriteError, type MemberOperations } from "./member-operations"
 import type {
   Book,
@@ -75,32 +75,13 @@ function editionBadges(editions: Book[] | undefined, libraries?: Library[]) {
   ))
 }
 
-function stockTone(count?: number | null) {
-  if (count == null) return "unknown"
-  return count > 0 ? "available" : "unavailable"
-}
-
-function rowBadges(editions: Book[] | undefined, libraries?: Library[]) {
-  if (!editions?.length) return null
-  return (
-    <span className="zsd-tags">
-      {editions.map((edition) => (
-        <span className={`zsd-stock is-${stockTone(edition.canLoanCount)}`} key={edition.libCode}>
-          {libraries ? `${libraryName(libraries, edition.libCode, edition.place)} · ` : ""}
-          {stockLabel(edition.canLoanCount)}
-        </span>
-      ))}
-    </span>
-  )
-}
-
 export function BookCard({
   book,
   editions,
   libraries,
   arriveIndex,
   layout = "card",
-  cart,
+  actions,
   onOpen,
 }: {
   book: BookSummary
@@ -108,35 +89,44 @@ export function BookCard({
   libraries?: Library[]
   arriveIndex?: number
   layout?: "card" | "row"
-  cart?: ReactNode
+  actions?: ReactNode
   onOpen: (anchor: HTMLButtonElement) => void
 }) {
-  const publication = [book.publisher, book.year].filter(Boolean).join(" · ")
+  const publication = bookPublication(book)
   const row = layout === "row"
   const motion =
     arriveIndex === undefined ? undefined : ({ "--zsd-arrive": String(arriveIndex) } as CSSProperties)
   const motionClass = arriveIndex === undefined ? "" : " zsd-book-arrive"
   if (row) {
     return (
-      <div className={`zsd-search-row${motionClass}`} style={motion}>
+      <article className={`zsd-book-row${motionClass}`} style={motion}>
         <Button
-          className="zsd-search-open"
+          className="zsd-book-row-open"
           variant="ghost"
           onClick={(event) => onOpen(event.currentTarget)}
           aria-label={`查看《${book.title || "未命名图书"}》馆藏`}
         >
-          <Cover url={book.cover} />
-          <span className="zsd-search-copy">
+          <Cover className="zsd-cart-cover" url={book.cover} />
+          <span className="zsd-cart-copy">
             <strong>{book.title || "书名未提供"}</strong>
-            {book.author && <span>作者：{book.author}</span>}
+            {book.author && <span>{book.author}</span>}
             {publication && <span>{publication}</span>}
           </span>
         </Button>
-        <span className="zsd-search-side">
-          {rowBadges(editions, libraries)}
-          {cart}
-        </span>
-      </div>
+        <div className="zsd-book-row-side">
+          {!!editions?.length && (
+            <div className="zsd-search-availability">
+              {editions.map((edition) => (
+                <span className="zsd-cart-stock" key={edition.libCode}>
+                  {libraryName(libraries ?? [], edition.libCode, edition.place)} ·{" "}
+                  {stockLabel(edition.canLoanCount)}
+                </span>
+              ))}
+            </div>
+          )}
+          {actions}
+        </div>
+      </article>
     )
   }
   return (
@@ -239,14 +229,15 @@ function SearchCart({
   return (
     <>
       <Button
-        className="zsd-search-add"
+        className="zsd-book-row-action zsd-search-add"
+        variant="outline"
         disabled={soldOut || preparing}
         aria-busy={preparing || undefined}
         onClick={(event) => void prepare(event.currentTarget)}
       >
         <span className="zsd-search-add-label">加入借书车</span>
         {preparing && (
-          <span className="zsd-search-add-mask">
+          <span className="zsd-book-row-action-mask">
             <Loader2 className="motion-safe:animate-spin" aria-hidden="true" />
           </span>
         )}
@@ -293,17 +284,31 @@ function useSequentialArrival(keys: readonly string[]) {
   return state.current.batch
 }
 
-export function BookListSkeleton({ rows = false }: { rows?: boolean }) {
+export function BookListSkeleton({
+  rows = false,
+  label = "正在加载…",
+}: { rows?: boolean; label?: string }) {
   return (
-    <div className={rows ? "zsd-search-list" : "zsd-book-grid"} role="status" aria-busy="true" aria-label="正在加载…">
+    <div
+      className={rows ? "zsd-cart-group zsd-cart-list" : "zsd-book-grid"}
+      role="status"
+      aria-busy="true"
+      aria-label={label}
+    >
       {Array.from({ length: SKELETON_COUNT }, (_, index) => (
-        <div className="zsd-book-skeleton" key={index} aria-hidden="true">
-          <Skeleton className="zsd-skeleton-cover" />
-          <span className="zsd-book-info">
+        <div className={rows ? "zsd-book-row" : "zsd-book-skeleton"} key={index} aria-hidden="true">
+          <Skeleton className={rows ? "zsd-cart-skeleton-cover" : "zsd-skeleton-cover"} />
+          <span className={rows ? "zsd-cart-copy" : "zsd-book-info"}>
             <Skeleton className="zsd-skeleton-line" />
             <Skeleton className="zsd-skeleton-line" />
             <Skeleton className="zsd-skeleton-line" />
           </span>
+          {rows && (
+            <span className="zsd-book-row-side">
+              <Skeleton className="h-3 w-20" />
+              <Skeleton className="h-11 w-24" />
+            </span>
+          )}
         </div>
       ))}
     </div>
@@ -587,7 +592,7 @@ export function FindPane({ api, active, openBook }: Omit<CatalogProps, "librarie
           )}
           {pages.pagination && !records.length && (
             <EmptyState
-            className="zsd-search-empty"
+            className="zsd-illustrated-empty"
             title="没有找到图书"
             description="试试其他关键词或分类。"
             media={<SearchEmptyArt />}
@@ -767,6 +772,9 @@ export function SearchPane({
               </NativeSelect>
             </Field>
             <div className="zsd-search-actions">
+              <Button type="button" variant="outline" onClick={resetSearch}>
+                重置
+              </Button>
               <Button
                 className="zsd-search-submit"
                 type="submit"
@@ -774,9 +782,6 @@ export function SearchPane({
               >
                 <Search data-icon="inline-start" />
                 搜索
-              </Button>
-              <Button type="button" variant="outline" onClick={resetSearch}>
-                重置
               </Button>
             </div>
           </FieldGroup>
@@ -790,7 +795,7 @@ export function SearchPane({
       <div className="zsd-scroll zsd-results" ref={ref} onScroll={onScroll}>
         {!pages.query && (
           <EmptyState
-            className="zsd-search-empty"
+            className="zsd-illustrated-empty"
             title="搜索图书"
             description="可按书名、作者或 ISBN 查找馆藏。"
             media={<SearchEmptyArt />}
@@ -810,8 +815,8 @@ export function SearchPane({
         )}
         {pages.loading && !records.length && !pages.error ? (
           <BookListSkeleton rows />
-        ) : (
-          <div className="zsd-search-list">
+        ) : records.length ? (
+          <div className="zsd-cart-group zsd-cart-list zsd-search-list">
             {records.map((editions) => (
               <BookCard
                 key={editions[0].recordId}
@@ -820,7 +825,7 @@ export function SearchPane({
                 libraries={libraries}
                 layout="row"
                 arriveIndex={arrival.get(editions[0].recordId)}
-                cart={
+                actions={
                   <SearchCart
                     book={editions[0]}
                     editions={editions}
@@ -844,7 +849,7 @@ export function SearchPane({
               />
             ))}
           </div>
-        )}
+        ) : null}
         <Pager {...pages} skeleton={!records.length} footerRef={footer} />
       </div>
     </div>

@@ -1,18 +1,18 @@
 import { useCallback, useState, type ReactNode } from "react"
-import { ClipboardList, Heart, MapPin, ShoppingCart, Ticket } from "lucide-react"
+import { ClipboardList, Heart, Loader2, MapPin, ShoppingCart, Ticket } from "lucide-react"
 import { Badge } from "@shared/components/ui/badge"
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@shared/components/ui/tabs"
 import { AddressesPane } from "./address"
 import { useResource, type LibraryApi } from "./api"
-import { CartPane } from "./cart"
+import { CartPane, LibraryMark } from "./cart"
 import { CheckoutPage } from "./checkout"
-import { type OpenBook } from "./catalog"
+import { BookCard, BookListSkeleton, type OpenBook } from "./catalog"
 import { loanLabel } from "./library-model"
 import { memberWriteError, OperationNotice, type MemberOperations } from "./member-operations"
 import { OrdersPane } from "./orders"
 import type { Receipts } from "./receipts"
 import type { AvailableCoupon, BookSummary, CartKey, CouponLists, Items, Library, MyCoupon } from "./types"
-import { Button, Cover, EmptyState, Loading, Notice, Retry, useScrollPosition } from "./ui"
+import { Button, Loading, Notice, PersonalEmptyState, Retry, useScrollPosition } from "./ui"
 
 const sections = [
   { id: "cart", label: "借书车", icon: ShoppingCart },
@@ -42,79 +42,85 @@ function FavoritesPane({
   )
   const result = useResource(load, active)
   const [error, setError] = useState("")
+  const [removingId, setRemovingId] = useState("")
   const favorites = [
     ...new Map(result.data?.items.map((book) => [book.recordId, book]) ?? []).values(),
   ]
+  const canRemove =
+    active && !removingId && !result.loading && !result.error && operations.canWrite()
   async function remove(book: BookSummary) {
+    if (!canRemove) return
+    setRemovingId(book.recordId)
     setError("")
     try {
       await operations.write("member/favorites/remove", { recordId: book.recordId })
-      notify("已取消收藏。")
+      if (api.isCurrent()) notify("已取消收藏。")
     } catch (cause) {
       if (api.isCurrent()) setError(memberWriteError(cause))
+    } finally {
+      if (api.isCurrent()) setRemovingId("")
     }
   }
   return (
     <div className="zsd-stack">
-      <div className="zsd-section-copy">
+      <div className="zsd-spread">
         <h2>收藏</h2>
-        <p className="zsd-muted">查看已收藏的图书，方便以后借阅。</p>
+        {!!favorites.length && (
+          <p className="zsd-muted" role="status">共 {favorites.length} 种图书</p>
+        )}
       </div>
-      {result.loading && !result.data && <Loading label="正在读取收藏…" />}
+      {result.loading && !result.data && <BookListSkeleton rows label="正在读取收藏" />}
       {result.error && <Retry message={result.error} onRetry={result.refresh} />}
       {error && <Notice error>{error}</Notice>}
       {result.data && !favorites.length && (
-        <EmptyState
+        <PersonalEmptyState
           title="还没有收藏"
-          description="收藏喜欢的图书，方便日后加入借书车。"
-          icon={Heart}
+          description="可在图书详情中选择「加入收藏」。"
         />
       )}
       {!!favorites.length && (
-        <div className="zsd-member-list">
-          {favorites.map((book) => (
-            <article className="zsd-box zsd-member-row zsd-favorite-row" key={book.recordId}>
-              <Button
-                variant="ghost"
-                className="zsd-member-open"
-                aria-label={`查看《${book.title || "未命名图书"}》馆藏`}
-                onClick={(event) => openBook({ book }, event.currentTarget)}
-              >
-                <Cover className="zsd-member-cover" url={book.cover} />
-                <span className="zsd-member-copy">
-                  <strong>{book.title || "书名未提供"}</strong>
-                  <span>作者：{book.author || "佚名"}</span>
-                  <span>{[book.publisher || "不详", book.year || "年份不详"].join(" · ")}</span>
-                </span>
-              </Button>
-              <div className="zsd-member-side">
-                <Badge variant={book.canLoanCount ? "default" : "outline"}>
-                  {loanLabel(book.canLoanCount)}
-                </Badge>
-                <Button
-                  variant="outline"
-                  aria-label={`取消收藏《${book.title}》`}
-                  disabled={
-                    !active ||
-                    !operations.canWrite() ||
-                    result.loading ||
-                    !!result.error
-                  }
-                  onClick={() => void remove(book)}
-                >
-                  取消收藏
-                </Button>
-              </div>
-            </article>
-          ))}
+        <div className="zsd-cart-group zsd-cart-list zsd-favorite-list">
+          {favorites.map((book) => {
+            const removing = removingId === book.recordId
+            return (
+              <BookCard
+                key={book.recordId}
+                book={book}
+                layout="row"
+                onOpen={(anchor) => openBook({ book }, anchor)}
+                actions={
+                  <>
+                    <span className="zsd-cart-stock">{loanLabel(book.canLoanCount)}</span>
+                    <Button
+                      className="zsd-book-row-action"
+                      variant="outline"
+                      aria-label={`取消收藏《${book.title || "未命名图书"}》`}
+                      aria-busy={removing || undefined}
+                      disabled={!canRemove}
+                      onClick={() => void remove(book)}
+                    >
+                      取消收藏
+                      {removing && (
+                        <span className="zsd-book-row-action-mask">
+                          <Loader2 className="motion-safe:animate-spin" aria-hidden="true" />
+                        </span>
+                      )}
+                    </Button>
+                  </>
+                }
+              />
+            )
+          })}
         </div>
       )}
     </div>
   )
 }
 
-const couponStatuses: Record<AvailableCoupon["status"] | MyCoupon["status"], string> = {
-  eligible: "官方可领",
+const couponStatuses: Record<
+  Exclude<AvailableCoupon["status"], "eligible"> | MyCoupon["status"],
+  string
+> = {
   usable: "可使用",
   used_up: "已用完",
   sold_out: "已领完",
@@ -124,43 +130,73 @@ const couponStatuses: Record<AvailableCoupon["status"] | MyCoupon["status"], str
   unknown: "状态未知",
 }
 
-function CouponCard({ coupon }: { coupon: AvailableCoupon | MyCoupon }) {
-  const status = couponStatuses[coupon.status]
-  const active = coupon.status === "usable" || coupon.status === "eligible"
+function CouponTicket({ coupon }: { coupon: AvailableCoupon | MyCoupon }) {
   const owned = "remaining" in coupon
+  const quantity = owned ? (coupon.status === "usable" ? coupon.remaining : 0) : coupon.stock
+  const { beginDate, endDate } = coupon
   return (
-    <article className={active ? "zsd-box zsd-coupon" : "zsd-box zsd-coupon is-inactive"}>
-      <div className="zsd-coupon-main">
+    <li className="zsd-coupon-ticket" data-status={coupon.status}>
+      <div className="zsd-coupon-body">
+        {coupon.libraryName && (
+          <div className="zsd-coupon-library">
+            <span className="zsd-cart-library-icon">
+              <LibraryMark />
+            </span>
+            <strong>{coupon.libraryName}</strong>
+          </div>
+        )}
         <h3>{coupon.title}</h3>
-        {coupon.libraryName && <p>{coupon.libraryName}</p>}
-        <p>
-          {owned
-            ? `可用 ${coupon.status === "usable" ? coupon.remaining : 0} 张`
-            : [
-                coupon.limit == null ? "领取上限以官方规则为准" : `每人限领 ${coupon.limit} 张`,
-                `已领 ${coupon.claimed} 张`,
-              ].join(" · ")}
-        </p>
-        {!owned && <p>本期剩余：{coupon.stock.toLocaleString("zh-CN")} 张</p>}
-        {(coupon.beginDate || coupon.endDate) && (
-          <p>
-            有效期：{coupon.beginDate} 至 {coupon.endDate}
+        {(beginDate || endDate) && (
+          <p className="zsd-muted zsd-coupon-validity">
+            <span>有效期</span>{" "}
+            <span>
+              {beginDate && <time dateTime={beginDate}>{beginDate}</time>}
+              {beginDate && endDate && " 至 "}
+              {endDate && <time dateTime={endDate}>{endDate}</time>}
+            </span>
+          </p>
+        )}
+        {!owned && (
+          <p className="zsd-muted">
+            {coupon.limit == null ? "领取上限以官方规则为准" : `每人限领 ${coupon.limit} 张`} · 已领{" "}
+            {coupon.claimed} 张
           </p>
         )}
       </div>
-      <div className="zsd-coupon-action">
+      <div className="zsd-coupon-stub">
+        <div className="zsd-coupon-quantity">
+          <p className="zsd-muted">{owned ? "可用" : "本期剩余"}</p>
+          <p>
+            <strong>{quantity.toLocaleString("zh-CN")}</strong> 张
+          </p>
+        </div>
         {coupon.status === "eligible" ? (
-          <>
-            <Button disabled>领取</Button>
-            <p>请在官方小程序领取</p>
-          </>
-        ) : coupon.status === "sold_out" ? (
-          <span className="zsd-coupon-stamp">已领完</span>
+          <p className="zsd-muted zsd-coupon-channel">
+            <span>仅在官方</span>
+            <wbr />
+            <span>小程序领取</span>
+          </p>
         ) : (
-          status && <Badge variant={coupon.status === "usable" ? "default" : "outline"}>{status}</Badge>
+          <Badge className="zsd-coupon-status" variant={coupon.status === "usable" ? "secondary" : "outline"}>
+            {couponStatuses[coupon.status]}
+          </Badge>
         )}
       </div>
-    </article>
+    </li>
+  )
+}
+
+function CouponList({ coupons, emptyTitle }: {
+  coupons: (AvailableCoupon | MyCoupon)[]
+  emptyTitle: string
+}) {
+  if (!coupons.length) return <PersonalEmptyState title={emptyTitle} />
+  return (
+    <ul className="zsd-coupon-list" role="list">
+      {coupons.map((coupon) => (
+        <CouponTicket key={coupon.id} coupon={coupon} />
+      ))}
+    </ul>
   )
 }
 
@@ -175,50 +211,31 @@ function CouponsPane({
 }) {
   const load = useCallback(() => api.get<CouponLists>("member/coupons"), [api, revision])
   const result = useResource(load, active)
+  const data = result.data
   return (
     <div className="zsd-stack zsd-coupons">
-      <div className="zsd-section-copy">
-        <h2>优惠券</h2>
-        <p className="zsd-muted">领取借阅优惠，查看已领取的券。</p>
-      </div>
-      {result.loading && !result.data && <Loading label="正在读取优惠券…" />}
-      {result.error && <Retry message={result.error} onRetry={result.refresh} />}
+      <h2>优惠券</h2>
       <Tabs defaultValue="available">
-        <TabsList className="zsd-pill-tabs" aria-label="优惠券分类">
-          <TabsTrigger value="available">
-            可领取{" "}
-            {result.data && (
-              <Badge aria-hidden="true" variant="outline">
-                {result.data.counts.available}
-              </Badge>
-            )}
+        <TabsList className="zsd-coupon-tabs" aria-label="优惠券分类">
+          <TabsTrigger
+            value="available"
+            aria-label={data ? `可领取 ${data.counts.available} 种券` : undefined}
+          >
+            可领取
+            {data && <span className="zsd-coupon-count">{data.counts.available}</span>}
           </TabsTrigger>
-          <TabsTrigger value="mine">
-            我的券{" "}
-            {result.data && (
-              <Badge aria-hidden="true" variant="outline">
-                {result.data.counts.mine}
-              </Badge>
-            )}
+          <TabsTrigger value="mine" aria-label={data ? `我的券，可用 ${data.counts.mine} 张` : undefined}>
+            我的券
+            {data && <span className="zsd-coupon-count">{data.counts.mine}</span>}
           </TabsTrigger>
         </TabsList>
-        <TabsContent value="available" className="zsd-stack">
-          <p className="zsd-muted">本期优惠券</p>
-          {result.data && !result.data.available.length && (
-            <EmptyState title="暂无可领取的优惠券" icon={Ticket} />
-          )}
-          {result.data?.available.map((coupon) => (
-            <CouponCard key={coupon.id} coupon={coupon} />
-          ))}
+        {result.loading && !data && <Loading label="正在读取优惠券…" />}
+        {result.error && <Retry message={result.error} onRetry={result.refresh} />}
+        <TabsContent value="available">
+          {data && <CouponList coupons={data.available} emptyTitle="暂无可领取的优惠券" />}
         </TabsContent>
-        <TabsContent value="mine" className="zsd-stack">
-          <p className="zsd-muted">你已领取的优惠券</p>
-          {result.data && !result.data.mine.length && (
-            <EmptyState title="暂无已领取的优惠券" icon={Ticket} />
-          )}
-          {result.data?.mine.map((coupon) => (
-            <CouponCard key={coupon.id} coupon={coupon} />
-          ))}
+        <TabsContent value="mine">
+          {data && <CouponList coupons={data.mine} emptyTitle="暂无已领取的优惠券" />}
         </TabsContent>
       </Tabs>
     </div>

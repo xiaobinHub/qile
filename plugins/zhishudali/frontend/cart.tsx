@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
-import { Loader2, ShoppingCart } from "lucide-react"
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { Loader2 } from "lucide-react"
 import { Skeleton } from "@shared/components/ui/skeleton"
 import { useResource, type LibraryApi } from "./api"
-import { cartItem, cartKey, cartUnavailable, groupCart, loanLabel } from "./library-model"
+import { bookPublication, cartItem, cartKey, cartUnavailable, displayVolume, groupCart, loanLabel } from "./library-model"
 import { memberWriteError, type MemberOperations } from "./member-operations"
 import type { Receipts } from "./receipts"
 import { MAX_BORROW, type CartEntry, type CartKey, type Items, type Library } from "./types"
@@ -10,7 +10,7 @@ import {
   Button,
   CheckRow,
   Cover,
-  EmptyState,
+  PersonalEmptyState,
   Notice,
   Retry,
   useScrollPosition,
@@ -56,6 +56,23 @@ function CartListSkeleton() {
           </div>
         ))}
       </div>
+    </div>
+  )
+}
+
+export function CartBookCopy({ entry, children }: { entry: CartEntry; children?: ReactNode }) {
+  const { book } = entry
+  const volume = entry.volumeLabel || displayVolume(entry.volume)
+  const publication = bookPublication(book)
+  return (
+    <div className="zsd-cart-copy">
+      <h4>
+        {book.title || "书名未提供"}
+        {volume && volume !== "全册" && <span className="zsd-cart-volume"> · {volume}</span>}
+      </h4>
+      {book.author && <span>{book.author}</span>}
+      {publication && <span>{publication}</span>}
+      {children}
     </div>
   )
 }
@@ -237,10 +254,9 @@ export function CartPane({
         {error && <Notice error>{error}</Notice>}
         {limitNotice && <Notice>每单最多选择 {MAX_BORROW} 册。</Notice>}
         {entries && !visibleEntries.length && (
-          <EmptyState
+          <PersonalEmptyState
             title="借书车是空的"
             description="可在馆藏详情中选择书库与册次加入借书车。"
-            icon={ShoppingCart}
           />
         )}
         {groups.map((group) => {
@@ -306,12 +322,9 @@ export function CartPane({
                         </span>
                       </CheckRow>
                       <Cover className="zsd-cart-cover" url={book.cover} />
-                      <div className="zsd-cart-copy">
-                        <h4>{book.title || "书名未提供"}</h4>
-                        {label && <span>{label}</span>}
-                        <span>作者：{book.author || "佚名"}</span>
+                      <CartBookCopy entry={entry}>
                         {!unavailable && conflict && <span>已选其他书库的同册</span>}
-                      </div>
+                      </CartBookCopy>
                       <div className="zsd-cart-side">
                         <span className="zsd-cart-stock">
                           {unavailable || loanLabel(book.canLoanCount)}

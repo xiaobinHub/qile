@@ -101,8 +101,58 @@ const findRecords = [
     title: `分页图书 ${index + 1}`,
   })),
 ]
+const searchRecords = [
+  book,
+  { ...book, libCode: SMART, id: "101-smart", place: "智能立库" },
+  { ...records[1], cover: "" },
+  ...records.slice(2, 5),
+]
+const favoriteRecords = [
+  records[1],
+  { ...records[2], cover: "", canLoanCount: 0 },
+  ...records.slice(3, 5),
+]
 const selectBook = { recordId: book.recordId, libraryCode: PUB, volume: "1:1" }
 const cartEntry = { book, volume: "1:1", volumeLabel: "全册" }
+const orderRecords = [
+  {
+    id: "51",
+    number: "QILE-TEST-51",
+    type: "1",
+    status: "9",
+    libraryCode: PUB,
+    libraryName: "预借书库",
+    createdAt: "2026-01-02 12:00:00",
+    amount: 0,
+    waybill: "JD001234",
+    logisticsReference: "test-order-ref",
+    books: records.slice(0, 5).map((record) => ({ ...record, volume: "1:1" })),
+  },
+  {
+    id: "52",
+    number: "QILE-TEST-52",
+    type: "1",
+    status: "10",
+    libraryCode: SMART,
+    libraryName: "佛山市图书馆智能立库",
+    createdAt: "2026-01-01 12:00:00",
+    amount: null,
+    waybill: "JD-TEST-52",
+    books: [{ ...records[5], cover: "", volume: "2:2" }],
+  },
+  {
+    id: "53",
+    number: "QILE-TEST-53",
+    type: "2",
+    status: "10",
+    libraryCode: PUB,
+    libraryName: "预借书库",
+    createdAt: "2026-01-03 12:00:00",
+    amount: null,
+    waybill: "",
+    books: [{ ...book, volume: "1:1" }],
+  },
+]
 const quoteId = "81fd51ea-6481-48af-9d94-63e1bf8cb945"
 const ok = (data) => ({ ok: true, data })
 const pagination = (page, total, pageSize = 12) => ({
@@ -114,12 +164,13 @@ const pagination = (page, total, pageSize = 12) => ({
 })
 
 function mockLibrary(initial = true, {
-  configured = true, failFirstNextPage = false, holdFirstFavoriteAdd = false, cartInitially = false,
+  configured = true, failFirstNextPage = false, holdFirstFavoriteAdd = false,
+  cartInitially = false, favoritesInitially = [],
 } = {}) {
   let connected = initial,
-    favorite = false,
     cart = cartInitially,
     receipt = null
+  const favorites = new Map(favoritesInitially.map((record) => [record.recordId, record]))
   let submits = 0
   let removals = 0
   let removalError
@@ -144,7 +195,7 @@ function mockLibrary(initial = true, {
     maskedAccount: connected ? "****1234" : null,
   })
   const member = () => ({
-    favorites: favorite ? [book.recordId] : [],
+    favorites: [...favorites.keys()],
     cart: cart ? [selectBook] : [],
   })
   async function respond(route) {
@@ -223,8 +274,8 @@ function mockLibrary(initial = true, {
       }
       case "catalog/search":
         result = {
-          items: [book, { ...book, libCode: SMART, id: "101-smart", place: "智能立库" }],
-          pagination: pagination(1, 2),
+          items: searchRecords,
+          pagination: pagination(1, searchRecords.length),
         }
         break
       case "catalog/detail":
@@ -246,18 +297,22 @@ function mockLibrary(initial = true, {
         result = member()
         break
       case "member/favorites":
-        result = { items: favorite ? [book] : [] }
+        result = { items: [...favorites.values()] }
         break
-      case "member/favorites/add":
+      case "member/favorites/add": {
         if (holdFavoriteAdd) {
           holdFavoriteAdd = false
           await favoriteAddGate
         }
-        favorite = true
+        const added = records.find((record) => record.recordId === input.recordId)
+        assert.ok(added && input.operationId)
+        favorites.set(added.recordId, added)
         result = { ok: true, state: member() }
         break
+      }
       case "member/favorites/remove":
-        favorite = false
+        assert.ok(input.operationId)
+        favorites.delete(input.recordId)
         result = { ok: true, state: member() }
         break
       case "member/cart":
@@ -355,26 +410,17 @@ function mockLibrary(initial = true, {
         }
         result = receipt
         break
-      case "orders/history":
+      case "orders/history": {
+        const matches = orderRecords.filter((order) =>
+          order.type === input.type && (input.status === "all" || order.status === input.status),
+        )
+        const start = (input.page - 1) * input.pageSize
         result = {
-          items: [
-            {
-              id: "51",
-              number: "QILE-TEST-51",
-              type: input.type,
-              status: "9",
-              libraryCode: PUB,
-              libraryName: "预借书库",
-              createdAt: "2026-01-01T12:00:00+08:00",
-              amount: 0,
-              waybill: "JD001234",
-              logisticsReference: "test-order-ref",
-              books: [{ ...book, volume: "1:1" }],
-            },
-          ],
-          pagination: pagination(1, 1),
+          items: matches.slice(start, start + input.pageSize),
+          pagination: pagination(input.page, matches.length, input.pageSize),
         }
         break
+      }
       case "orders/logistics":
         assert.equal(input.reference, "test-order-ref")
         result = {
@@ -785,7 +831,9 @@ async function run() {
   watch(page)
   await mockCoverCdn(page)
   await signIn(page, origin, fixture.childId)
-  const mock = mockLibrary(false, { failFirstNextPage: true, holdFirstFavoriteAdd: true })
+  const mock = mockLibrary(false, {
+    failFirstNextPage: true, holdFirstFavoriteAdd: true, favoritesInitially: favoriteRecords,
+  })
   await page.route("**/plugins/zhishudali/runtime/auth/captcha", mock.respond)
   const realResult = page.waitForResponse((response) =>
     response.url().endsWith("/plugins/zhishudali/runtime/auth/status"),
@@ -852,6 +900,10 @@ async function run() {
   await page.setViewportSize({ width: 1440, height: 900 })
   await noOverflow(page)
   checks.push("PC search, detail focus, favorites, cart, zero-fee checkout, cleanup and logistics")
+  checks.push("PC search uses cart-style rows with stock in plain text and reset before submit")
+  checks.push("PC favorites show a row skeleton and preserve other books through failed and successful removal")
+  checks.push("PC checkout skeleton, retry, shared book metadata and address picker")
+  checks.push("PC orders have a compact toolbar, two-book previews, filter-specific results and retry")
 
   const recovery = await desktop.newPage({ viewport: { width: 1440, height: 900 } })
   recovery.on("pageerror", (error) => failures.push(error.message))
@@ -874,7 +926,7 @@ async function run() {
   })
   watch(ipad)
   await mockCoverCdn(ipad)
-  const ipadMock = mockLibrary(false)
+  const ipadMock = mockLibrary(false, { favoritesInitially: favoriteRecords })
   await ipad.route("**/plugins/zhishudali/runtime/**", ipadMock.respond)
   await signIn(ipad, origin, fixture.childId)
   await ipad.locator('[data-view="plugin:zhishudali"]').click()
@@ -934,6 +986,29 @@ async function run() {
   checks.push(
     "iPad WebKit fixes the catalog to vertical scrolling and preserves the layout in both orientations",
   )
+  await ipad.setViewportSize({ width: 768, height: 1024 })
+  await ipad.getByRole("tab", { name: "全库搜索", exact: true }).tap()
+  const ipadSearchRow = await verifySearchList(ipad, "ipad-search-portrait")
+  await ipadSearchRow.getByRole("button", { name: "加入借书车", exact: true }).tap()
+  await ipad.getByText("已加入借书车 1 册。", { exact: true }).waitFor()
+  checks.push("iPad WebKit search keeps rows readable and can add a book directly")
+  await ipad.getByRole("tab", { name: "我的", exact: true }).tap()
+  await ipad.getByRole("button", { name: "收藏", exact: true }).tap()
+  await verifyFavoritesLayout(ipad, "ipad-favorites-portrait")
+  checks.push("iPad WebKit favorites uses uniform covers and fits the stock and action in each row")
+  await ipad.getByRole("button", { name: "借书车", exact: true }).tap()
+  await ipad.getByRole("checkbox", { name: /全选/ }).first().check()
+  await ipad.getByRole("button", { name: "确认借书", exact: true }).tap()
+  const ipadCheckout = ipad.locator(".zsd-checkout-page")
+  await verifyBookCopy(ipadCheckout.locator(".zsd-checkout-book .zsd-cart-copy"))
+  await ipadCheckout.locator(".zsd-address-title").getByRole("button", { name: "更改地址" }).waitFor()
+  await noOverflow(ipad)
+  await screenshot(ipad, "ipad-checkout-portrait")
+  checks.push("iPad WebKit checkout keeps the address action and book metadata visible without overflow")
+  await ipad.getByRole("button", { name: "返回借书车", exact: true }).tap()
+  await ipad.getByRole("button", { name: "我的订单", exact: true }).tap()
+  await verifyOrders(ipad, { portrait: true })
+  checks.push("iPad WebKit orders wrap the filters and return from logistics to the expanded order")
   await ipad.getByRole("button", { name: "图书馆账号", exact: true }).tap()
   const account = ipad.getByRole("dialog", { name: "图书馆账号" })
   await account.getByText("已连接", { exact: true }).waitFor()
@@ -951,9 +1026,16 @@ async function run() {
 }
 
 async function desktopFlow(page, mock) {
+  await page.setViewportSize({ width: 1580, height: 829 })
   await page.getByRole("tab", { name: "全库搜索", exact: true }).click()
-  await page.getByRole("search", { name: "全库搜索" }).getByLabel("关键词").fill("南风古灶")
-  await page.getByRole("button", { name: "搜索", exact: true }).click()
+  await verifySearchList(page, "pc-search-results")
+  const searchForm = page.getByRole("search", { name: "全库搜索" })
+  const keyword = searchForm.getByLabel("关键词")
+  await searchForm.getByRole("button", { name: "重置", exact: true }).click()
+  assert.equal(await keyword.inputValue(), "")
+  await page.locator(".zsd-search-list").waitFor({ state: "detached" })
+  await keyword.fill("南风古灶")
+  await keyword.press("Enter")
   const match = page.getByRole("button", { name: /南风古灶的故事/ })
   await match.click()
   const detail = page.getByRole("dialog", { name: "图书详情" })
@@ -977,7 +1059,7 @@ async function desktopFlow(page, mock) {
   await detail.getByRole("button", { name: "取消收藏", exact: true }).click()
   await detail.getByRole("button", { name: "加入收藏", exact: true }).waitFor()
   await detail.getByRole("button", { name: "加入借书车", exact: true }).click()
-  await page.getByText(/已加入借书车/).waitFor()
+  await page.getByText("已加入借书车 1 册。", { exact: true }).waitFor()
   assert.equal(await detail.getByText(/已加入借书车|操作结果待核对/).count(), 0)
   await page.keyboard.press("Escape")
   await detail.waitFor({ state: "hidden" })
@@ -985,19 +1067,275 @@ async function desktopFlow(page, mock) {
     document.activeElement?.getAttribute("aria-label")?.includes("南风古灶的故事"),
   )
   await page.getByRole("tab", { name: "我的", exact: true }).click()
+  await page.setViewportSize({ width: 1630, height: 891 })
+  await verifyFavorites(page)
+  await page.setViewportSize({ width: 1580, height: 829 })
+  await openOrdersWithRetry(page)
+  await verifyOrders(page)
+  await page.getByRole("button", { name: "借书车", exact: true }).click()
+  await page.setViewportSize({ width: 1350, height: 829 })
+  const personal = page.getByRole("tabpanel", { name: "我的", exact: true })
+  await verifyBookCopy(personal.locator(".zsd-cart-row .zsd-cart-copy"))
   await page.getByRole("checkbox", { name: /全选/ }).first().check()
-  await page.getByRole("button", { name: "确认借书", exact: true }).click()
+  await verifyCheckoutReview(page)
   await confirmCheckout(page)
   await page.getByRole("button", { name: "确认提交", exact: true }).click()
   await page.getByRole("button", { name: "重试清理借书车", exact: true }).first().click()
   await page.getByText("本次选中的图书已移出借书车。", { exact: true }).first().waitFor()
   assert.equal(mock.submits(), 1)
   await page.getByRole("button", { name: "返回借书车", exact: true }).click()
-  await page.getByRole("button", { name: "我的订单", exact: true }).click()
-  await page.getByRole("button", { name: "查看物流", exact: true }).click()
+}
+
+async function verifyFavoritesLayout(page, screenshotName) {
+  const rows = page.locator(".zsd-favorite-list > article")
+  await page.getByText("共 4 种图书", { exact: true }).waitFor()
+  assert.equal(await rows.count(), favoriteRecords.length)
+  assert.equal(await rows.nth(1).locator(".zsd-cart-stock").textContent(), "暂不可借")
+  const cover = await rows.first().locator(".zsd-cover").boundingBox()
+  assert.ok(cover && cover.width === 56 && cover.height === 84)
+  assert.equal(await rows.first().evaluate((row) => getComputedStyle(row).borderBottomWidth), "1px")
+  assert.equal(await rows.last().evaluate((row) => getComputedStyle(row).borderBottomWidth), "0px")
+  assert.ok(await rows.first().evaluate((row) => row.scrollWidth <= row.clientWidth + 1))
+  await noOverflow(page)
+  await page.locator('[data-slot="toast-close"]:visible').first().waitFor({ state: "hidden" })
+  await screenshot(page, screenshotName)
+  return rows
+}
+
+async function verifyFavorites(page) {
+  let finishLoading
+  const loading = new Promise((resolve) => { finishLoading = resolve })
+  await page.route(/\/member\/favorites$/, async (route) => {
+    await loading
+    await route.fallback()
+  }, { times: 1 })
+  try {
+    await page.getByRole("button", { name: "收藏", exact: true }).click()
+    await page.getByRole("status", { name: "正在读取收藏", exact: true })
+      .locator(".zsd-cart-skeleton-cover").first().waitFor()
+  } finally {
+    finishLoading()
+  }
+  const rows = await verifyFavoritesLayout(page, "pc-favorites")
+  const firstTitle = favoriteRecords[0].title
+  const remove = rows.first().getByRole("button", { name: `取消收藏《${firstTitle}》`, exact: true })
+  const otherRow = await rows.nth(1).elementHandle()
+  const removeError = "暂时无法取消收藏，请重试。"
+  let finishRemoving
+  const removing = new Promise((resolve) => { finishRemoving = resolve })
+  await page.route(/\/member\/favorites\/remove$/, async (route) => {
+    await removing
+    await route.fulfill({ json: { ok: false, error: { code: "VALIDATION_ERROR", message: removeError } } })
+  }, { times: 1 })
+  try {
+    await remove.click()
+    await rows.first().locator('button[aria-busy="true"]').waitFor()
+    assert.equal(await rows.count(), 4)
+    assert.equal(await rows.nth(1).locator('button[aria-busy="true"]').count(), 0)
+  } finally {
+    finishRemoving()
+  }
+  await page.getByRole("alert").getByText(removeError, { exact: true }).waitFor()
+  assert.equal(await rows.count(), 4)
+  await remove.click()
+  await page.getByText("共 3 种图书", { exact: true }).waitFor()
+  assert.equal(await remove.count(), 0)
+  assert.ok(await otherRow.evaluate((row) => row.isConnected))
+
+  const open = rows.first().getByRole("button", { name: /查看《.+》馆藏/ })
+  await open.click()
+  const detail = page.getByRole("dialog", { name: "图书详情" })
+  await detail.waitFor()
+  await page.keyboard.press("Escape")
+  await detail.waitFor({ state: "hidden" })
+  await page.waitForFunction((button) => document.activeElement === button, await open.elementHandle())
+}
+
+async function openOrdersWithRetry(page) {
+  let finishLoading
+  const pending = new Promise((resolve) => { finishLoading = resolve })
+  const loadError = "订单暂时无法读取。"
+  await page.route(/\/orders\/history$/, async (route) => {
+    await pending
+    await route.fulfill({ json: { ok: false, error: { code: "UPSTREAM_UNAVAILABLE", message: loadError } } })
+  }, { times: 1 })
+  const loading = page.getByRole("status", { name: "正在读取订单", exact: true })
+  try {
+    await page.getByRole("button", { name: "我的订单", exact: true }).click()
+    await loading.locator(".zsd-cart-skeleton-cover").first().waitFor()
+    await screenshot(page, "pc-orders-loading")
+  } finally {
+    finishLoading()
+  }
+  await page.getByRole("alert").getByText(loadError, { exact: true }).waitFor()
+  await loading.waitFor({ state: "detached" })
+  await page.getByRole("button", { name: "重试", exact: true }).click()
+}
+
+async function verifyOrders(page, { portrait = false } = {}) {
+  const toolbar = page.locator(".zsd-orders-toolbar")
+  const cards = page.locator("article.zsd-order")
+  const first = cards.first()
+  const books = first.locator(".zsd-order-books > li")
+  const expand = first.getByRole("button", { name: "查看全部 5 册", exact: true })
+  await toolbar.getByText("共 2 笔订单", { exact: true }).waitFor()
+  assert.equal(await books.count(), 2)
+  assert.equal(await first.getByText("¥0.00", { exact: true }).count(), 1)
+  assert.equal(await cards.nth(1).getByRole("button", { name: "查看物流", exact: true }).count(), 0)
+  assert.ok(await cards.nth(1).getByText("运单号 JD-TEST-52", { exact: true }).isVisible())
+  const layout = await toolbar.evaluate((element) => {
+    const types = element.querySelector(".zsd-order-types").getBoundingClientRect()
+    const statuses = element.querySelector(".zsd-order-statuses").getBoundingClientRect()
+    return { stacked: statuses.top >= types.bottom, overflow: element.scrollWidth > element.clientWidth + 1 }
+  })
+  assert.equal(layout.stacked, portrait)
+  assert.equal(layout.overflow, false)
+  const cover = await books.first().locator(".zsd-cart-cover").boundingBox()
+  assert.ok(cover && cover.width === 56 && cover.height === 84)
+  const scrollport = page.locator(".zsd-personal-content").filter({ has: page.locator("article.zsd-order") })
+  const scrollportBox = await scrollport.boundingBox()
+  const secondTitle = await cards.nth(1).getByRole("heading", { level: 3 }).boundingBox()
+  assert.ok(
+    scrollportBox && secondTitle && secondTitle.y + secondTitle.height <= scrollportBox.y + scrollportBox.height,
+    JSON.stringify({ scrollportBox, secondTitle }),
+  )
+  await noOverflow(page)
+  await page.locator('[data-slot="toast-close"]:visible').first().waitFor({ state: "hidden" })
+  await screenshot(page, portrait ? "ipad-orders-portrait" : "pc-orders")
+
+  await toolbar.getByRole("radio", { name: "待付款", exact: true }).click()
+  const empty = page.locator(".zsd-illustrated-empty:visible")
+  await empty.getByText("暂无待付款的借阅单", { exact: true }).waitFor()
+  const illustration = empty.locator(".zsd-empty-art svg")
+  assert.equal(await illustration.getAttribute("viewBox"), "0 0 1988 1024")
+  assert.equal((await illustration.boundingBox())?.width, 240)
+  await toolbar.getByRole("radio", { name: "还回单", exact: true }).click()
+  await empty.getByText("暂无待付款的还回单", { exact: true }).waitFor()
+  await toolbar.getByRole("radio", { name: "已完成", exact: true }).click()
+  await cards.getByText("订单号 QILE-TEST-53", { exact: true }).waitFor()
+  await toolbar.getByRole("radio", { name: "借阅单", exact: true }).click()
+  const selected = toolbar.getByRole("radio", { name: "待收货", exact: true })
+  await selected.click()
+  await expand.click()
+  assert.equal(await books.count(), 5)
+  const collapse = first.getByRole("button", { name: "收起书单", exact: true })
+  assert.equal(await collapse.getAttribute("aria-expanded"), "true")
+
+  const tracking = first.locator("header").getByRole("button", { name: "查看物流", exact: true })
+  const position = await scrollport.evaluate((element) => {
+    element.scrollTop = 8
+    return element.scrollTop
+  })
+  await tracking.click()
   const logistics = page.getByRole("dialog", { name: "订单物流" })
   await logistics.getByText("已到佛山转运中心", { exact: true }).waitFor()
-  await screenshot(page, "pc-logistics")
+  if (!portrait) await screenshot(page, "pc-logistics")
+  await logistics.getByRole("button", { name: "关闭订单物流", exact: true }).click()
+  await logistics.waitFor({ state: "hidden" })
+  await page.waitForFunction((button) => document.activeElement === button, await tracking.elementHandle())
+  assert.equal(await scrollport.evaluate((element) => element.scrollTop), position)
+  assert.equal(await selected.getAttribute("aria-checked"), "true")
+  assert.equal(await books.count(), 5)
+  await collapse.click()
+  assert.equal(await books.count(), 2)
+  assert.equal(await expand.getAttribute("aria-expanded"), "false")
+}
+
+async function verifySearchList(page, screenshotName) {
+  const form = page.getByRole("search", { name: "全库搜索" })
+  const reset = form.getByRole("button", { name: "重置", exact: true })
+  const submit = form.getByRole("button", { name: "搜索", exact: true })
+  const [resetBox, submitBox] = await Promise.all([reset.boundingBox(), submit.boundingBox()])
+  assert.ok(resetBox && submitBox && resetBox.x + resetBox.width <= submitBox.x)
+  await form.getByLabel("关键词").fill("南风古灶")
+  await submit.click()
+
+  const list = page.locator(".zsd-search-list")
+  const rows = list.locator("article")
+  const row = rows.first()
+  await row.getByRole("button", { name: /南风古灶的故事/ }).waitFor()
+  assert.equal(await rows.count(), 5)
+  assert.deepEqual(await row.locator(".zsd-cart-stock").allTextContents(), [
+    "预借书库 · 可借 3 册",
+    "智能立库 · 可借 3 册",
+  ])
+  assert.deepEqual(await row.locator(".zsd-cart-copy > span").allTextContents(), [
+    book.author,
+    `${book.publisher} · ${book.year}`,
+  ])
+  const geometry = await row.evaluate((element) => {
+    const cover = element.querySelector(".zsd-cover").getBoundingClientRect()
+    const action = element.querySelector(".zsd-search-add").getBoundingClientRect()
+    return {
+      width: cover.width,
+      height: cover.height,
+      centerDifference: Math.abs(cover.y + cover.height / 2 - (action.y + action.height / 2)),
+    }
+  })
+  assert.equal(geometry.width, 56)
+  assert.equal(geometry.height, 84)
+  assert.ok(geometry.centerDifference <= 1)
+  assert.equal(await row.evaluate((element) => getComputedStyle(element).borderBottomWidth), "1px")
+  assert.equal(await rows.last().evaluate((element) => getComputedStyle(element).borderBottomWidth), "0px")
+  assert.ok(await list.evaluate((element) => element.scrollWidth <= element.clientWidth + 1))
+  await noOverflow(page)
+  await screenshot(page, screenshotName)
+  return row
+}
+
+async function verifyBookCopy(copy) {
+  await copy.getByRole("heading", { name: book.title, exact: true }).waitFor()
+  assert.deepEqual(await copy.locator(":scope > span").allTextContents(), [
+    book.author,
+    `${book.publisher} · ${book.year}`,
+  ])
+}
+
+async function verifyCheckoutReview(page) {
+  let finishLoading
+  const pendingContext = new Promise((resolve) => { finishLoading = resolve })
+  const loadError = "借书信息暂时无法读取。"
+  await page.route(/\/checkout\/context$/, async (route) => {
+    await pendingContext
+    await route.fulfill({ json: { ok: false, error: { code: "UPSTREAM_UNAVAILABLE", message: loadError } } })
+  }, { times: 1 })
+  const checkout = page.locator(".zsd-checkout-page")
+  const loading = checkout.getByRole("status", { name: "正在读取借书确认信息" })
+  try {
+    await page.getByRole("button", { name: "确认借书", exact: true }).click()
+    await loading.locator(".zsd-checkout-book .zsd-cart-skeleton-cover").waitFor()
+    assert.ok(await checkout.getByRole("button", { name: "核对订单" }).isDisabled())
+    await screenshot(page, "pc-checkout-loading")
+  } finally {
+    finishLoading()
+  }
+  await checkout.getByRole("alert").getByText(loadError, { exact: true }).waitFor()
+  await loading.waitFor({ state: "detached" })
+  await checkout.getByRole("button", { name: "重试", exact: true }).click()
+  await verifyBookCopy(checkout.locator(".zsd-checkout-book .zsd-cart-copy"))
+
+  const card = checkout.getByRole("region", { name: "收货地址" })
+  const row = card.locator(".zsd-address-title")
+  const change = row.getByRole("button", { name: "更改地址", exact: true })
+  assert.equal(await card.getByRole("heading", { name: "收货地址", exact: true }).count(), 0)
+  const recipientBox = await row.getByText(address.name, { exact: false }).boundingBox()
+  const changeBox = await change.boundingBox()
+  assert.ok(recipientBox && changeBox)
+  assert.ok(Math.abs((recipientBox.y + recipientBox.height / 2) - (changeBox.y + changeBox.height / 2)) <= 1)
+  await noOverflow(page)
+  await screenshot(page, "pc-checkout-review")
+
+  await change.click()
+  const picker = page.getByRole("dialog", { name: "更换收货地址" })
+  await picker.waitFor()
+  assert.equal(await picker.getByRole("button", { name: "取消", exact: true }).count(), 0)
+  assert.ok(await picker.getByRole("button", { name: "新增地址", exact: true }).isVisible())
+  await screenshot(page, "pc-checkout-address")
+  await picker.getByRole("button", { name: "关闭更换收货地址", exact: true }).click()
+  await picker.waitFor({ state: "hidden" })
+  await change.click()
+  await picker.getByRole("button", { name: "使用此地址", exact: true }).click()
+  await picker.waitFor({ state: "hidden" })
 }
 
 async function verifyMemberRecovery(page, mock, childId) {

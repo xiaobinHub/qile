@@ -26,6 +26,7 @@ import {
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@shared/components/ui/sheet"
 import { Skeleton } from "@shared/components/ui/skeleton"
 import { cn } from "@shared/lib/utils"
+import { OrderEmptyArt } from "./order-empty-art"
 
 export const SurfaceContext = createContext<{ context: PluginContext; active: boolean } | null>(
   null,
@@ -275,6 +276,29 @@ export function EmptyState({
       </EmptyHeader>
       {children && <EmptyContent>{children}</EmptyContent>}
     </Empty>
+  )
+}
+
+export function PersonalEmptyState({
+  title,
+  description,
+  children,
+  compact = false,
+}: {
+  title: string
+  description?: string
+  children?: ReactNode
+  compact?: boolean
+}) {
+  return (
+    <EmptyState
+      className={cn("zsd-illustrated-empty", compact && "zsd-empty-compact")}
+      title={title}
+      description={description}
+      media={<OrderEmptyArt />}
+    >
+      {children}
+    </EmptyState>
   )
 }
 

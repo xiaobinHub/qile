@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { ArrowLeft, Plus } from "lucide-react"
 import { Badge } from "@shared/components/ui/badge"
+import { Skeleton } from "@shared/components/ui/skeleton"
 import { AddressEditor } from "./address"
-import { LibraryMark } from "./cart"
+import { CartBookCopy, LibraryMark } from "./cart"
 import { errorText, useResource, type LibraryApi } from "./api"
 import { cartItem, cartKey, cartUnavailable, groupCart } from "./library-model"
 import { OperationNotice, type MemberOperations } from "./member-operations"
 import { existingReceiptId, ReceiptCard, type Receipts } from "./receipts"
 import type { Address, CartEntry, CartKey, CheckoutContext, Library, PrepareResult, Quote } from "./types"
-import { Button, Cover, Loading, NativeSelect, Notice, Overlay, Retry } from "./ui"
+import { Button, Cover, Loading, NativeSelect, Notice, Overlay, PersonalEmptyState, Retry } from "./ui"
 
 function addressText(address: Address) {
   return [address.province, address.city, address.area, address.town, address.detail]
@@ -16,7 +17,7 @@ function addressText(address: Address) {
     .join("")
 }
 
-function AddressChoice({ address }: { address: Address }) {
+function AddressChoice({ address, action }: { address: Address; action?: ReactNode }) {
   return (
     <span className="zsd-address-summary">
       <span className="zsd-address-title">
@@ -24,6 +25,7 @@ function AddressChoice({ address }: { address: Address }) {
           {address.name} · {address.phone}
         </strong>
         {address.isDefault && <Badge variant="default">默认地址</Badge>}
+        {action}
       </span>
       <span>{addressText(address)}</span>
     </span>
@@ -31,18 +33,62 @@ function AddressChoice({ address }: { address: Address }) {
 }
 
 function CheckoutBook({ item }: { item: CartEntry }) {
-  const copy = item.volumeLabel || item.volume
   const reason = cartUnavailable(item)
   return (
     <article className={reason ? "zsd-checkout-book is-unavailable" : "zsd-checkout-book"}>
       <Cover className="zsd-cart-cover" url={item.book.cover} />
-      <div className="zsd-cart-copy">
-        <h4>{item.book.title || "书名未提供"}</h4>
-        {copy && <span>{copy}</span>}
-        <span>作者：{item.book.author || "佚名"}</span>
+      <CartBookCopy entry={item}>
         {reason && <p className="zsd-checkout-warning">{reason}，请返回借书车调整。</p>}
-      </div>
+      </CartBookCopy>
     </article>
+  )
+}
+
+function CheckoutSkeleton({ count }: { count: number }) {
+  return (
+    <div className="zsd-checkout-layout" role="status" aria-label="正在读取借书确认信息">
+      <span className="zsd-sr-only">正在读取借书确认信息…</span>
+      <div className="zsd-checkout-main" aria-hidden="true">
+        <div className="zsd-box zsd-checkout-card">
+          <div className="zsd-address-title">
+            <Skeleton className="h-4 w-40 max-w-full" />
+            <Skeleton className="ms-auto h-8 w-20" />
+          </div>
+          <Skeleton className="h-4 w-64 max-w-full" />
+        </div>
+        <div className="zsd-cart-group">
+          <div className="zsd-cart-group-head">
+            <Skeleton className="zsd-cart-library-icon" />
+            <Skeleton className="zsd-cart-skeleton-title" />
+            <Skeleton className="zsd-cart-count h-3 w-8" />
+          </div>
+          <div className="zsd-checkout-books">
+            {Array.from({ length: Math.min(count, 5) }, (_, index) => (
+              <div className="zsd-checkout-book" key={index}>
+                <Skeleton className="zsd-cart-skeleton-cover" />
+                <div className="zsd-cart-copy">
+                  <Skeleton className="zsd-skeleton-line" />
+                  <Skeleton className="zsd-skeleton-line" />
+                  <Skeleton className="zsd-skeleton-line" />
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="zsd-checkout-fees">
+            <div className="zsd-checkout-pair">
+              <Skeleton className="h-3 w-16" />
+              <Skeleton className="h-3 w-24" />
+            </div>
+          </div>
+        </div>
+      </div>
+      <div className="zsd-box zsd-checkout-summary" aria-hidden="true">
+        <Skeleton className="h-4 w-16" />
+        <Skeleton className="zsd-skeleton-line" />
+        <Skeleton className="zsd-skeleton-line" />
+        <Skeleton className="zsd-skeleton-line" />
+      </div>
+    </div>
   )
 }
 
@@ -257,7 +303,7 @@ export function CheckoutPage({
           </div>
         ) : (
           <>
-            {data.loading && !data.data && <Loading label="正在读取最新书车、地址和免邮券…" />}
+            {data.loading && !data.data && <CheckoutSkeleton count={items.length} />}
             {data.error && <Retry message={data.error} onRetry={data.refresh} />}
             {error && <Notice error>{error}</Notice>}
             <OperationNotice operations={operations} />
@@ -266,21 +312,25 @@ export function CheckoutPage({
                 {!eligible && <Notice error>所选图书的库存或借书车已变化，请返回调整册次。</Notice>}
                 <div className="zsd-checkout-layout">
                   <div className="zsd-checkout-main">
-                    <section className="zsd-box zsd-checkout-card">
-                      <div className="zsd-checkout-head">
-                        <h3>收货地址</h3>
-                        {address ? (
-                          <Button
-                            variant="outline"
-                            disabled={!active || busy}
-                            onClick={(event) => {
-                              setPendingAddressId(address.id)
-                              setPickingAddress(event.currentTarget)
-                            }}
-                          >
-                            更换地址
-                          </Button>
-                        ) : (
+                    <section className="zsd-box zsd-checkout-card" aria-label="收货地址">
+                      {address ? (
+                        <AddressChoice
+                          address={address}
+                          action={
+                            <Button
+                              variant="outline"
+                              disabled={!active || busy}
+                              onClick={(event) => {
+                                setPendingAddressId(address.id)
+                                setPickingAddress(event.currentTarget)
+                              }}
+                            >
+                              更改地址
+                            </Button>
+                          }
+                        />
+                      ) : (
+                        <PersonalEmptyState compact title="请先新增收货地址。">
                           <Button
                             id={id + "-new-address"}
                             variant="outline"
@@ -290,12 +340,7 @@ export function CheckoutPage({
                             <Plus data-icon="inline-start" />
                             新增地址
                           </Button>
-                        )}
-                      </div>
-                      {address ? (
-                        <AddressChoice address={address} />
-                      ) : (
-                        <p className="zsd-muted">请先新增收货地址。</p>
+                        </PersonalEmptyState>
                       )}
                     </section>
                     {groups.map((group) => (
@@ -402,9 +447,6 @@ export function CheckoutPage({
           onClose={() => setPickingAddress(undefined)}
           actions={
             <>
-              <Button variant="outline" onClick={() => setPickingAddress(undefined)}>
-                取消
-              </Button>
               <Button
                 variant="outline"
                 disabled={!active || !canSaveAddress}
@@ -442,7 +484,7 @@ export function CheckoutPage({
               ))}
             </fieldset>
           ) : (
-            <p className="zsd-muted">暂无收货地址，请先新增。</p>
+            <PersonalEmptyState compact title="暂无收货地址，请先新增。" />
           )}
         </Overlay>
       )}

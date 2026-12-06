@@ -1,5 +1,5 @@
 import { useCallback, useId, useState, type FormEvent } from "react"
-import { MapPin, Plus } from "lucide-react"
+import { Plus } from "lucide-react"
 import { Badge } from "@shared/components/ui/badge"
 import {
   Field,
@@ -15,19 +15,20 @@ import { useResource, type LibraryApi } from "./api"
 import { memberWriteError, OperationNotice, type MemberOperations } from "./member-operations"
 import { GUANGDONG_AREAS } from "./regions"
 import type { Address, AddressInput, Items } from "./types"
-import { Button, CheckRow, EmptyState, Loading, NativeSelect, Notice, Overlay, Retry } from "./ui"
+import { Button, CheckRow, Loading, NativeSelect, Notice, Overlay, PersonalEmptyState, Retry } from "./ui"
 
 export function AddressSummary({ address }: { address: Address }) {
-  const region = [address.province, address.city, address.area, address.town].filter(Boolean).join(" ")
+  const fullAddress = [address.province, address.city, address.area, address.town, address.detail]
+    .filter(Boolean)
+    .join(" ")
   return (
     <div className="zsd-address-summary">
       <div className="zsd-address-title">
         <strong>{address.name}</strong>
         <span>{address.phone}</span>
-        {address.isDefault && <Badge variant="default">默认地址</Badge>}
+        {address.isDefault && <Badge className="zsd-address-default">默认地址</Badge>}
       </div>
-      {region && <p className="zsd-muted">{region}</p>}
-      <p>{address.detail}</p>
+      <p>{fullAddress}</p>
     </div>
   )
 }
@@ -280,9 +281,7 @@ export function AddressesPane({
   const [error, setError] = useState("")
   const data = updated && updated.before === addressList.data ? updated.result : addressList.data
   const addresses = data?.items ?? []
-  const writable = active && !addressList.loading && !addressList.error
-  const canSave = writable && operations.canWrite()
-  const canRemove = writable && operations.canWrite()
+  const canChange = active && !addressList.loading && !addressList.error && operations.canWrite()
 
   async function change(action: "default" | "remove", address: Address) {
     setError("")
@@ -302,18 +301,16 @@ export function AddressesPane({
   return (
     <div className="zsd-stack zsd-addresses">
       <div className="zsd-section-head">
-        <div className="zsd-section-copy">
+        <div className="zsd-wrap">
           <h2>收货地址</h2>
-          <p className="zsd-muted">
-            管理收件信息与默认地址。{data ? `共 ${addresses.length} 个` : ""}
-          </p>
+          {addresses.length > 0 && <span className="zsd-muted">共 {addresses.length} 个</span>}
         </div>
         <Button
           onClick={(event) => {
             setError("")
             setEditor({ anchor: event.currentTarget })
           }}
-          disabled={!canSave}
+          disabled={!canChange}
         >
           <Plus data-icon="inline-start" />
           新增地址
@@ -323,48 +320,49 @@ export function AddressesPane({
       {addressList.error && <Retry message={addressList.error} onRetry={addressList.refresh} />}
       {error && !removal && <Notice error>{error}</Notice>}
       {data && !addresses.length && (
-        <EmptyState
-          title="还没有保存的地址"
-          description="添加常用的收件信息，方便管理。"
-          icon={MapPin}
-        />
+        <PersonalEmptyState title="还没有保存的地址" />
       )}
-      {addresses.map((address) => (
-        <article className="zsd-box zsd-address-card" key={address.id}>
-          <AddressSummary address={address} />
-          <div className="zsd-address-actions">
-            {!address.isDefault && (
-              <Button
-                variant="outline"
-                onClick={() => void change("default", address)}
-                disabled={!writable || !operations.canWrite()}
-              >
-                设为默认
-              </Button>
-            )}
-            <Button
-              variant="outline"
-              onClick={(event) => {
-                setError("")
-                setEditor({ address, anchor: event.currentTarget })
-              }}
-              disabled={!canSave}
-            >
-              编辑
-            </Button>
-            <Button
-              variant="destructive"
-              onClick={(event) => {
-                setError("")
-                setRemoval({ address, anchor: event.currentTarget })
-              }}
-              disabled={!canRemove}
-            >
-              删除
-            </Button>
-          </div>
-        </article>
-      ))}
+      {addresses.length > 0 && (
+        <ul className="zsd-box zsd-management-list" role="list">
+          {addresses.map((address) => (
+            <li className="zsd-address-row" key={address.id}>
+              <AddressSummary address={address} />
+              <div className="zsd-address-actions">
+                {!address.isDefault && (
+                  <Button
+                    variant="ghost"
+                    onClick={() => void change("default", address)}
+                    disabled={!canChange}
+                  >
+                    设为默认
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  onClick={(event) => {
+                    setError("")
+                    setEditor({ address, anchor: event.currentTarget })
+                  }}
+                  disabled={!canChange}
+                >
+                  编辑
+                </Button>
+                <Button
+                  className="zsd-address-delete"
+                  variant="ghost"
+                  onClick={(event) => {
+                    setError("")
+                    setRemoval({ address, anchor: event.currentTarget })
+                  }}
+                  disabled={!canChange}
+                >
+                  删除
+                </Button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
       {editor && (
         <AddressEditor
           api={api}
@@ -394,7 +392,7 @@ export function AddressesPane({
               </Button>
               <Button
                 variant="destructive"
-                disabled={!canRemove}
+                disabled={!canChange}
                 onClick={() => void change("remove", removal.address)}
               >
                 确认删除

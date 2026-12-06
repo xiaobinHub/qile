@@ -1,4 +1,8 @@
-import type { Book, CartEntry, CartKey, Library } from "./types"
+import type { Book, BookSummary, CartEntry, CartKey, Library } from "./types"
+
+export function bookPublication(book: BookSummary) {
+  return [book.publisher, book.year].filter(Boolean).join(" · ")
+}
 
 export function libraryName(libraries: Library[], code: string, fallback?: string) {
   return libraries.find((library) => library.code === code)?.name || fallback || code
