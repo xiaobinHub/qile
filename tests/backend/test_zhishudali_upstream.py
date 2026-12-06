@@ -242,9 +242,9 @@ class LibraryCase(unittest.TestCase):
         self.fake = FakeLibrary()
         self.client = self.fake.client()
 
-    def error(self, code, fn, *args, uncertain=False):
+    def error(self, code, fn, *args, uncertain=False, **kwargs):
         with self.assertRaises(LibraryError) as caught:
-            fn(*args)
+            fn(*args, **kwargs)
         self.assertEqual(caught.exception.code, code)
         self.assertEqual(caught.exception.uncertain, uncertain)
         self.assertNotIn(PRIVATE, str(caught.exception))
@@ -286,6 +286,73 @@ class LibraryAuthAndTransportTests(LibraryCase):
         self.assertEqual(self.fake.calls[-1].headers["token"], renewed["token"])
         self.assertEqual(self.client.reader(BINDING, renewed["token"]), READER)
         self.client.before_write.assert_not_called()
+
+    def test_first_login_verifies_openid_before_exchanging_token(self):
+        result = self.client.login({}, "MOCK0001", "HOST_ENCODED_FIXTURE", "Ab12", openid=BINDING["openid"])
+        self.assertEqual(result["readerId"], BINDING["readerId"])
+        self.assertEqual(result["verifiedOpenid"], BINDING["openid"])
+        self.assertEqual(result["token"], TOKEN)
+        _, lookup, exchange, final_lookup = self.fake.calls
+        self.assertEqual(lookup.path, "/reader/queryByOpenid/" + BINDING["openid"])
+        self.assertEqual(lookup.method, "GET")
+        self.assertEqual(lookup.headers["token"], INITIAL)
+        self.assertEqual(exchange.path, "/reader/insertOrQuery")
+        self.assertEqual(exchange.body["openId"], BINDING["openid"])
+        self.assertEqual(final_lookup.path, lookup.path)
+        self.assertEqual(final_lookup.headers["token"], TOKEN)
+
+    def test_first_login_does_not_exchange_an_unverified_openid(self):
+        authority = "/reader/queryByOpenid/" + BINDING["openid"]
+        responses = [
+            envelope([]),
+            envelope([{**READER, "id": 999}]),
+            envelope([{**READER, "readerNo": "999"}]),
+            envelope([{**READER, "cardNo": "ANOTHER_READER"}]),
+        ]
+        for index, response in enumerate(responses):
+            with self.subTest(response=index):
+                fake = FakeLibrary()
+                fake.overrides[authority] = lambda _: response
+                self.error("LOGIN_OPENID_UNVERIFIED", fake.client().login, {}, "MOCK0001",
+                           "HOST_ENCODED_FIXTURE", "Ab12", openid=BINDING["openid"])
+                self.assertEqual([call.path for call in fake.calls], ["/reader/login", authority])
+
+    def test_first_login_reports_unavailable_openid_check_without_exchanging_token(self):
+        authority = "/reader/queryByOpenid/" + BINDING["openid"]
+        for response in ((401, b""), (403, b""), envelope(None, code=0, success=False)):
+            with self.subTest(response=response):
+                fake = FakeLibrary()
+                fake.overrides[authority] = lambda _: response
+                message = self.error("LOGIN_OPENID_CHECK_UNAVAILABLE", fake.client().login, {}, "MOCK0001",
+                                     "HOST_ENCODED_FIXTURE", "Ab12", openid=BINDING["openid"])
+                self.assertEqual(message, "图书馆暂时无法核验 OpenID，请稍后重试。")
+                self.assertEqual([call.path for call in fake.calls], ["/reader/login", authority])
+
+    def test_first_login_rejects_a_different_openid_claim_in_the_initial_token(self):
+        self.fake.overrides["/reader/login"] = lambda _: envelope({"token": TOKEN, "data": LOGIN_PROFILE})
+        self.error("LOGIN_OPENID_UNVERIFIED", self.client.login, {}, "MOCK0001",
+                   "HOST_ENCODED_FIXTURE", "Ab12", openid="different_test_openid")
+        self.assertEqual([call.path for call in self.fake.calls], ["/reader/login"])
+
+    def test_editing_openid_verifies_the_new_value_for_the_current_reader(self):
+        next_openid = "updated-test-openid"
+        profile = {**READER, "openId": next_openid}
+        token = jwt(openId=next_openid)
+        lookup = "/reader/queryByOpenid/" + next_openid
+        exchange = "/reader/insertOrQuery"
+        self.fake.overrides[lookup] = lambda _: envelope([profile])
+        self.fake.overrides[exchange] = lambda _: envelope({"token": token, "reader": profile})
+        result = self.client.login(BINDING, "MOCK0001", "ENCODED", "Ab12", openid=next_openid)
+        self.assertEqual(result["verifiedOpenid"], next_openid)
+        self.assertEqual([call.path for call in self.fake.calls], ["/reader/login", lookup, exchange, lookup])
+        self.assertEqual(self.fake.calls[2].body["openId"], next_openid)
+
+    def test_editing_openid_does_not_allow_a_different_reader(self):
+        other_reader = jwt(readerId=999, openId=None)
+        self.fake.overrides["/reader/login"] = lambda _: envelope({"token": other_reader, "data": LOGIN_PROFILE})
+        self.error("LOGIN_BINDING_REQUIRED", self.client.login, BINDING, "MOCK0001", "ENCODED", "Ab12",
+                   openid="updated-test-openid")
+        self.assertEqual([call.path for call in self.fake.calls], ["/reader/login"])
 
     def test_rejected_replacement_token_is_not_a_rejection_of_the_current_session(self):
         authority = "/reader/queryByOpenid/" + BINDING["openid"]

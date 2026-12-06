@@ -4,7 +4,7 @@
 
 ## 本地构建与安装
 
-宿主运行服务需支持平台 API 1.5，以便在同一事务中校验借阅确认和登记订单。家长端需支持前端协议 1.1。采用已有的插件 v3 表和插件凭据密钥。
+宿主运行服务需支持平台 API 1.6，以支持读者证自助绑定、修改 OpenID，以及在同一事务中校验借阅确认和登记订单。家长端需支持前端协议 1.1。采用已有的插件 v3 表和插件凭据密钥。
 
 先更新家长端的图片来源白名单，再部署插件。封面使用图书馆返回的已校验 HTTPS 地址，浏览器从图源加载。只读书目查询短时复用已核验的馆方读者身份，馆方会话凭据保存在服务端。
 
@@ -17,9 +17,9 @@ node_modules/.bin/tsc --noEmit -p plugins/zhishudali/tsconfig.json
 
 ## 连接图书馆
 
-儿童负责人可直接在插件首页输入读者证号、密码和图书馆图片验证码。已登录后可从「图书馆账号」重新连接或断开。会话由宿主加密保存，后台每分钟检查续期窗口。普通密码只提交给本次登录。
+儿童负责人首次连接时，在插件首页输入读者证号、密码、图书馆图片验证码，以及同一张读者证在佛山图书馆官方小程序中绑定的 OpenID。馆方核验通过后，宿主保存绑定并加密保存会话。再次登录时，表单自动填入上次保存的 OpenID。负责人可以修改，馆方确认新 OpenID 对应当前读者证后才保存更新。后台每分钟检查续期窗口，密码只用于本次登录。
 
-迁移旧项目时，运维将原项目已核实的读者和微信对应信息导入指定儿童。登录服务用这组信息核对图书馆返回的身份。导入使用权限为 `0600` 的 JSON 文件，字段为 `readerId` 和 `openid`。命令默认预览变更，加 `--apply` 后保存。
+登录流程需要先更新宿主后端，再安装新版插件。迁移已有绑定时，运维也可将原项目已核实的读者和微信对应信息导入指定儿童。导入使用权限为 `0600` 的 JSON 文件，包含 `readerId` 和 `openid` 两个字段。命令默认预览变更，加 `--apply` 后保存。
 
 ```sh
 .venv/bin/python deploy/zhishudali_binding.py \
@@ -47,5 +47,5 @@ node_modules/.bin/tsc --noEmit -p plugins/zhishudali/tsconfig.json
 ```sh
 PYTHONPATH=backend .venv/bin/python -m unittest tests.backend.test_zhishudali_runtime tests.backend.test_zhishudali_member_writes tests.backend.test_zhishudali_upstream
 node tests/browser/zhishudali_member_operations.mjs
-node tests/browser/zhishudali_acceptance.cjs output/plugin-releases/zhishudali/1.0.59/zhishudali-1.0.59-dirty.tar.gz
+node tests/browser/zhishudali_acceptance.cjs output/plugin-releases/zhishudali/1.0.62/zhishudali-1.0.62-dirty.tar.gz
 ```

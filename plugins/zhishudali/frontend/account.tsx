@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react"
 import { CircleUserRound, RefreshCw } from "lucide-react"
 import { Badge } from "@shared/components/ui/badge"
-import { Field, FieldGroup, FieldLabel } from "@shared/components/ui/field"
+import { Field, FieldDescription, FieldGroup, FieldLabel } from "@shared/components/ui/field"
 import { Input } from "@shared/components/ui/input"
 import { errorText, RequestError, type LibraryApi } from "./api"
 import type { Captcha, SessionStatus } from "./types"
@@ -29,18 +29,23 @@ export function LibraryAccount(
   const [mode, setMode] = useState<"status" | "login" | "disconnect">("status")
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
+  const [openid, setOpenid] = useState("")
   const [code, setCode] = useState("")
   const [challenge, setChallenge] = useState<Captcha>()
   const [error, setError] = useState("")
   const [busy, setBusy] = useState<"captcha" | "login" | "disconnect">()
   const lock = useRef(false)
   const autoLoaded = useRef(false)
+  const openidEdited = useRef(false)
   const id = useId()
   const login = loginPage || mode === "login"
+  const requiresOpenid = !session.configured
+  const enteredOpenid = openid.trim()
   const disconnect = mode === "disconnect" && canManageConnection
   const image = imageSource(challenge?.image)
   const canSubmit =
     canManageConnection && challenge && image && username.trim() && password && code.trim()
+    && (!requiresOpenid || enteredOpenid)
   const inputsDisabled = !active || !canManageConnection || busy === "login"
 
   const fetchCaptcha = useCallback(async () => {
@@ -51,7 +56,8 @@ export function LibraryAccount(
     setCode("")
     setError("")
     try {
-      const next = await api.post<Captcha>("auth/captcha", { bindingRevision })
+      const { openid: savedOpenid, ...next } = await api.post<Captcha>("auth/captcha", { bindingRevision })
+      if (!openidEdited.current && savedOpenid) setOpenid(savedOpenid)
       if (!imageSource(next.image)) {
         setError("验证码图片无法显示，请刷新验证码。")
         return
@@ -95,8 +101,10 @@ export function LibraryAccount(
               username: username.trim(),
               password,
               code: code.trim(),
+              ...(enteredOpenid ? { openid: enteredOpenid } : {}),
             },
       )
+      setOpenid("")
       onUpdate(next)
     } catch (cause) {
       setError(errorText(cause))
@@ -118,9 +126,11 @@ export function LibraryAccount(
     setError("")
     setUsername("")
     setPassword("")
+    setOpenid("")
     setCode("")
     setChallenge(undefined)
     autoLoaded.current = false
+    openidEdited.current = false
   }
 
   const connectionNotice = !canManageConnection ? (
@@ -164,6 +174,29 @@ export function LibraryAccount(
             disabled={inputsDisabled}
             onChange={(event) => setPassword(event.target.value)}
           />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={id + "-openid"}>OpenID</FieldLabel>
+          <Input
+            id={id + "-openid"}
+            aria-describedby={id + "-openid-help"}
+            required={requiresOpenid}
+            maxLength={80}
+            value={openid}
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            disabled={inputsDisabled}
+            onChange={(event) => {
+              openidEdited.current = true
+              setOpenid(event.target.value)
+            }}
+          />
+          <FieldDescription id={id + "-openid-help"}>
+            {requiresOpenid
+              ? "填写此读者证在佛山图书馆官方小程序绑定的 OpenID。"
+              : "可修改。留空时使用已保存的 OpenID。"}
+          </FieldDescription>
         </Field>
         <Field>
           <FieldLabel htmlFor={id + "-captcha"}>图片验证码</FieldLabel>
