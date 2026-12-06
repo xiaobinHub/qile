@@ -1,4 +1,4 @@
-"""Negotiate the browser host API before delivering or invoking a page plugin."""
+"""Check the host SDK before delivering a page plugin's frontend module."""
 import re
 
 from lele_growth.child_service import require

@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "id": "english-learning",
-  "version": "1.0.32",
+  "version": "1.0.36",
   "type": "page",
   "name": "英语学习",
   "description": "整理单词、记录读写、生成字帖，收录句子和短对话。",

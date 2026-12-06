@@ -1,4 +1,4 @@
-import { Fragment, useId, useMemo, useRef, useState } from "react"
+import { Fragment, memo, useCallback, useId, useMemo, useRef, useState } from "react"
 import { Check, Plus, Search } from "lucide-react"
 import { EntryDialog } from "./entry-dialog"
 import { EntryMenu, type EntryChange } from "./entry-menu"
@@ -9,6 +9,7 @@ import { sentencePrintDocument } from "./sentence-print"
 import {
   invoke,
   message,
+  operationId,
   sentenceMarks,
   type Context,
   type Sentence,
@@ -17,9 +18,65 @@ import {
 
 const markChoices = sentenceMarks.map((value) => ({
   value,
-  label: value === "重点练习" ? "需练习" : value,
+  label: value === "重点练习" ? "需加强" : value,
 }))
 const filterChoices = [{ value: "", label: "全部标记" }, ...markChoices] as const
+const practiceTime = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+})
+
+type PracticeRequest = { operationId: string; saving: boolean }
+
+export function useSentencePractice(
+  context: Context,
+  patchSentence: (id: string, update: (entry: Sentence) => Sentence) => void,
+) {
+  const requests = useRef(new Map<string, PracticeRequest>())
+  const [pending, setPending] = useState<ReadonlyMap<string, PracticeRequest>>(() => new Map())
+
+  const record = useCallback(
+    async (id: string) => {
+      const active = requests.current
+      const previous = active.get(id)
+      if (previous?.saving) return
+      // A lost response may already have recorded this practice. Retry the same operation.
+      const attempt = previous?.operationId ?? operationId()
+      active.set(id, { operationId: attempt, saving: true })
+      setPending(new Map(active))
+      try {
+        const summary = await invoke<Pick<Sentence, "practiced" | "lastPracticedAt">>(
+          context,
+          "sentence-practice",
+          { id, operationId: attempt },
+        )
+        active.delete(id)
+        if (!context.signal.aborted) {
+          patchSentence(id, (entry) =>
+            summary.practiced < (entry.practiced ?? 0)
+              ? entry
+              : {
+                  ...entry,
+                  practiced: summary.practiced,
+                  lastPracticedAt: summary.lastPracticedAt,
+                },
+          )
+        }
+      } catch (error) {
+        active.set(id, { operationId: attempt, saving: false })
+        if (!context.signal.aborted) context.notify(message(error))
+      } finally {
+        if (!context.signal.aborted) setPending(new Map(active))
+      }
+    },
+    [context, patchSentence],
+  )
+  return { pending, record }
+}
 
 function translationOf(sentence: Sentence) {
   return sentence.turns
@@ -32,7 +89,7 @@ function normalizeForSearch(text: string) {
   return text.trim().toLowerCase().replace(/[‘’]/g, "'").replace(/\s+/g, " ")
 }
 
-function SentenceReading({ sentence }: { sentence: Sentence }) {
+const SentenceReading = memo(function SentenceReading({ sentence }: { sentence: Sentence }) {
   const paragraphs = sentence.source.split("\n").map(splitSentenceLine)
   const translation = translationOf(sentence)
   return (
@@ -61,6 +118,38 @@ function SentenceReading({ sentence }: { sentence: Sentence }) {
         <p className="eng-sentence-translation" lang="zh-CN">
           {translation}
         </p>
+      )}
+    </div>
+  )
+})
+
+function SentencePracticeControl({
+  sentence,
+  practice,
+}: {
+  sentence: Sentence
+  practice: ReturnType<typeof useSentencePractice>
+}) {
+  const request = practice.pending.get(sentence.id)
+  const saving = request?.saving ?? false
+  const date = sentence.lastPracticedAt ? new Date(sentence.lastPracticedAt) : null
+  return (
+    <div className="eng-sentence-practice">
+      <button
+        type="button"
+        className="eng-sentence-practice-button"
+        aria-disabled={saving}
+        onClick={() => void practice.record(sentence.id)}
+      >
+        <Check size={15} aria-hidden="true" />
+        {saving ? "记录中" : request ? "重试记录" : "已练习"}{" "}
+        <span aria-live="polite">{sentence.practiced ?? 0} 次</span>
+      </button>
+      {date && Number.isFinite(date.getTime()) && (
+        <span className="eng-sentence-practice-time">
+          最近练习{" "}
+          <time dateTime={sentence.lastPracticedAt ?? undefined}>{practiceTime.format(date)}</time>
+        </span>
       )}
     </div>
   )
@@ -111,11 +200,13 @@ function MarkChoices<Value extends SentenceMark | "">({
 export function SentenceBook({
   context,
   sentences,
+  practice,
   refresh,
   home,
 }: {
   context: Context
   sentences: Sentence[]
+  practice: ReturnType<typeof useSentencePractice>
   refresh: () => Promise<void>
   home: () => void
 }) {
@@ -248,16 +339,19 @@ export function SentenceBook({
                   saving={pendingMark !== undefined}
                   change={(mark) => void changeMark(item.id, mark)}
                 />
-                <EntryMenu
-                  context={context}
-                  entry={item}
-                  label={`操作 ${item.source
-                    .trimStart()
-                    .split(/\r\n?|\n/, 1)[0]
-                    .slice(0, 80)
-                    .trimEnd()}`}
-                  onChoose={setOperation}
-                />
+                <div className="eng-sentence-footer-actions">
+                  <SentencePracticeControl sentence={item} practice={practice} />
+                  <EntryMenu
+                    context={context}
+                    entry={item}
+                    label={`操作 ${item.source
+                      .trimStart()
+                      .split(/\r\n?|\n/, 1)[0]
+                      .slice(0, 80)
+                      .trimEnd()}`}
+                    onChoose={setOperation}
+                  />
+                </div>
               </div>
             </li>
           ))}

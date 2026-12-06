@@ -23,6 +23,7 @@ export class ApiError extends Error {
     public kind = "connection",
     public status = 0,
     public code = "",
+    public readonly dispatchState?: "not_dispatched",
   ) {
     super(message)
   }
@@ -151,13 +152,19 @@ export class Runtime {
     extraHeaders: Record<string, string> = {},
     signal?: AbortSignal,
   ): Promise<T> => {
+    if (signal?.aborted) throw new ApiError("页面已切换。", "stale", 0, "", "not_dispatched")
     const generation = this.generation,
       controller = new AbortController()
     this.requests.add(controller)
     const abort = () => controller.abort()
     signal?.addEventListener("abort", abort, { once: true })
-    if (signal?.aborted) controller.abort()
     try {
+      let encoded: string | Blob | undefined
+      try {
+        encoded = body instanceof Blob ? body : JSON.stringify(body)
+      } catch {
+        throw new ApiError("请求内容格式不正确。", "validation", 0, "", "not_dispatched")
+      }
       let response: Response
       try {
         response = await fetch(path, {
@@ -171,7 +178,7 @@ export class Runtime {
             ...extraHeaders,
             ...(method !== "GET" ? { "X-CSRF-Token": this.csrf } : {}),
           },
-          body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
+          body: encoded,
         })
       } catch {
         if (generation !== this.generation || controller.signal.aborted)
@@ -184,19 +191,27 @@ export class Runtime {
       if (generation !== this.generation || controller.signal.aborted)
         throw new ApiError("页面已切换。", "stale")
       if (!response.ok) {
+        const dispatchState =
+          result?.dispatchState === "not_dispatched" ? "not_dispatched" : undefined
         if (response.status === 401 && this.state.user) this.signedOut("登录已失效，请重新登录。")
         if (
           response.status === 403 &&
-          result.kind === "membership_revoked" &&
+          result?.kind === "membership_revoked" &&
           this.state.child &&
           path.startsWith(`/api/children/${this.state.child.id}`)
         ) {
           this.forgetChild(this.state.child.id)
           void this.home()
-          throw new ApiError("该孩子已不可访问。", "stale", 403)
+          throw new ApiError(
+            "该孩子已不可访问。",
+            "stale",
+            403,
+            "membership_revoked",
+            dispatchState,
+          )
         }
         throw new ApiError(
-          result.error || "请求未完成，请重试。",
+          result?.error || "请求未完成，请重试。",
           response.status === 401
             ? "unauthorized"
             : response.status === 403
@@ -205,7 +220,8 @@ export class Runtime {
                 ? "conflict"
                 : "connection",
           response.status,
-          result.kind || "",
+          result?.kind || "",
+          dispatchState,
         )
       }
       return result as T

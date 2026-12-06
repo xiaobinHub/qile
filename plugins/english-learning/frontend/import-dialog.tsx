@@ -8,13 +8,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@shared/components/ui/dialog"
-import { invoke, message, operationId, type Context, type Word } from "./shared"
+import { invoke, message, operationId, wordKey, type Context, type Word } from "./shared"
 
 // The wordbook API accepts up to 100 entries per request.
 const importBatchSize = 100
 
 const compactSpaces = (value: string) => value.trim().replace(/\s+/g, " ")
-const wordKey = (value: string) => compactSpaces(value).toLowerCase()
 
 function planImport(draft: string, words: Word[]) {
   const known = new Set(words.map((word) => wordKey(word.source)))

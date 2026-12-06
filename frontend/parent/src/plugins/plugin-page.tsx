@@ -1,9 +1,17 @@
-import { Component, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import {
+  Component,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react"
 import { Button } from "@shared/components/ui/button"
 import { Skeleton } from "@shared/components/ui/skeleton"
 import { ApiError, runtime } from "../lib/runtime"
 import { mountPlugin } from "./loader"
-import { pluginError, pluginReason, pluginStore, usePlugins } from "./store"
+import { hasPageTab, pluginError, pluginReason, pluginStore, usePlugins } from "./store"
 import type { Child } from "../domain/types"
 
 export class PluginBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -24,35 +32,45 @@ export class PluginBoundary extends Component<{ children: ReactNode }, { failed:
   }
 }
 
+type PluginSession = {
+  controller: AbortController
+  handle?: Awaited<ReturnType<typeof mountPlugin>>
+}
+
 export function PluginPage({
   pluginId,
+  actorId,
   child,
   epoch,
   notify,
   active,
 }: {
   pluginId: string
+  actorId: string
   child: Child
   epoch: number
   notify: (message: string) => void
   active: boolean
 }) {
+  const { id: childId, name, role, archived, membershipVersion } = child
   const state = usePlugins()
   const plugin =
-    state.childId === child.id && state.epoch === epoch
+    state.childId === childId && state.epoch === epoch
       ? state.plugins.find((item) => item.id === pluginId)
       : undefined
   const section = useRef<HTMLElement>(null)
   const host = useRef<HTMLDivElement>(null)
   const notifyRef = useRef(notify)
   const activeRef = useRef(active)
-  const session = useRef<{ setActive(active: boolean): void } | null>(null)
+  const session = useRef<PluginSession | null>(null)
   const scrolls = useRef(new Map<HTMLElement, { top: number; left: number }>())
   notifyRef.current = notify
-  activeRef.current = active
+  const pageActive = active && state.confirmed
+  activeRef.current = pageActive
   const [failure, setFailure] = useState("")
   const [requiresReload, setRequiresReload] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [mounted, setMounted] = useState(false)
   const [retry, setRetry] = useState(0)
   const [entryCheck, setEntryCheck] = useState(0)
   useEffect(() => {
@@ -64,16 +82,29 @@ export function PluginPage({
     return () => {
       cancel = true
     }
-  }, [active, child.id, epoch, pluginId])
+  }, [active, actorId, childId, epoch, pluginId])
   const awaitingEntry = active && entryCheck === 0
-  const effective =
-    entryCheck > 0 &&
+  const canRetain = entryCheck > 0 && !archived && !!plugin && hasPageTab(plugin, childId)
+  const configRevision = plugin?.configRevision
+  const mountScope = useMemo(
+    () =>
+      canRetain && configRevision !== undefined
+        ? {
+            actorId,
+            child: { id: childId, name, role, membershipVersion },
+            epoch,
+            pluginId,
+            configRevision,
+          }
+        : null,
+    [canRetain, actorId, childId, name, role, membershipVersion, epoch, pluginId, configRevision],
+  )
+  const readyToLoad =
+    !!mountScope &&
     state.confirmed &&
-    !!plugin?.installed &&
-    !!plugin.effectiveEnabled &&
-    plugin.type === "page" &&
-    plugin.operationState === "ready" &&
-    !child.archived
+    plugin?.effectiveEnabled === true &&
+    plugin.operationState === "ready"
+  const showPage = !!mountScope && state.confirmed && (readyToLoad || mounted)
   useLayoutEffect(() => {
     const node = section.current
     if (!node) return
@@ -86,29 +117,37 @@ export function PluginPage({
     return () => node.removeEventListener("scroll", remember, true)
   }, [])
   useLayoutEffect(() => {
-    session.current?.setActive(active)
-    if (!active || !section.current) return
+    session.current?.handle?.setActive(pageActive)
+    if (!pageActive || !section.current) return
     for (const [element, position] of scrolls.current) {
       if (!section.current.contains(element)) continue
       element.scrollTop = position.top
       element.scrollLeft = position.left
     }
-  }, [active])
+  }, [pageActive])
   useLayoutEffect(() => {
+    setMounted(false)
+    return () => {
+      const current = session.current
+      session.current = null
+      current?.controller.abort()
+    }
+  }, [mountScope, retry])
+  useLayoutEffect(() => {
+    if (session.current) return
     setFailure("")
     setRequiresReload(false)
-    if (!effective || !plugin || !host.current) {
+    if (!mountScope || !readyToLoad || !host.current) {
       setLoading(false)
       return
     }
     const controller = new AbortController()
-    let dispose: (() => void) | undefined
+    const attempt: PluginSession = { controller }
+    session.current = attempt
     setLoading(true)
     void mountPlugin({
+      ...mountScope,
       host: host.current,
-      plugin,
-      child: { id: child.id, name: child.name },
-      epoch,
       signal: controller.signal,
       notify: (message) => notifyRef.current(message),
       onDevelopmentChange: () => setRetry((value) => value + 1),
@@ -117,14 +156,16 @@ export function PluginPage({
       .then((handle) => {
         if (controller.signal.aborted) handle.dispose()
         else {
-          dispose = handle.dispose
-          session.current = handle
+          attempt.handle = handle
           handle.setActive(activeRef.current)
+          setMounted(true)
           setLoading(false)
         }
       })
       .catch((error) => {
         if (controller.signal.aborted) return
+        session.current = null
+        controller.abort()
         setLoading(false)
         setRequiresReload(
           error instanceof ApiError &&
@@ -134,22 +175,13 @@ export function PluginPage({
         void pluginStore.refresh()
       })
     return () => {
-      session.current = null
-      controller.abort()
-      dispose?.()
+      // A release change can restart an unfinished load. The mounted page belongs to its scope.
+      if (!attempt.handle && session.current === attempt) {
+        session.current = null
+        controller.abort()
+      }
     }
-  }, [
-    child.id,
-    child.name,
-    child.archived,
-    epoch,
-    pluginId,
-    plugin?.releaseId,
-    plugin?.version,
-    plugin?.configRevision,
-    effective,
-    retry,
-  ])
+  }, [mountScope, readyToLoad, plugin?.releaseId, plugin?.version, retry])
   return (
     <section
       ref={section}
@@ -159,7 +191,7 @@ export function PluginPage({
       inert={!active}
       aria-hidden={active ? undefined : true}
     >
-      {!effective ? (
+      {!showPage ? (
         <div className="plugin-placeholder" role="status">
           <h2>
             {awaitingEntry || state.loading
@@ -225,7 +257,7 @@ export function PluginPage({
       <div
         ref={host}
         className="plugin-host"
-        hidden={!effective || !!failure}
+        hidden={!showPage || !!failure}
         aria-busy={loading || undefined}
         inert={loading || undefined}
       />

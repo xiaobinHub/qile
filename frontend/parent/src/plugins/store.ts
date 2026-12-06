@@ -31,12 +31,15 @@ export function hasPageTab(plugin: Plugin, childId: string) {
   return (
     plugin.type === "page" &&
     plugin.installed &&
+    plugin.enabled &&
+    !plugin.requiresReenable &&
+    !plugin.configRequired &&
+    plugin.reason !== "plugin_config_invalid" &&
+    plugin.publicationStatus === "published" &&
+    inScope(plugin, childId) &&
     (plugin.effectiveEnabled ||
-      (plugin.enabled &&
-        !plugin.requiresReenable &&
-        plugin.publicationStatus === "published" &&
-        inScope(plugin, childId) &&
-        (plugin.operationState === "updating" || plugin.operationState === "failed")))
+      plugin.operationState === "updating" ||
+      plugin.operationState === "failed")
   )
 }
 export function pluginStatus(plugin: Plugin) {
@@ -112,7 +115,7 @@ class PluginStore {
   start = () => {
     const sync = () => {
       const { child, epoch, user } = runtime.getSnapshot()
-      const key = `${user?.id}:${child?.id}:${epoch}:${child?.role}:${child?.archived}`
+      const key = `${user?.id}:${child?.id}:${epoch}:${child?.role}:${child?.membershipVersion}:${child?.archived}`
       if (key === this.contextKey) return
       this.contextKey = key
       this.context.abort()
@@ -154,10 +157,21 @@ class PluginStore {
       this.state.epoch === epoch
     )
   }
-  requireConfirmed(childId: string, epoch = this.state.epoch) {
-    if (!this.matches(childId, epoch)) throw new ApiError("孩子已切换。", "stale")
+  requireConfirmed(
+    childId: string,
+    epoch = this.state.epoch,
+    dispatchState?: ApiError["dispatchState"],
+  ) {
+    if (!this.matches(childId, epoch))
+      throw new ApiError("孩子已切换。", "stale", 0, "", dispatchState)
     if (!this.state.confirmed)
-      throw new ApiError("应用状态未确认，请先刷新状态。", "plugin_status_unconfirmed")
+      throw new ApiError(
+        "应用状态未确认，请先刷新状态。",
+        "plugin_status_unconfirmed",
+        0,
+        "",
+        dispatchState,
+      )
   }
   refresh = (): Promise<void> => {
     const { childId, epoch, pending } = this.state

@@ -4,7 +4,8 @@ from lele_plugin_sdk.bridge import BridgeClient, BridgeError
 READS = {'wordbook', 'sentences'}
 WRITES = {
     'wordbook-import', 'wordbook-mark', 'wordbook-mastery', 'wordbook-edit', 'wordbook-delete',
-    'sentence-import', 'sentence-mark', 'sentence-edit', 'sentence-delete',
+    'wordbook-print',
+    'sentence-import', 'sentence-mark', 'sentence-edit', 'sentence-delete', 'sentence-practice',
 }
 
 

@@ -21,6 +21,10 @@ from lele_growth.storage import StoreError
 from lele_growth.media_types import ImageResponse, MAX_IMAGE_BYTES
 
 MAX_BODY_BYTES = 8 * 1024 * 1024
+LIBRARY_COVER_ORIGINS = ' '.join((
+    'https://s.fslib.com.cn', 'https://r1.wh-rfid.com',
+    *(f'https://img{number}.doubanio.com' for number in range(1, 10)),
+))
 
 
 def reject_json_constant(value):
@@ -34,6 +38,7 @@ def create_app(config_path, surface='parent'):
     production=service.config['environment']=='production'
     storage=service.config['_object_storage']
     avatar_origin = f" https://{storage['bucket']}.oss-{storage['region']}.aliyuncs.com" if storage and storage['provider']=='oss' else ''
+    cover_origins = f' {LIBRARY_COVER_ORIGINS}' if surface == 'parent' else ''
     cookie_name=('__Host-' if production else '')+'lele_'+surface
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
     app.state.service=service
@@ -46,6 +51,7 @@ def create_app(config_path, surface='parent'):
     async def api_error(request,error):
         content={'error':error.error}
         if error.kind: content['kind']=error.kind
+        if error.dispatch_state: content['dispatchState']=error.dispatch_state
         return JSONResponse(content,status_code=error.status,headers={'Retry-After':'5'} if error.kind=='plugin_updating' else None)
 
     @app.exception_handler(StoreError)
@@ -63,7 +69,7 @@ def create_app(config_path, surface='parent'):
         response.headers['X-Content-Type-Options']='nosniff'
         response.headers['Referrer-Policy']='same-origin'
         response.headers['X-Frame-Options']='DENY'
-        if 'Content-Security-Policy' not in response.headers: response.headers['Content-Security-Policy']=f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://mp.mison.cn https://file.mison.cn{avatar_origin}; connect-src 'self' https://file.mison.cn; media-src 'self' https://mp.mison.cn https://file.mison.cn; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        if 'Content-Security-Policy' not in response.headers: response.headers['Content-Security-Policy']=f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://mp.mison.cn https://file.mison.cn{avatar_origin}{cover_origins}; connect-src 'self' https://file.mison.cn; media-src 'self' https://mp.mison.cn https://file.mison.cn; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         if production: response.headers['Strict-Transport-Security']='max-age=31536000'
         return response
 
@@ -122,12 +128,19 @@ def create_app(config_path, surface='parent'):
         from lele_growth.plugins.gateway import PluginGateway
         def invoke_plugin():
             match = re.fullmatch(r'children/[^/]+/plugins/([^/]+)/runtime(?:/.*)?', path)
-            arguments = (request.method,path,body,request.cookies.get(cookie_name),request.headers.get('x-csrf-token'),request.headers.get('origin'),surface,request.headers.get('x-plugin-release'))
-            if match:
+            if not match:
+                return NotImplemented
+            admitted = False
+            try:
                 with development.admission(match[1], request.headers.get('x-plugin-dev-session'), request.headers.get('x-plugin-dev-revision'),
                                            release_id=request.headers.get('x-plugin-release')):
-                    return PluginGateway(service).route(*arguments, frontend_api=request.headers.get('x-plugin-frontend-api'))
-            return PluginGateway(service).route(*arguments, frontend_api=request.headers.get('x-plugin-frontend-api'))
+                    admitted = True
+                    return PluginGateway(service).route(request.method, path, body, request.cookies.get(cookie_name),
+                                                        request.headers.get('x-csrf-token'), request.headers.get('origin'), surface)
+            except ApiError as error:
+                if not admitted:
+                    error.dispatch_state = 'not_dispatched'
+                raise
         result=await run_in_threadpool(invoke_plugin)
         if result is NotImplemented:
             result=await run_in_threadpool(service.request,request.method,path,body,request.cookies.get(cookie_name),request.headers.get('x-csrf-token'),request.headers.get('origin'),surface,request.client.host if request.client else 'unknown',frontend_api=request.headers.get('x-plugin-frontend-api'))

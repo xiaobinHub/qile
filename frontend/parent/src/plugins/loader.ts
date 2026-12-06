@@ -1,8 +1,9 @@
 import { ApiError, runtime } from "../lib/runtime"
+import type { Child } from "../domain/types"
 import { pluginBase, pluginClient } from "./client"
-import { pluginStore } from "./store"
+import { hasPageTab, pluginStore } from "./store"
 import { assertFrontendProtocol, frontendHeaders } from "./protocol"
-import type { Plugin, PluginContext, PluginModule, PluginDevelopment } from "./types"
+import type { Plugin, PluginContext, PluginModule, PluginDevelopment, PluginEntry } from "./types"
 
 export function pluginAssetUrl(value: string, pluginId: string, version: string) {
   const url = new URL(value, location.origin)
@@ -64,19 +65,19 @@ function moduleLoadInterrupted(error: unknown) {
 async function loadPluginModule(
   entryUrl: string,
   dev: PluginDevelopment | undefined,
-  assertActive: () => void,
+  assertEntry: () => void,
 ): Promise<{ module: PluginModule; developmentStyles?: string }> {
   try {
     try {
       return { module: (await import(/* @vite-ignore */ entryUrl)) as PluginModule }
     } catch (error) {
       if (dev?.compiledEntry === undefined || !moduleLoadInterrupted(error)) throw error
-      assertActive()
+      assertEntry()
       const compiledUrl = compiledDevelopmentUrl(dev.compiledEntry, dev.base)
       const preview = (await import(/* @vite-ignore */ compiledUrl)) as PluginModule & {
         developmentStyles?: string
       }
-      assertActive()
+      assertEntry()
       if (typeof preview.developmentStyles !== "string") throw new Error("应用预览资源格式不正确。")
       return { module: preview, developmentStyles: preview.developmentStyles }
     }
@@ -133,22 +134,28 @@ function stylesheet(href: string, signal: AbortSignal, links: HTMLLinkElement[])
   })
 }
 
-/** Native import cannot be cancelled; every continuation checks the child and release before mounting. */
+function matchesRelease(plugin: Plugin, entry: PluginEntry) {
+  return plugin.releaseId === entry.releaseId && plugin.version === entry.version
+}
+
+/** Native import cannot be cancelled. Recheck all mount prerequisites before attaching its module. */
 export async function mountPlugin(options: {
   host: HTMLElement
-  plugin: Plugin
-  child: { id: string; name: string }
+  pluginId: string
+  child: Pick<Child, "id" | "name" | "role" | "membershipVersion">
+  actorId: string
   epoch: number
+  configRevision: number
   signal: AbortSignal
   notify: (message: string) => void
   onDevelopmentChange?: () => void
   onDevelopmentError?: (message: string) => void
 }): Promise<{ dispose(): void; setActive(active: boolean): void }> {
-  const { host, plugin, child, epoch, signal, notify } = options
+  const { host, pluginId, child, actorId, epoch, configRevision, signal, notify } = options
   const styleController = new AbortController()
   const links: HTMLLinkElement[] = []
   const root = document.createElement("div")
-  root.dataset.pluginRoot = plugin.id
+  root.dataset.pluginRoot = pluginId
   root.className = "plugin-mount"
   let unmount: (() => void) | undefined
   let disposed = false
@@ -159,7 +166,7 @@ export async function mountPlugin(options: {
   const listeners = new Set<(active: boolean) => void>()
   const overlay = document.createElement("div")
   overlay.className = "plugin-overlay"
-  overlay.dataset.pluginOverlay = plugin.id
+  overlay.dataset.pluginOverlay = pluginId
   const setActive = (next: boolean) => {
     if (disposed || pageActive === next) return
     pageActive = next
@@ -197,47 +204,83 @@ export async function mountPlugin(options: {
     overlay.remove()
     links.forEach((link) => link.remove())
   }
-  const assertActive = () => {
-    pluginStore.requireConfirmed(child.id, epoch)
-    const current = pluginStore.getSnapshot().plugins.find((item) => item.id === plugin.id)
+  const inactive = (dispatchState?: ApiError["dispatchState"]) =>
+    new ApiError("应用上下文已变化。", "stale", 0, "", dispatchState)
+  const assertAuthorized = (dispatchState?: ApiError["dispatchState"]) => {
+    pluginStore.requireConfirmed(child.id, epoch, dispatchState)
+    const { child: currentChild, user } = runtime.getSnapshot()
+    const current = pluginStore.getSnapshot().plugins.find((item) => item.id === pluginId)
     if (
       signal.aborted ||
       disposed ||
       !host.isConnected ||
-      !pluginStore.matches(child.id, epoch) ||
-      !current?.installed ||
-      !current.effectiveEnabled ||
-      current.operationState !== "ready" ||
-      current.type !== "page" ||
-      current.releaseId !== plugin.releaseId ||
-      current.version !== plugin.version
+      user?.id !== actorId ||
+      user.mustChangePassword ||
+      !currentChild ||
+      currentChild.archived ||
+      currentChild.role !== child.role ||
+      currentChild.membershipVersion !== child.membershipVersion ||
+      !current ||
+      !hasPageTab(current, child.id) ||
+      current.configRevision !== configRevision
     )
-      throw new ApiError("应用上下文已变化。", "stale")
+      throw inactive(dispatchState)
+    return current
+  }
+  const assertReady = () => {
+    const current = assertAuthorized()
+    if (!current.effectiveEnabled || current.operationState !== "ready")
+      throw new Error("应用当前无法加载，请刷新状态后重试。")
+    return current
   }
   signal.addEventListener("abort", dispose, { once: true })
   try {
-    assertActive()
-    const entry = await pluginClient.entry(child.id, plugin.id, signal)
-    assertActive()
-    if (entry.releaseId !== plugin.releaseId || entry.version !== plugin.version)
-      throw new ApiError(
-        "应用版本已更新，请刷新后重试。",
-        "conflict",
-        409,
-        "plugin_version_changed",
+    const readEntry = async () => {
+      const entry = await pluginClient.entry(child.id, pluginId, signal)
+      if (
+        typeof entry?.releaseId !== "string" ||
+        !entry.releaseId ||
+        typeof entry.version !== "string" ||
+        !entry.version ||
+        typeof entry.entry !== "string" ||
+        !Array.isArray(entry.styles) ||
+        entry.styles.some((href) => typeof href !== "string")
       )
-    if (!Array.isArray(entry.styles)) throw new Error("应用资源格式不正确。")
+        throw new Error("应用资源格式不正确。")
+      return entry
+    }
+    assertReady()
+    let entry = await readEntry()
+    if (!matchesRelease(assertReady(), entry)) {
+      // Status and entry are separate reads. Reconcile before loading either asset type.
+      await pluginStore.refresh()
+      if (!matchesRelease(assertReady(), entry)) entry = await readEntry()
+    }
+    const assertEntry = () => {
+      if (!matchesRelease(assertReady(), entry)) throw new Error("应用入口已更新，请重试。")
+    }
+    assertEntry()
     assertFrontendProtocol(entry.frontendApi)
     const dev = entry.development
+    const assertActive = (dispatchState?: ApiError["dispatchState"]) => {
+      const current = assertAuthorized(dispatchState)
+      if (
+        dev &&
+        (!current.effectiveEnabled ||
+          current.operationState !== "ready" ||
+          !matchesRelease(current, entry))
+      )
+        throw inactive(dispatchState)
+    }
     const entryUrl = dev
-      ? developmentUrl(entry.entry, plugin.id, dev)
-      : pluginAssetUrl(entry.entry, plugin.id, entry.version)
-    const styles = entry.styles.map((value) => pluginAssetUrl(value, plugin.id, entry.version))
+      ? developmentUrl(entry.entry, pluginId, dev)
+      : pluginAssetUrl(entry.entry, pluginId, entry.version)
+    const styles = entry.styles.map((value) => pluginAssetUrl(value, pluginId, entry.version))
     const [, { module, developmentStyles }] = await Promise.all([
       Promise.all(styles.map((href) => stylesheet(href, styleController.signal, links))),
-      loadPluginModule(entryUrl, dev, assertActive),
+      loadPluginModule(entryUrl, dev, assertEntry),
     ])
-    assertActive()
+    assertEntry()
     if (typeof module.mount !== "function") throw new Error("应用入口缺少挂载方法，请联系管理员。")
     if (developmentStyles) {
       compiledStyles = document.createElement("style")
@@ -246,7 +289,7 @@ export async function mountPlugin(options: {
     }
     document.body.append(overlay)
     const context: PluginContext = {
-      child: { ...child },
+      child: { id: child.id, name: child.name },
       releaseId: entry.releaseId,
       signal,
       overlay,
@@ -259,14 +302,20 @@ export async function mountPlugin(options: {
         path: string,
         options?: { method?: "GET" | "POST" | "PUT" | "DELETE"; body?: unknown },
       ) => {
-        assertActive()
-        const relative = businessPath(path)
+        assertActive("not_dispatched")
+        let relative: string
+        try {
+          relative = businessPath(path)
+        } catch (error) {
+          throw new ApiError((error as Error).message, "validation", 0, "", "not_dispatched")
+        }
         const result = await runtime.api<T>(
-          `${pluginBase(child.id, plugin.id)}/runtime/${relative}`,
+          `${pluginBase(child.id, pluginId)}/runtime/${relative}`,
           options?.method || "GET",
           options?.body,
           {
             ...frontendHeaders,
+            // Identifies the loaded UI for diagnostics and the installed base for development.
             "X-Plugin-Release": entry.releaseId,
             ...(dev
               ? {
@@ -314,7 +363,7 @@ export async function mountPlugin(options: {
     if (dev) {
       const check = async () => {
         try {
-          const latest = await pluginClient.entry(child.id, plugin.id, signal)
+          const latest = await pluginClient.entry(child.id, pluginId, signal)
           if (disposed || signal.aborted) return
           if (latest.development?.state === "draining") {
             if (developmentStatus)
@@ -328,7 +377,11 @@ export async function mountPlugin(options: {
             window.location.reload()
             return
           }
-          if (latest.development?.revision !== dev.revision) {
+          if (
+            latest.releaseId !== entry.releaseId ||
+            latest.version !== entry.version ||
+            latest.development?.revision !== dev.revision
+          ) {
             dispose()
             options.onDevelopmentChange?.()
             return

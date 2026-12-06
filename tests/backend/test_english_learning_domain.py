@@ -143,6 +143,25 @@ class EnglishDomainTests(PluginDatabaseCase):
                for index, source in enumerate(['zooplankton', 'ant'])},
         })
 
+    def test_wordbook_print_counts_large_sheets_and_replays_once(self):
+        first = self.run_action('wordbook-import', entries=[f'word {index}' for index in range(100)])
+        second = self.run_action('wordbook-import', entries=['extra word'])
+        first_ids = self.get(domain.BATCH, first['batchId'])['payload']['createdIds']
+        last_ids = self.get(domain.BATCH, second['batchId'])['payload']['createdIds']
+        self.run_action('print', ids=[first_ids[0]])
+        dialogue = self.add('Hello there.', kind='dialogue')
+        dialogue_ids = self.get(domain.BATCH, dialogue['batchId'])['payload']['createdIds']
+        ids = first_ids + last_ids + dialogue_ids + [uid()]
+        op = uid()
+        with ThreadPoolExecutor(2) as executor:
+            retries = [executor.submit(self.run_action, 'wordbook-print', op, ids=ids) for _ in range(2)]
+            self.assertEqual([result.result() for result in retries], [{'recorded': 101}] * 2)
+        self.assertEqual(self.run_action('wordbook-print', ids=last_ids), {'recorded': 1})
+        counts = {word['id']: word['printed'] for word in
+                  domain.handle(self.transact, 'wordbook', {})['words']}
+        self.assertEqual(counts, {**dict.fromkeys(first_ids, 1), first_ids[0]: 2, last_ids[0]: 2})
+        self.assertEqual(self.get(domain.ITEM, dialogue_ids[0])['payload']['printed'], 0)
+
     def test_book_edits_and_deletions_keep_marks_and_historical_sheets(self):
         self.add('apple', 'pear')
         self.add('Hello.', kind='dialogue')
@@ -298,6 +317,31 @@ class EnglishDomainTests(PluginDatabaseCase):
         self.assertEqual((public['practiced'], public['lastResult']), (1, 'hinted'))
         self.assertEqual(public['lastPracticedAt'], self.get(domain.DIALOGUE_RESULT, result)['payload']['createdAt'])
         self.assertEqual(self.get(domain.ITEM, card)['payload']['practiced'], 0)
+
+    def test_sentence_practice_appends_each_attempt_and_deduplicates_retries(self):
+        self.add('The desk is blue.', 'The door is red.', kind='dialogue')
+        card = self.items()['The desk is blue.']['id']
+        self.run_action('dialogue-result', id=card, result='again')
+        previous = self.items()['The desk is blue.']['lastPracticedAt']
+        first, second = uid(), uid()
+        with ThreadPoolExecutor(3) as executor:
+            attempts = [executor.submit(self.run_action, 'sentence-practice', op, id=card)
+                        for op in (first, second, first)]
+            reports = [attempt.result() for attempt in attempts]
+        self.assertEqual(reports[0], reports[2])
+        self.assertEqual({report['practiced'] for report in reports}, {2, 3})
+        for op, report in zip((first, second), reports):
+            event = self.get(domain.DIALOGUE_RESULT, op)['payload']
+            self.assertEqual(event, {'id': card, 'version': 1, 'createdAt': report['lastPracticedAt']})
+            self.assertGreater(event['createdAt'], previous)
+
+        latest = max(reports, key=lambda report: report['practiced'])
+        cards = {item['source']: item for item in domain.handle(self.transact, 'sentences', {})['sentences']}
+        self.assertEqual(cards['The desk is blue.']['mark'], '重点练习')
+        self.assertEqual(cards['The desk is blue.']['practiced'], 3)
+        self.assertEqual(cards['The desk is blue.']['lastPracticedAt'], latest['lastPracticedAt'])
+        self.assertEqual(cards['The door is red.']['practiced'], 0)
+        self.assertIsNone(cards['The door is red.']['lastPracticedAt'])
 
     def test_dialogue_edit_rebuilds_scene_and_only_the_changed_line_audio(self):
         self.add('What color? Red.', kind='dialogue')

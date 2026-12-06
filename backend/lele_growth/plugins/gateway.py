@@ -110,22 +110,16 @@ class PluginGateway:
         key = hashlib.sha256(effect_key.encode()).hexdigest()
         return state_store.apply_effects(cur, current, effects, effect_key=key)
 
-    def route(self, method, path, body, token, csrf, origin, surface, release_id, *, frontend_api=None):
+    def route(self, method, path, body, token, csrf, origin, surface):
         url = urlsplit(path)
         match = re.fullmatch(r'(?:api/)?children/([^/]+)/plugins/([^/]+)/runtime(?:/(.*))?', url.path.lstrip('/'))
         if not match:
             return NotImplemented
-        require(isinstance(body, dict), 400)
         child_id, plugin_id, endpoint = match.groups()
         endpoint = endpoint or ''
-        require(method in ('GET', 'POST', 'PUT', 'DELETE'), 405)
         write = method != 'GET'
         def initial(cur):
             current, user = self._authenticate(cur, plugin_id, child_id, token, csrf, origin, surface, write)
-            require(isinstance(release_id, str) and release_id == current['releaseId'], 409,
-                    '应用版本已改变，请重新进入。', 'plugin_version_changed')
-            from .frontend_protocol import require_frontend
-            require_frontend(current['manifest'], frontend_api)
             declared = (current['manifest'].get('backend') or {}).get('requestTimeoutSeconds', 10)
             context = self.signer.issue(current, actor=user[0], ttl=min(120, declared + 30))
             record_route = re.fullmatch(r'records/([A-Za-z0-9_-]{1,64})(?:/([^/]{1,128}))?', endpoint)
@@ -153,7 +147,13 @@ class PluginGateway:
                               expected_revision=body.get('expectedRevision'), operation_id=operation_id, actor_id=user[0]))
             require(bool(current['manifest'].get('backend')), 404, '应用接口不存在。')
             return ('call', (context, declared))
-        kind, value = self.service.transaction(initial)
+        try:
+            require(isinstance(body, dict), 400)
+            require(method in ('GET', 'POST', 'PUT', 'DELETE'), 405, '该请求方法不可用。')
+            kind, value = self.service.transaction(initial)
+        except ApiError as error:
+            error.dispatch_state = 'not_dispatched'
+            raise
         if kind == 'done':
             return value
         value, declared = value

@@ -251,12 +251,26 @@
 .english-learning .elw-table tr[data-selected="true"] {
   background: var(--elw-tinted);
 }
+.english-learning.elw .elw-table button.eng-entry-menu {
+  background: transparent;
+}
+.english-learning.elw .elw-table button.eng-entry-menu:is(:hover, [data-state="open"]) {
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
 .english-learning .elw-spelling {
   font-size: 1.09rem;
   font-weight: 650;
 }
 .english-learning .elw-table .elw-skill-column {
-  width: 28%;
+  width: 24%;
+}
+.english-learning .elw-table .elw-print-count {
+  width: clamp(4.25rem, 12vw, 8rem);
+  padding-inline: 0.25rem;
+  text-align: center;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--elw-dim);
 }
 .english-learning .elw-table .elw-menu-column {
   width: 3rem;
@@ -312,7 +326,11 @@
     width: 2rem;
   }
   .english-learning .elw-table .elw-skill-column {
-    width: 4.25rem;
+    width: 3.25rem;
+  }
+  .english-learning .elw-table .elw-menu-column {
+    width: 2.5rem;
+    padding-inline: 0;
   }
 }
 @media (max-width: 500px) {

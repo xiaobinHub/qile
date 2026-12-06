@@ -116,7 +116,7 @@ class PackagedEnglishTests(PluginDatabaseCase):
         saved_word, = request('wordbook', actor='member')['data']['words']
         self.assertEqual(saved_word.pop('importOrder')['index'], 0)
         self.assertEqual(saved_word, {'id':bat, 'source':'bat', 'mark':'已学会', 'version':1,
-                                     'canRead':True, 'canWrite':True})
+                                     'canRead':True, 'canWrite':True, 'printed':0})
         existing_sentence, = request('sentences', actor='member')['data']['sentences']
         self.assertEqual((existing_sentence['id'], existing_sentence['source'], existing_sentence['mark']),
                          (dialogue, "What color is it? It's red.", '待练习'))
@@ -131,10 +131,16 @@ class PackagedEnglishTests(PluginDatabaseCase):
         self.assertEqual(rejected.exception.response.status_code, 403)
         with self.assertRaises(HTTPStatusError):
             request('sentences', actor='outsider')
+        with self.assertRaises(HTTPStatusError) as rejected:
+            request('sentence-practice', {'operationId':str(uuid4()), 'id':dialogue}, actor='outsider')
+        self.assertEqual(rejected.exception.response.status_code, 403)
         with self.assertRaises(HTTPStatusError):
             request('wordbook-delete', {'operationId':str(uuid4()), 'id':bat, 'version':1}, actor='outsider')
         with self.assertRaises(HTTPStatusError):
             request('wordbook-mastery', {'operationId':str(uuid4()), 'id':bat, 'canRead':True}, actor='outsider')
+        with self.assertRaises(HTTPStatusError) as rejected:
+            request('wordbook-print', {'operationId':str(uuid4()), 'ids':[bat]}, actor='outsider')
+        self.assertEqual(rejected.exception.response.status_code, 403)
         for action in ('settings', 'library', 'settings-test', 'challenge-start', 'print', 'variant'):
             self.assertEqual(request(action, None if action in ('settings', 'library') else {})['error']['code'],
                              'invalid_route')
@@ -142,6 +148,7 @@ class PackagedEnglishTests(PluginDatabaseCase):
         self.assertFalse(request('wordbook-mark', mark)['ok'])
         self.assertFalse(request('sentence-mark', {**mark, 'id':bat})['ok'])
         self.assertFalse(request('sentence-mark', {**mark, 'mark':'学习中'})['ok'])
+        self.assertFalse(request('sentence-practice', {'operationId':str(uuid4()), 'id':bat})['ok'])
         self.assertFalse(request('wordbook-mastery', {
             'operationId':str(uuid4()), 'id':dialogue, 'canRead':True})['ok'])
         self.assertFalse(request('wordbook-mastery', {
@@ -188,6 +195,9 @@ class PackagedEnglishTests(PluginDatabaseCase):
         self.assertEqual(words['bat']['mark'], '已学会')
         self.assertEqual({source: (word['canRead'], word['canWrite']) for source, word in words.items()},
                          {'bat': (True, True), 'green apple': (False, True), 'red pencil': (True, False)})
+        if os.getenv('ENGLISH_LEARNING_BROWSER') == '1':
+            self.assertEqual({source: word['printed'] for source, word in words.items()},
+                             {'bat': 0, 'green apple': 2, 'red pencil': 2})
         for word in ('green apple', 'red pencil'):
             saved = transact(lambda cur, scope: private_store.get(cur, scope, domain.ITEM, words[word]['id']))
             self.assertEqual(saved['payload']['tasks'], [])
@@ -196,6 +206,9 @@ class PackagedEnglishTests(PluginDatabaseCase):
         self.assertCountEqual([item['source'] for item in sentences], ["What color is it? It's red.", edited_sentence])
         sentence = next(item for item in sentences if item['source'] == edited_sentence)
         self.assertEqual(sentence['mark'], '已学会')
+        if os.getenv('ENGLISH_LEARNING_BROWSER') == '1':
+            self.assertEqual(sentence['practiced'], 2)
+            self.assertIsNotNone(sentence['lastPracticedAt'])
         duplicate = request('sentence-import', {'operationId':str(uuid4()), 'source':' '.join(edited_sentence.split())})
         self.assertEqual((duplicate['data']['created'], duplicate['data']['existing']), (0, 1))
         saved = transact(lambda cur, scope: private_store.get(cur, scope, domain.ITEM, sentence['id']))

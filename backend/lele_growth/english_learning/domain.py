@@ -30,13 +30,16 @@ BOOK_ACTIONS = {
     'wordbook-mastery': ('word', 'mastery'),
     'wordbook-delete': ('word', 'delete'), 'sentence-mark': ('dialogue', 'mark'),
     'sentence-edit': ('dialogue', 'edit'), 'sentence-delete': ('dialogue', 'delete'),
+    'sentence-practice': ('dialogue', 'practice'),
 }
 FIELDS = {
     'wordbook': {'cursor'}, 'wordbook-import': {'entries', 'previousBatchId'}, 'wordbook-mark': {'id', 'mark'},
     'wordbook-mastery': {'id', *WORD_SKILL_KEYS},
+    'wordbook-print': {'ids'},
     'sentences': {'cursor'}, 'sentence-import': {'source'}, 'sentence-mark': {'id', 'mark'},
     'wordbook-edit': {'id', 'source', 'version'}, 'sentence-edit': {'id', 'source', 'version'},
     'wordbook-delete': {'id', 'version'}, 'sentence-delete': {'id', 'version'},
+    'sentence-practice': {'id'},
     'library': {'cursor'}, 'import': {'kind', 'entries'}, 'mark': {'id', 'mark', 'paused'},
     'edit': {'id', 'version', 'source', 'content'}, 'retry': {'id', 'key'},
     'regenerate': {'id', 'key'}, 'variant': {'id'}, 'dialogue-result': {'id', 'result'},
@@ -139,7 +142,7 @@ def wordbook(cur, scope, body):
         private_store.namespace(cursor)
     cur.execute("""
         SELECT word.record_id, word.payload->>'source', word.payload->>'mark', word.payload->'version',
-               word.payload->'canRead', word.payload->'canWrite',
+               word.payload->'canRead', word.payload->'canWrite', word.payload->'printed',
                COALESCE((batch.payload->>'importedAt')::timestamptz,
                         (word.payload->>'createdAt')::timestamptz, word.created_at),
                COALESCE(batch.payload->>'importId', batch.record_id, word.record_id),
@@ -158,10 +161,10 @@ def wordbook(cur, scope, body):
     """, (BATCH, scope['child_id'], scope['plugin_id'], ITEM, cursor, WORD_BOOK_PAGE_SIZE + 1))
     rows = cur.fetchall()
     words = [{'id': key, 'source': source, 'mark': mark if mark in WORD_MARKS else WORD_MARKS[0],
-              'version': version, **word_skills(mark, can_read, can_write),
+              'version': version, **word_skills(mark, can_read, can_write), 'printed': printed or 0,
               'importOrder': {'at': imported_at.astimezone(timezone.utc).isoformat(timespec='microseconds'),
                               'batchId': import_id, 'index': import_index}}
-             for key, source, mark, version, can_read, can_write, imported_at, import_id, import_index
+             for key, source, mark, version, can_read, can_write, printed, imported_at, import_id, import_index
              in rows[:WORD_BOOK_PAGE_SIZE]]
     return {'words': words, 'nextCursor': words[-1]['id'] if len(rows) > WORD_BOOK_PAGE_SIZE else None}
 
@@ -172,7 +175,8 @@ def sentences(cur, scope, body):
         private_store.namespace(cursor)
     cur.execute("""
         SELECT record_id, payload->>'source', payload->>'mark', payload->>'createdAt',
-               payload #> '{content,turns}', payload->'version'
+               payload #> '{content,turns}', payload->'version',
+               payload->'practiced', payload->>'lastPracticedAt'
         FROM lele.plugin_private_records
         WHERE child_id=%s AND plugin_id=%s AND collection=%s
           AND payload->>'kind'='dialogue' AND record_id>%s
@@ -181,10 +185,11 @@ def sentences(cur, scope, body):
     items = []
     used = 0
     next_cursor = None
-    for key, source, mark, created_at, turns, version in cur.fetchall():
+    for key, source, mark, created_at, turns, version, practiced, last_practiced_at in cur.fetchall():
         item = {'id': key, 'source': format_dialogue_text(source),
                 'mark': mark if mark in DIALOGUE_MARKS else DIALOGUE_MARKS[0],
-                'createdAt': created_at, 'turns': turns or [], 'version': version}
+                'createdAt': created_at, 'turns': turns or [], 'version': version,
+                'practiced': practiced or 0, 'lastPracticedAt': last_practiced_at}
         size = len(json.dumps(item)) + 2
         if len(items) == PAGE_SIZE or (items and used + size > PAGE_BYTES):
             next_cursor = items[-1]['id']
@@ -259,6 +264,15 @@ def discard_stages(cur, scope, item, keys):
                     (scope['child_id'], scope['plugin_id'], chunk_ids))
 
 
+def record_dialogue_practice(cur, scope, item, op, *, result=None):
+    practiced_at = timestamp()
+    event = {'id': item['id'], 'version': item['version'], 'createdAt': practiced_at}
+    if result is not None:
+        event['result'] = result
+    private_store.put(cur, scope, DIALOGUE_RESULT, op, event, expected_revision=0)
+    item.update(practiced=(item.get('practiced') or 0) + 1, lastPracticedAt=practiced_at)
+
+
 def item_action(cur, scope, action, body, op, *, expected_kind=None):
     record = private_store.get(cur, scope, ITEM, body.get('id'))
     require(record, 404, '学习记录不存在。', 'english_record_not_found')
@@ -293,6 +307,10 @@ def item_action(cur, scope, action, body, op, *, expected_kind=None):
         discard_stages(cur, scope, item, list(item.get('_staged', {})))
         private_store.delete(cur, scope, ITEM, item['id'], expected_revision=record['revision'])
         return {'id': item['id']}
+    elif action == 'practice':
+        record_dialogue_practice(cur, scope, item, op)
+        private_store.put(cur, scope, ITEM, item['id'], item, expected_revision=record['revision'])
+        return {key: item[key] for key in ('id', 'practiced', 'lastPracticedAt')}
     elif action in ('retry', 'regenerate'):
         change_task(item, body.get('key'), retry=action == 'retry')
         if action == 'regenerate':
@@ -312,31 +330,40 @@ def item_action(cur, scope, action, body, op, *, expected_kind=None):
     else:
         result = body.get('result')
         valid(item['kind'] == 'dialogue' and result in ('independent', 'hinted', 'again'))
-        item.update(lastResult=result, lastPracticedAt=timestamp())
-        private_store.put(cur, scope, DIALOGUE_RESULT, op, {'id': item['id'], 'version': item['version'],
-                          'result': result, 'createdAt': item['lastPracticedAt']}, expected_revision=0)
-        item['practiced'] += 1
+        record_dialogue_practice(cur, scope, item, op, result=result)
+        item['lastResult'] = result
         item['mark'] = {'independent': '已学会', 'hinted': '待练习', 'again': '重点练习'}[result]
     private_store.put(cur, scope, ITEM, item['id'], item)
     return {'id': item['id']}
 
 
-def selection(values, allow_empty=False):
-    valid(isinstance(values, list) and len(values) <= MAX_PRINT_WORDS and (allow_empty or values),
-          f'请选择最多 {MAX_PRINT_WORDS} 个单词。')
+def selection(values, allow_empty=False, *, limit=MAX_PRINT_WORDS):
+    valid(isinstance(values, list) and len(values) <= limit and (allow_empty or values),
+          f'请选择最多 {limit} 个单词。')
     keys = [private_store.namespace(value) for value in values]
     valid(len(keys) == len(set(keys)), '字帖中有重复的单词。')
     return keys
 
 
+def increment_word_prints(cur, scope, ids):
+    cur.execute("""
+        UPDATE lele.plugin_private_records
+        SET payload=jsonb_set(payload, '{printed}', to_jsonb(COALESCE((payload->>'printed')::bigint, 0) + 1)),
+            revision=revision+1, updated_at=now()
+        WHERE child_id=%s AND plugin_id=%s AND collection=%s
+          AND record_id=ANY(%s) AND payload->>'kind'='word'
+    """, (scope['child_id'], scope['plugin_id'], ITEM, ids))
+    return cur.rowcount
+
+
 def print_words(cur, scope, body):
+    ids = selection(body.get('ids'))
     words = []
-    for key in selection(body.get('ids')):
+    for key in ids:
         item = load(cur, scope, ITEM, key)
         valid(item['kind'] == 'word', '字帖只支持单词。')
         words.append({'id': key, 'word': item['source']})
-        item['printed'] += 1
-        private_store.put(cur, scope, ITEM, key, item)
+    increment_word_prints(cur, scope, ids)
     receipt = {'id': str(uuid4()), 'createdAt': timestamp(), 'words': words, 'done': []}
     private_store.put(cur, scope, RECEIPT, receipt['id'], receipt, expected_revision=0)
     return {'receipt': receipt}
@@ -375,6 +402,9 @@ def mutation(cur, scope, action, body, op):
     if action == 'sentence-import':
         return import_entries(cur, scope, {'kind': 'dialogue', 'entries': [body.get('source')]},
                               op, generate=False)
+    if action == 'wordbook-print':
+        ids = selection(body.get('ids'), limit=MAX_ITEMS)
+        return {'recorded': increment_word_prints(cur, scope, ids)}
     if action in BOOK_ACTIONS:
         kind, item_operation = BOOK_ACTIONS[action]
         return item_action(cur, scope, item_operation, body, op, expected_kind=kind)

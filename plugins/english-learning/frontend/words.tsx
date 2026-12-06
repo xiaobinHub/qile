@@ -5,7 +5,7 @@ import { EntryDialog } from "./entry-dialog"
 import { EntryMenu, type EntryChange } from "./entry-menu"
 import { useListPosition, type WorkspaceViewport } from "./list-position"
 import { PageHeading } from "./page-heading"
-import { invoke, message, type Context, type Word } from "./shared"
+import { invoke, message, operationId, wordKey, type Context, type Word } from "./shared"
 import { defaultSheet } from "./word-sheet-options"
 import "./words.css"
 
@@ -19,6 +19,41 @@ type WordSkill = (typeof wordSkills)[number]["key"]
 
 function skillKey(id: string, skill: WordSkill) {
   return `${id}:${skill}`
+}
+
+export function useWordPrintRecords(context: Context, refresh: () => Promise<void>) {
+  const queue = useRef<{ ids: string[]; operationId: string }[]>([])
+  const saving = useRef(false)
+  const [error, setError] = useState("")
+
+  const flush = useCallback(async () => {
+    const pending = queue.current
+    if (saving.current || !pending.length || context.signal.aborted) return
+    saving.current = true
+    setError("")
+    let saved = false
+    try {
+      while (pending.length && !context.signal.aborted) {
+        await invoke(context, "wordbook-print", pending[0])
+        pending.shift()
+        saved = true
+      }
+    } catch {
+      if (!context.signal.aborted) setError("打印次数暂未确认。")
+    } finally {
+      saving.current = false
+      if (saved && !context.signal.aborted) await refresh()
+    }
+  }, [context, refresh])
+
+  function record(ids: string[]) {
+    if (!ids.length || context.signal.aborted) return
+    // Keep the same operation ID until its record is confirmed.
+    queue.current.push({ ids, operationId: operationId() })
+    void flush()
+  }
+
+  return { record, error, retry: flush }
 }
 
 export function useWordSkills(
@@ -81,6 +116,7 @@ export function Words({
   context,
   words,
   skills,
+  recordPrint,
   refresh,
   viewport,
   openImport,
@@ -89,6 +125,7 @@ export function Words({
   context: Context
   words: Word[]
   skills: ReturnType<typeof useWordSkills>
+  recordPrint: (ids: string[]) => void
   refresh: () => Promise<void>
   viewport: WorkspaceViewport
   openImport: () => void
@@ -145,6 +182,12 @@ export function Words({
                 words={sheet}
                 options={sheetOptions}
                 onOptionsChange={setSheetOptions}
+                onPrintRequested={(draft) => {
+                  const printed = new Set(draft.map(wordKey))
+                  recordPrint(
+                    words.filter((word) => printed.has(wordKey(word.source))).map(({ id }) => id),
+                  )
+                }}
               />
             </Suspense>
           </div>
@@ -252,6 +295,9 @@ export function Words({
                         {label}
                       </th>
                     ))}
+                    <th scope="col" className="elw-print-count">
+                      打印次数
+                    </th>
                     <th scope="col" className="elw-menu-column">
                       <span className="sr-only">操作</span>
                     </th>
@@ -288,6 +334,7 @@ export function Words({
                           </td>
                         )
                       })}
+                      <td className="elw-print-count">{word.printed ?? 0}</td>
                       <td className="elw-menu-column">
                         <EntryMenu
                           context={context}

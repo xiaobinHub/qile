@@ -7,12 +7,14 @@ export function PrintButton({
   documentText,
   label,
   frameTitle,
+  onPrintRequested,
   errorMessage = "打印窗口未打开，请重试。",
 }: {
   context: Context
   documentText?: string
   label: string
   frameTitle: string
+  onPrintRequested?: () => void
   errorMessage?: string
 }) {
   const frame = useRef<HTMLIFrameElement>(null)
@@ -25,7 +27,9 @@ export function PrintButton({
       target.print()
     } catch {
       context.notify(errorMessage)
+      return
     }
+    onPrintRequested?.()
   }
 
   return (

@@ -172,6 +172,14 @@ async function main() {
     await input("选中 apple").waitFor()
     const spellings = app.locator("tbody .elw-spelling")
     assert.deepEqual(await spellings.allTextContents(), ["red pencil", "apple", "discard", "bat"])
+    const printCount = (source) =>
+      app
+        .getByRole("row")
+        .filter({ has: page.getByText(source, { exact: true }) })
+        .locator(".elw-print-count")
+    assert.ok(await app.getByRole("columnheader", { name: "打印次数", exact: true }).isVisible())
+    assert.equal(await printCount("bat").textContent(), "0")
+    assert.equal(await printCount("apple").textContent(), "0")
     const appleRead = skillSwitch("会读 apple")
     const appleWrite = skillSwitch("会写 apple")
     assert.equal(await app.getByRole("switch").count(), 8)
@@ -263,6 +271,11 @@ async function main() {
     await input("搜索单词").fill("App")
     await input("选中 apple").check()
     await input("搜索单词").fill("")
+    const wordActionStyle = await button("操作 apple").evaluate((node) => ({
+      selected: node.closest("tr").dataset.selected,
+      background: getComputedStyle(node).backgroundColor,
+    }))
+    assert.deepEqual(wordActionStyle, { selected: "true", background: "rgba(0, 0, 0, 0)" })
     await page.screenshot({ path: path.join(dir, "word-book.png") })
     await page.setViewportSize({ width: 390, height: 844 })
     assert.equal(await app.evaluate((element) => element.scrollWidth - element.clientWidth), 0)
@@ -313,6 +326,14 @@ async function main() {
     assert.match(await printPage.textContent(), /apple/)
     assert.match(await printPage.textContent(), /bat/)
     assert.doesNotMatch(await printPage.textContent(), /red pencil/)
+    const gridPositions = await printPage
+      .locator("svg g[stroke] > path")
+      .evaluateAll((paths) =>
+        paths.map((line) => Number(line.getAttribute("d").match(/^M\d+ ([\d.]+)H/)[1])),
+      )
+    assert.equal(gridPositions.length, 15 * 4)
+    assert.ok(Math.abs(gridPositions[3] - gridPositions[0] - 35.2) < 0.001)
+    assert.equal(gridPositions[4] - gridPositions[0], 50)
     async function downloadPdf(name) {
       const link = app.getByRole("link", { name: "下载 PDF", exact: true })
       await app.locator('a[download][href^="blob:"]').waitFor()
@@ -333,6 +354,12 @@ async function main() {
     const handwritten = await downloadPdf("单词字帖-手写体.pdf")
     assert.match(handwritten, /^%PDF-1\.4/)
     assert.match(handwritten, /\/Subtype \/Type3 \/Name \/WorksheetHand\b/)
+    const pdfGridPositions = [...handwritten.matchAll(/^\[[\d ]*\] 0 d [\d.]+ ([\d.]+) m /gm)].map(
+      (match) => Number(match[1]),
+    )
+    assert.equal(pdfGridPositions.length, gridPositions.length)
+    assert.ok(Math.abs(pdfGridPositions[0] - pdfGridPositions[3] - 35.2) < 0.001)
+    assert.equal(pdfGridPositions[0] - pdfGridPositions[4], 50)
     const beforeEditSrc = await preview.getAttribute("src")
 
     await sheetWords.fill("")
@@ -396,12 +423,63 @@ async function main() {
     const shuyao = await downloadPdf("单词字帖-舒窈.pdf")
     assert.match(shuyao, /\/Subtype \/Type3 \/Name \/WorksheetShuyao\b/)
     await input("字体").selectOption("italic")
+    assert.ok(
+      !routes.includes("wordbook-print"),
+      "Preview and PDF downloads must leave counts unchanged",
+    )
+    await sheetWords.fill("APPLE\napple\nred pencil\nnew example")
+    await printPage
+      .locator("title")
+      .filter({ hasText: /^new example$/ })
+      .first()
+      .waitFor({ state: "attached" })
+    const wordPrintFrame = app.locator('iframe[title="字帖打印文档"]')
+    await wordPrintFrame.evaluate((frame) => {
+      frame.contentWindow.print = () => {
+        frame.dataset.printInvocations = String(Number(frame.dataset.printInvocations ?? 0) + 1)
+      }
+    })
+    let firstPrintOperation
+    await page.route(
+      "**/english-learning/runtime/wordbook-print",
+      async (route) => {
+        firstPrintOperation = route.request().postDataJSON().operationId
+        const response = await route.fetch()
+        assert.deepEqual((await response.json()).data, { recorded: 2 })
+        await route.abort("failed")
+      },
+      { times: 1 },
+    )
+    await button("打印字帖").click()
+    const retryPrintRecord = button("重试计数")
+    await retryPrintRecord.waitFor()
+    const recordResponse = () =>
+      page.waitForResponse(
+        (response) =>
+          response.url().endsWith("/english-learning/runtime/wordbook-print") && response.ok(),
+      )
+    const retryResponse = recordResponse()
+    await retryPrintRecord.click()
+    const confirmed = await retryResponse
+    assert.equal(confirmed.request().postDataJSON().operationId, firstPrintOperation)
+    assert.equal(await wordPrintFrame.getAttribute("data-print-invocations"), "1")
+
+    const secondResponse = recordResponse()
+    await button("打印字帖").click()
+    assert.notEqual(
+      (await secondResponse).request().postDataJSON().operationId,
+      firstPrintOperation,
+    )
+    assert.equal(await wordPrintFrame.getAttribute("data-print-invocations"), "2")
     await page.setViewportSize({ width: originalViewport.width, height: 380 })
     await button("返回单词书").click()
     assert.equal(await wordList.evaluate((element) => element.scrollTop), wordScroll)
     assert.equal(await input("搜索单词").inputValue(), "a")
     await page.setViewportSize(originalViewport)
     await input("搜索单词").fill("")
+    await printCount("apple").filter({ hasText: /^2$/ }).waitFor()
+    assert.equal(await printCount("red pencil").textContent(), "2")
+    assert.equal(await printCount("bat").textContent(), "0")
     assert.ok(await input("选中 bat").isChecked())
     assert.ok(await input("选中 apple").isChecked())
     await button("生成字帖").click()
@@ -513,6 +591,9 @@ async function main() {
     assert.equal(await skillSwitch("会写 green apple").getAttribute("aria-checked"), "true")
     assert.equal(await skillSwitch("会读 discard").count(), 0)
     assert.deepEqual(await spellings.allTextContents(), ["red pencil", "green apple", "bat"])
+    assert.equal(await printCount("green apple").textContent(), "2")
+    assert.equal(await printCount("red pencil").textContent(), "2")
+    assert.equal(await printCount("bat").textContent(), "0")
     await button("返回英语学习").click()
     await sentenceBook.click()
     await checkHeader("返回英语学习", "句子练习")
@@ -521,6 +602,14 @@ async function main() {
     const originalOf = (card) => card.locator(".eng-sentence-text")
     const markOf = (card) => card.getByRole("radiogroup", { name: "学习标记" })
     const markChoice = (card, name) => markOf(card).getByRole("radio", { name, exact: true })
+    const markStyle = (card, name) =>
+      markChoice(card, name).evaluate((radio) => {
+        const { color, backgroundColor } = getComputedStyle(radio.labels[0])
+        return { color, backgroundColor, dotColor: getComputedStyle(radio).borderColor }
+      })
+    const practiceButton = (card, count) =>
+      card.getByRole("button", { name: `已练习 ${count} 次`, exact: true })
+    const practiceTime = (card) => card.locator(".eng-sentence-practice-time time")
     const dialogue = sentenceCard("What color is it? It's red.")
     const original = originalOf(dialogue)
     assert.equal(await original.textContent(), "What color is it? It's red.")
@@ -529,9 +618,12 @@ async function main() {
       await dialogue.locator(".eng-sentence-translation").textContent(),
       "它是什么颜色？\n它是红色的。",
     )
-    assert.equal(await dialogue.getByRole("button").count(), 1)
+    assert.ok(await practiceButton(dialogue, 0).isVisible())
+    assert.equal(await practiceTime(dialogue).count(), 0)
     assert.equal(
-      await dialogue.getByRole("button").evaluate((node) => getComputedStyle(node).backgroundColor),
+      await dialogue
+        .locator("button.eng-entry-menu")
+        .evaluate((node) => getComputedStyle(node).backgroundColor),
       "rgba(0, 0, 0, 0)",
     )
     await original.click()
@@ -545,10 +637,35 @@ async function main() {
     await singleCard.waitFor()
     assert.equal(await originalOf(singleCard).textContent(), singleSentence)
     assert.equal(
-      await singleCard.getByRole("button").getAttribute("aria-label"),
+      await singleCard.locator("button.eng-entry-menu").getAttribute("aria-label"),
       "操作 This is my book.",
     )
     assert.equal(await sentenceCards.count(), 2)
+    await practiceButton(singleCard, 0).click()
+    await practiceButton(singleCard, 1).waitFor()
+    const firstPracticeAt = await practiceTime(singleCard).getAttribute("datetime")
+    assert.ok(Number.isFinite(Date.parse(firstPracticeAt)))
+
+    let secondPracticeAt
+    await page.route(
+      "**/english-learning/runtime/sentence-practice",
+      async (route) => {
+        // Commit the practice at the real endpoint, then lose its response at the browser.
+        const response = await route.fetch()
+        const result = await response.json()
+        assert.equal(result.data.practiced, 2)
+        secondPracticeAt = result.data.lastPracticedAt
+        await route.abort("failed")
+      },
+      { times: 1 },
+    )
+    await practiceButton(singleCard, 1).click()
+    await singleCard.getByRole("button", { name: "重试记录 1 次", exact: true }).click()
+    await practiceButton(singleCard, 2).waitFor()
+    assert.equal(await practiceTime(singleCard).getAttribute("datetime"), secondPracticeAt)
+    assert.ok(Date.parse(secondPracticeAt) > Date.parse(firstPracticeAt))
+    assert.ok(await practiceButton(dialogue, 0).isVisible())
+    assert.ok(await markChoice(singleCard, "待练习").isChecked())
     const sentenceSearch = input("搜索句子内容")
     const sentenceFilter = app.getByRole("radiogroup", { name: "按句子标记筛选" })
     const filterChoice = (name) => sentenceFilter.getByRole("radio", { name, exact: true })
@@ -574,9 +691,26 @@ async function main() {
       if (viewport.width === 390) {
         assert.equal(filterBox.y, (await button("打印句子").boundingBox()).y)
       }
+      const practiceLayout = await singleCard
+        .locator(".eng-sentence-tile-footer")
+        .evaluate((footer) => {
+          const marks = footer.querySelector(".eng-sentence-marks").getBoundingClientRect()
+          const practice = footer
+            .querySelector(".eng-sentence-practice-button")
+            .getBoundingClientRect()
+          const actions = footer.querySelector(".eng-sentence-footer-actions")
+          return {
+            divider: getComputedStyle(actions, "::before").content !== "none",
+            gap: practice.left - marks.right,
+            stacked: practice.top >= marks.bottom,
+          }
+        })
+      assert.equal(practiceLayout.divider, viewport.width !== 390)
+      assert.equal(practiceLayout.stacked, viewport.width === 390)
+      if (practiceLayout.divider) assert.ok(practiceLayout.gap >= 24)
       for (const [group, names] of [
-        [sentenceFilter, ["全部标记", "待练习", "需练习", "已学会"]],
-        [markOf(singleCard), ["待练习", "需练习", "已学会"]],
+        [sentenceFilter, ["全部标记", "待练习", "需加强", "已学会"]],
+        [markOf(singleCard), ["待练习", "需加强", "已学会"]],
       ]) {
         const options = await group.getByRole("radio").evaluateAll((radios) =>
           radios.map((radio) => {
@@ -615,18 +749,20 @@ async function main() {
     await dialogue.waitFor()
 
     await sentenceSearch.fill("")
-    await markChoice(singleCard, "需练习").check()
+    await markChoice(singleCard, "需加强").check()
     await singleCard.waitFor({ state: "hidden" })
     assert.equal(await sentenceCards.count(), 1)
     assert.ok(await filterChoice("待练习").isChecked())
-    await filterChoice("需练习").check()
+    await filterChoice("需加强").check()
     await singleCard.waitFor()
-    assert.ok(await markChoice(singleCard, "需练习").isChecked())
+    assert.ok(await markChoice(singleCard, "需加强").isChecked())
+    const practiceMarkStyle = await markStyle(singleCard, "需加强")
     assert.equal(await dialogue.count(), 0)
     await filterChoice("全部标记").check()
-    await markChoice(singleCard, "需练习").press("ArrowRight")
+    await markChoice(singleCard, "需加强").press("ArrowRight")
     await singleCard.locator('.eng-sentence-marks[aria-disabled="false"]').waitFor()
     assert.ok(await markChoice(singleCard, "已学会").isChecked())
+    assert.deepEqual(await markStyle(singleCard, "已学会"), practiceMarkStyle)
     assert.ok(
       await markChoice(singleCard, "已学会").evaluate((node) => node === document.activeElement),
     )
@@ -644,6 +780,7 @@ async function main() {
     const editedCard = sentenceCard("I packed my notebook.")
     const editedOriginal = originalOf(editedCard)
     assert.ok(await markChoice(editedCard, "已学会").isChecked())
+    assert.ok(await practiceButton(editedCard, 2).isVisible())
     assert.equal(await editedOriginal.textContent(), config.editedSentence)
     await sentenceSearch.fill(" I'LL  BRING ")
     assert.ok(await editedCard.isVisible())
@@ -787,17 +924,24 @@ async function main() {
     assert.equal(await longCard.count(), 0)
     assert.equal(await sentenceFrame.count(), 0)
     assert.ok(await printSentence.isDisabled())
+    await page.reload()
+    await nav.click()
+    await sentenceBook.click()
+    await practiceButton(editedCard, 2).waitFor()
+    assert.equal(await practiceTime(editedCard).getAttribute("datetime"), secondPracticeAt)
     assert.deepEqual([...new Set(routes)].sort(), [
       "sentence-delete",
       "sentence-edit",
       "sentence-import",
       "sentence-mark",
+      "sentence-practice",
       "sentences",
       "wordbook",
       "wordbook-delete",
       "wordbook-edit",
       "wordbook-import",
       "wordbook-mastery",
+      "wordbook-print",
     ])
     assert.deepEqual(errors, [])
     console.log(

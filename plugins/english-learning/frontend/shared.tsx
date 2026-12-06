@@ -13,7 +13,11 @@ export type Word = {
   canRead: boolean
   canWrite: boolean
   version: number
+  printed: number
   importOrder?: { at: string; batchId: string; index: number }
+}
+export function wordKey(value: string) {
+  return value.trim().replace(/\s+/g, " ").toLowerCase()
 }
 export const sentenceMarks = ["待练习", "重点练习", "已学会"] as const
 export type SentenceMark = (typeof sentenceMarks)[number]
@@ -23,6 +27,8 @@ export type Sentence = {
   mark: SentenceMark
   version: number
   createdAt: string | null
+  practiced: number
+  lastPracticedAt: string | null
   turns: { role: string; en: string; zh: string }[]
 }
 export type Kind = "word" | "dialogue"

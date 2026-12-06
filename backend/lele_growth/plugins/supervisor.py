@@ -94,6 +94,13 @@ def unix_request(path, endpoint, body, *, timeout=10, credential=None):
             raise ApiError(response.status if response.status in (400, 403, 404, 409, 503) else 503,
                            DEV_CONTROL_ERRORS.get(kind, '插件开发控制失败，请检查会话状态和本机私有 worker.log。'),
                            kind if isinstance(kind, str) and re.fullmatch(r'plugin_[a-z_]+', kind) else 'plugin_dev_failed')
+        if (response.status != 200 and endpoint == '/call' and credential and isinstance(result, dict)
+                and result.get('dispatchState') == 'not_dispatched'):
+            # Only the authenticated control service can certify rejection before worker dispatch.
+            kind = result.get('kind')
+            message = result.get('error')
+            raise ApiError(response.status, message if isinstance(message, str) else '应用当前不可用。',
+                           kind if isinstance(kind, str) else None, dispatch_state='not_dispatched')
         require(response.status == 200, 503 if response.status == 503 else 502,
                 '应用进程暂时无法处理请求。', 'plugin_worker_failed')
         require(isinstance(result, dict), 502, '应用响应格式不正确。', 'plugin_invalid_response')
@@ -253,22 +260,27 @@ class PluginSupervisor:
             return self._call(sealed, action, payload, timeout=timeout, development=development)
 
     def _call(self, context, action, payload, *, timeout=None, development=None):
-        require(action in ('handle_request', 'handle_job', 'cancel_job'), 400)
-        timeout = self.call_timeout if timeout is None else timeout
-        require(type(timeout) in (int, float) and 0 < timeout <= 300, 400)
-        if development is None:
-            worker = self.start(context['pluginId'], context['version'])
-        else:
-            # A crashed source worker fails closed until an explicit reload.
-            key = (context['pluginId'], 'dev:' + development['sessionId'] + ':' + str(development['revision']))
-            with self.lock:
-                worker = self.workers.get(key)
-                require(worker is not None and worker.process.poll() is None and not worker.stopping,
-                        503, '插件开发进程不可用，请显式重载。', 'plugin_dev_unavailable')
-        require(worker.capacity.acquire(blocking=False), 503, '应用正在处理较多请求。', 'plugin_busy')
+        try:
+            require(action in ('handle_request', 'handle_job', 'cancel_job'), 400)
+            timeout = self.call_timeout if timeout is None else timeout
+            require(type(timeout) in (int, float) and 0 < timeout <= 300, 400)
+            if development is None:
+                worker = self.start(context['pluginId'], context['version'])
+            else:
+                # A crashed source worker fails closed until an explicit reload.
+                key = (context['pluginId'], 'dev:' + development['sessionId'] + ':' + str(development['revision']))
+                with self.lock:
+                    worker = self.workers.get(key)
+                    require(worker is not None and worker.process.poll() is None and not worker.stopping,
+                            503, '插件开发进程不可用，请显式重载。', 'plugin_dev_unavailable')
+            require(worker.capacity.acquire(blocking=False), 503, '应用正在处理较多请求。', 'plugin_busy')
+        except ApiError as error:
+            error.dispatch_state = 'not_dispatched'
+            raise
         try:
             with self.lock:
-                require(not worker.stopping, 503, '应用更新中。', 'plugin_updating')
+                if worker.stopping:
+                    raise ApiError(503, '应用更新中。', 'plugin_updating', dispatch_state='not_dispatched')
                 worker.inflight += 1
             try:
                 try:
@@ -352,7 +364,7 @@ class RuntimeClient:
         try:
             credential = (self.sockets / 'control.token').read_text().strip()
         except OSError:
-            raise ApiError(503, '应用运行服务尚未启动。', 'plugin_runtime_unavailable') from None
+            raise ApiError(503, '应用运行服务尚未启动。', 'plugin_runtime_unavailable', dispatch_state='not_dispatched') from None
         return unix_request(self.sockets / 'control.sock', endpoint, body, timeout=timeout, credential=credential)
 
     def call(self, context, action, payload, *, timeout=None):
@@ -360,7 +372,7 @@ class RuntimeClient:
         try:
             credential = (self.sockets / 'control.token').read_text().strip()
         except OSError:
-            raise ApiError(503, '应用运行服务尚未启动。', 'plugin_runtime_unavailable') from None
+            raise ApiError(503, '应用运行服务尚未启动。', 'plugin_runtime_unavailable', dispatch_state='not_dispatched') from None
         # The worker never receives this authority key. The private runtime
         # verifies the signed scope as well as the transport identity.
         signer = ContextSigner(hashlib.sha256(credential.encode()).digest())

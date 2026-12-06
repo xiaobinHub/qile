@@ -3,13 +3,14 @@ import { ArrowRight } from "lucide-react"
 import { Button } from "@shared/components/ui/button"
 import sentenceArtwork from "./artwork/sentences.webp?inline"
 import wordArtwork from "./artwork/wordbook.webp?inline"
-import { useWordSkills, Words } from "./words"
+import { useWordPrintRecords, useWordSkills, Words } from "./words"
 import { ImportDialog } from "./import-dialog"
 import { PageHeading } from "./page-heading"
-import { SentenceBook } from "./sentences"
+import { SentenceBook, useSentencePractice } from "./sentences"
 import { message, readSentences, readWordBook, type Context } from "./shared"
 
 type Page = "home" | "words" | "sentences"
+type EntryUpdate<T> = (entry: T) => T
 
 function useEntries<T extends { id: string }>(
   context: Context,
@@ -18,19 +19,14 @@ function useEntries<T extends { id: string }>(
 ) {
   const [entries, setEntries] = useState<T[]>()
   const [error, setError] = useState("")
-  const request = useRef<Map<string, Partial<T>> | undefined>(undefined)
+  const request = useRef<Map<string, EntryUpdate<T>> | undefined>(undefined)
   const refresh = useCallback(async () => {
-    const patches = new Map<string, Partial<T>>()
+    const patches = new Map<string, EntryUpdate<T>>()
     request.current = patches
     try {
       const result = await read(context)
       if (request.current === patches && !context.signal.aborted) {
-        setEntries(
-          result.map((entry) => {
-            const patch = patches.get(entry.id)
-            return patch ? { ...entry, ...patch } : entry
-          }),
-        )
+        setEntries(result.map((entry) => patches.get(entry.id)?.(entry) ?? entry))
         setError("")
       }
     } catch (problem) {
@@ -40,13 +36,13 @@ function useEntries<T extends { id: string }>(
     }
   }, [context, read])
 
-  const patchEntry = useCallback((id: string, patch: Partial<T>) => {
+  const patchEntry = useCallback((id: string, patch: Partial<T> | EntryUpdate<T>) => {
+    const update = typeof patch === "function" ? patch : (entry: T) => ({ ...entry, ...patch })
     // Keep saves that finish while an earlier list read is still in progress.
     const patches = request.current
-    if (patches) patches.set(id, { ...patches.get(id), ...patch })
-    setEntries((current) =>
-      current?.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry)),
-    )
+    const previous = patches?.get(id)
+    patches?.set(id, previous ? (entry) => update(previous(entry)) : update)
+    setEntries((current) => current?.map((entry) => (entry.id === id ? update(entry) : entry)))
   }, [])
 
   useEffect(() => {
@@ -83,7 +79,9 @@ export function App({ context }: { context: Context }) {
   const [importing, setImporting] = useState(false)
   const wordBook = useEntries(context, readWordBook, page === "words")
   const wordSkills = useWordSkills(context, wordBook.patchEntry)
+  const wordPrintRecords = useWordPrintRecords(context, wordBook.refresh)
   const sentenceBook = useEntries(context, readSentences, page === "sentences")
+  const sentencePractice = useSentencePractice(context, sentenceBook.patchEntry)
   const current = page === "words" ? wordBook : sentenceBook
   const viewport = useRef<HTMLDivElement>(null)
   function navigate(next: Page) {
@@ -150,10 +148,19 @@ export function App({ context }: { context: Context }) {
           )}
           {page === "words" && wordBook.entries && (
             <>
+              {wordPrintRecords.error && (
+                <div className="eng-alert" role="alert">
+                  <span>{wordPrintRecords.error}</span>
+                  <Button variant="outline" size="sm" onClick={() => void wordPrintRecords.retry()}>
+                    重试计数
+                  </Button>
+                </div>
+              )}
               <Words
                 context={context}
                 words={wordBook.entries}
                 skills={wordSkills}
+                recordPrint={wordPrintRecords.record}
                 refresh={wordBook.refresh}
                 viewport={viewport}
                 home={home}
@@ -182,6 +189,7 @@ export function App({ context }: { context: Context }) {
             <SentenceBook
               context={context}
               sentences={sentenceBook.entries}
+              practice={sentencePractice}
               refresh={sentenceBook.refresh}
               home={home}
             />

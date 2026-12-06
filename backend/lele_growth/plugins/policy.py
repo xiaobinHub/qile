@@ -91,8 +91,9 @@ def eligibility_reason(context, *, require_enabled=True):
 def active_context(cur, plugin_id, child_id, require_enabled=True):
     context = load_context(cur, plugin_id, child_id)
     reason = eligibility_reason(context, require_enabled=require_enabled)
-    require(reason is None, 503 if reason in ('plugin_updating','plugin_failed') else 409,
-            '应用当前不可用，请刷新应用状态。', reason)
+    unavailable = reason in ('plugin_updating', 'plugin_failed')
+    require(reason is None, 503 if unavailable else 409,
+            '应用服务暂不可用，请稍后重试。' if unavailable else '应用当前不可用，请刷新应用状态。', reason)
     return context
 
 

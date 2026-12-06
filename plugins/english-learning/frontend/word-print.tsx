@@ -95,10 +95,12 @@ function PrintActions({
   documentText,
   download,
   context,
+  onPrintRequested,
 }: {
   documentText?: string
   download: Blob | null
   context: Context
+  onPrintRequested?: () => void
 }) {
   const pdfUrl = useObjectUrl(download)
 
@@ -110,6 +112,7 @@ function PrintActions({
         label="打印字帖"
         frameTitle="字帖打印文档"
         errorMessage="打印窗口未打开，请下载 PDF 后打印。"
+        onPrintRequested={onPrintRequested}
       />
       {pdfUrl ? (
         <a className="elw-button" href={pdfUrl} download="单词字帖.pdf">
@@ -253,11 +256,13 @@ export default function WordPrint({
   context,
   options,
   onOptionsChange,
+  onPrintRequested,
 }: {
   words: string[]
   context: Context
   options: SheetOptions
   onOptionsChange: (options: SheetOptions) => void
+  onPrintRequested: (words: string[]) => void
 }) {
   const fieldId = useId()
   const [text, setText] = useState(() => words.join("\n"))
@@ -360,6 +365,7 @@ export default function WordPrint({
           documentText={ready ? documentText : undefined}
           download={ready ? download : null}
           context={context}
+          onPrintRequested={ready ? () => onPrintRequested(draft.words) : undefined}
         />
       </aside>
     </div>

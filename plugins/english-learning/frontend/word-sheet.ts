@@ -7,11 +7,13 @@ type Label = { text: string; x: number; y: number; size: number; color: string; 
 export type SheetPage = { labels: Label[]; grid: string }
 const left = 36,
   right = A4.width - left,
-  top = 57,
-  rowHeight = 46,
-  rowsPerPage = 16
-const gap = 8.5,
-  typeSize = 16.4,
+  top = 57
+// Use the original worksheet tool's grid height, row pitch, and A4 row count.
+const gridHeight = 35.2,
+  rowHeight = 50,
+  rowsPerPage = 15
+const gap = gridHeight / 3,
+  typeSize = gap / 0.518, // The approximate lowercase x-height of Arial and Helvetica.
   copyGap = 16
 const n = (v: number) => Number(v.toFixed(3))
 const paperText = "#46515e"
@@ -192,7 +194,7 @@ export function sheetSvg(page: SheetPage, prefix = "sheet") {
         const scale = label.size / worksheetUnits
         return `<g fill="${color}" transform="translate(${x} ${y}) scale(${scale})"><title>${source}</title>${glyphs}</g>`
       }
-      return `<text x="${x}" y="${y}" font-size="${label.size}" fill="${color}">${source}</text>`
+      return `<text x="${x}" y="${y}" font-size="${n(label.size)}" fill="${color}">${source}</text>`
     })
     .join("")
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${A4.width} ${A4.height}" font-family="${printFamily}" font-kerning="none"><defs>${paths}</defs><rect width="100%" height="100%" fill="white"/><g fill="none" stroke="${xml(page.grid)}" stroke-width="0.55">${grid}</g>${text}</svg>`
