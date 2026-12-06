@@ -11,6 +11,15 @@ from .policy import row_dict
 MAX_RECORD_BYTES = 64 * 1024
 
 
+def purge_expired_library_quotes(cur, batch_size=200):
+    cur.execute("""DELETE FROM lele.plugin_private_records r USING (
+        SELECT ctid FROM lele.plugin_private_records
+        WHERE plugin_id='zhishudali' AND collection='checkout-quote' AND expires_at <= now()
+        ORDER BY expires_at LIMIT %s FOR UPDATE SKIP LOCKED
+    ) expired WHERE r.ctid=expired.ctid""", (batch_size,))
+    return cur.rowcount
+
+
 def namespace(value):
     require(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,511}', value) is not None,
             400, '私有记录标识不正确。', 'plugin_invalid_private_key')

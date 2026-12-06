@@ -32,6 +32,7 @@ from lele_growth.plugins.events import EventDispatcher
 from lele_growth.plugins.gateway import PluginGateway, ContextSigner
 from lele_growth.plugins.policy import active_context, assert_fences, rows_dict
 from lele_growth.plugins.private_bridge import PluginBridge
+from lele_growth.plugins.private_store import purge_expired_library_quotes
 from lele_growth.plugins.scheduler import PluginScheduler
 from lele_growth.plugins.supervisor import PluginSupervisor, plugin_root, private_directory, socket_root
 from lele_growth.plugins.dev_mode import DevRegistry, WorkerAdmissions, installed_release
@@ -66,8 +67,6 @@ class PluginRuntimeService:
         self.enabled = set()
 
     def call(self, context, action, payload, *, timeout=None, development=None):
-        require(action in ('handle_request', 'handle_job', 'cancel_job') and isinstance(context, dict) and isinstance(payload, dict), 400)
-        (self.transport_signer or self.gateway.signer).verify(context)
         def check(cur):
             current = active_context(cur, context.get('pluginId'), context.get('childId'))
             assert_fences(current, context)
@@ -79,18 +78,27 @@ class PluginRuntimeService:
             selected = min(10, maximum) if timeout is None else timeout
             require(type(selected) in (int, float) and 0 < selected <= maximum <= 300, 400, '任务超时预算不正确。')
             return selected
-        require(development is None or isinstance(development, dict), 400)
-        fence = development or {}
-        with self.development.admission(context['pluginId'], fence.get('sessionId'), fence.get('revision')) as session:
-            require(session is None or session.get('releaseId') == context.get('releaseId'), 409,
-                    '安装版本已改变，请停止开发会话。', 'plugin_dev_incompatible')
-            selected = self.service.transaction(check)
-            token = self.admitted_generation.set(session)
-            try:
-                return self.supervisor.call(context, action, payload, timeout=selected,
-                                            development=session if session and session['backend'] else None)
-            finally:
-                self.admitted_generation.reset(token)
+        admitted = False
+        try:
+            require(action in ('handle_request', 'handle_job', 'cancel_job') and isinstance(context, dict) and isinstance(payload, dict), 400)
+            (self.transport_signer or self.gateway.signer).verify(context)
+            require(development is None or isinstance(development, dict), 400)
+            fence = development or {}
+            with self.development.admission(context['pluginId'], fence.get('sessionId'), fence.get('revision')) as session:
+                require(session is None or session.get('releaseId') == context.get('releaseId'), 409,
+                        '安装版本已改变，请停止开发会话。', 'plugin_dev_incompatible')
+                selected = self.service.transaction(check)
+                token = self.admitted_generation.set(session)
+                admitted = True
+                try:
+                    return self.supervisor.call(context, action, payload, timeout=selected,
+                                                development=session if session and session['backend'] else None)
+                finally:
+                    self.admitted_generation.reset(token)
+        except ApiError as error:
+            if not admitted:
+                error.dispatch_state = 'not_dispatched'
+            raise
 
     @contextmanager
     def worker_admission(self, context, development):
@@ -233,11 +241,15 @@ class PluginRuntimeService:
             return None
 
     def _loop(self):
+        next_quote_cleanup = 0
         while not self.stopped.is_set():
             self._stage('lease-recovery', self.scheduler.reap)
             self._stage('scheduling', self.scheduler.schedule_due)
             self._stage('events', self.events.dispatch)
             self._stage('reconcile', self.reconcile)
+            if time.monotonic() >= next_quote_cleanup:
+                self._stage('expired-library-quotes', lambda: self.service.transaction(purge_expired_library_quotes))
+                next_quote_cleanup = time.monotonic() + 60
             for plugin_id in {key[0] for key in self.enabled}:
                 try:
                     development = self.development.read(plugin_id)
@@ -319,7 +331,10 @@ def create_app(config_path, root=None):
 
     @app.exception_handler(ApiError)
     async def api_error(request, error):
-        return JSONResponse({'error': error.error, 'kind': error.kind}, status_code=error.status)
+        response = {'error': error.error, 'kind': error.kind}
+        if error.dispatch_state:
+            response['dispatchState'] = error.dispatch_state
+        return JSONResponse(response, status_code=error.status)
 
     @app.post('/{operation}')
     async def operate(operation: str, request: Request):

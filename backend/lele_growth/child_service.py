@@ -36,8 +36,9 @@ from lele_growth.child_avatars import AVATAR_IDS, DEFAULT_AVATAR, CHILD_GENDER_A
 USER_COLUMNS = 'id,login_name,nickname,role,status,must_change_password,password_hash'
 
 class ApiError(Exception):
-    def __init__(self, status, error, kind=None):
+    def __init__(self, status, error, kind=None, *, dispatch_state=None):
         self.status, self.error, self.kind = status, error, kind
+        self.dispatch_state = dispatch_state
         super().__init__(error)
 
 

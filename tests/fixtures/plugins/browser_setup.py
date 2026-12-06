@@ -54,17 +54,13 @@ asset_root=folder/'runtime'
 assert asset_root.parent==root/'data/testing/plugins-browser' and not asset_root.is_symlink()
 if asset_root.exists(): shutil.rmtree(asset_root)
 for plugin_id,name in [('growth-notes','成长随记'),('reminder-demo','提醒执行示例')]:
-    build=root/'output/plugin-releases'/plugin_id/'1.0.0/build'
-    target=asset_root/plugin_id/'releases/1.0.0'
-    if target.exists():shutil.rmtree(target)
-    target.parent.mkdir(parents=True,exist_ok=True)
     from lele_growth.plugins.deployment import inspect_package, prepare_release
     # Build/package this checkout explicitly; never prefer an old archive by name.
     sys.path.insert(0,str(root))
     from scripts.package_plugin import package_plugin
     package=package_plugin(root,plugin_id,allow_dirty=True)
     import hashlib
-    prepare_release(inspect_package(package),asset_root)
+    target=prepare_release(inspect_package(package),asset_root)
     manifest=json.loads((target/'plugin.json').read_text())
     schema=json.loads((target/manifest['configSchema']).read_text())
     def register(cur):

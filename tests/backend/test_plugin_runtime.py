@@ -17,13 +17,14 @@ import tempfile
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 from psycopg.types.json import Jsonb
 from lele_growth.child_service import ApiError, ChildService, initialize, digest, load_config
 from lele_growth.plugins.catalog import register_release
 from lele_growth.plugins.gateway import ContextSigner, PluginGateway
 from lele_growth.plugins.policy import active_context, row_dict
-from lele_growth.plugins.supervisor import PluginSupervisor
+from lele_growth.plugins.supervisor import PluginSupervisor, unix_request
 from lele_growth.plugins.deployment import inspect_package, prepare_release
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -107,7 +108,22 @@ class ContextTests(unittest.TestCase):
         class NoDatabase:
             def transaction(self, *args): raise AssertionError('unrelated path accessed plugin DB')
         gateway = PluginGateway(NoDatabase())
-        self.assertIs(gateway.route('POST', 'auth/login', {}, None, None, None, 'parent', None), NotImplemented)
+        self.assertIs(gateway.route('POST', 'auth/login', {}, None, None, None, 'parent'), NotImplemented)
+
+    def test_dispatch_marker_is_only_forwarded_from_the_control_service(self):
+        message = {'kind': 'plugin_updating', 'error': '应用更新中。', 'dispatchState': 'not_dispatched'}
+        with patch('lele_growth.plugins.supervisor.UnixConnection') as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 503
+            response.read.return_value = json.dumps(message).encode()
+            with self.assertRaises(ApiError) as before:
+                unix_request('control.sock', '/call', {}, credential='fixture')
+            self.assertEqual(before.exception.kind, 'plugin_updating')
+            self.assertEqual(before.exception.dispatch_state, 'not_dispatched')
+            with self.assertRaises(ApiError) as uncertain:
+                unix_request('worker.sock', '/handle_request', {})
+            self.assertEqual(uncertain.exception.kind, 'plugin_worker_failed')
+            self.assertIsNone(uncertain.exception.dispatch_state)
 
 
 class WorkerTests(unittest.TestCase):
@@ -258,7 +274,7 @@ class DatabaseFixture(unittest.TestCase):
     def route(self, method, endpoint, body=None, **changes):
         return self.gateway.route(method, f'children/{self.child_id}/plugins/{self.plugin_id}/runtime/{endpoint}', body or {},
                                   changes.get('token', self.token), changes.get('csrf', self.csrf),
-                                  changes.get('origin', self.service.config['parent_origin']), changes.get('surface', 'parent'), changes.get('release_id', self.release_id))
+                                  changes.get('origin', self.service.config['parent_origin']), changes.get('surface', 'parent'))
 
 
 class GatewayDatabaseTests(DatabaseFixture):
@@ -269,7 +285,7 @@ class GatewayDatabaseTests(DatabaseFixture):
         records = self.route('GET', 'records/notes')['records']
         self.assertIsInstance(records, list)
         self.assertEqual(len(records), 1); self.assertEqual(records[0]['revision'], 1)
-        for changes in ({'token': None}, {'csrf': 'wrong'}, {'origin': 'https://untrusted.test'}, {'surface': 'admin'}, {'release_id': 'old'}):
+        for changes in ({'token': None}, {'csrf': 'wrong'}, {'origin': 'https://untrusted.test'}, {'surface': 'admin'}):
             with self.subTest(changes=changes), self.assertRaises(ApiError): self.route('PUT', 'records/notes/note1', body, **changes)
         self.sql('UPDATE lele.child_plugins SET enabled=false,generation=generation+1 WHERE plugin_id=%s', (self.plugin_id,))
         with self.assertRaises(ApiError): self.route('GET', 'records/notes')
