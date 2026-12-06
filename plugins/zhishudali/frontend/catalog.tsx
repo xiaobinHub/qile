@@ -65,10 +65,10 @@ const searchFields: { value: SearchField; label: string }[] = [
   { value: "isbn", label: "ISBN" },
 ]
 
-function editionBadges(editions: Book[] | undefined, libraries?: Library[]) {
-  if (!editions?.length) return <span className="zsd-book-meta">查看馆藏</span>
+function editionAvailability(editions: Book[] | undefined, libraries?: Library[]) {
+  if (!editions?.length) return <span>查看馆藏</span>
   return editions.map((edition) => (
-    <span className="zsd-book-meta" key={edition.libCode}>
+    <span key={edition.libCode} data-available={(edition.canLoanCount ?? 0) > 0}>
       {libraries ? `${libraryName(libraries, edition.libCode, edition.place)} · ` : ""}
       {stockLabel(edition.canLoanCount)}
     </span>
@@ -142,7 +142,7 @@ export function BookCard({
         <strong className="zsd-book-title">{book.title || "书名未提供"}</strong>
         {book.author && <span className="zsd-book-meta">{book.author}</span>}
         {publication && <span className="zsd-book-meta">{publication}</span>}
-        {editionBadges(editions, libraries)}
+        <span className="zsd-book-stock zsd-muted">{editionAvailability(editions, libraries)}</span>
       </span>
     </Button>
   )

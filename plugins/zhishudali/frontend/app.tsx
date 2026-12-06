@@ -245,7 +245,7 @@ function AppScope({ context }: { context: PluginContext }) {
           <>
             <Tabs className="zsd-app" value={page} onValueChange={(next) => setPage(next as Page)}>
               <div className="zsd-nav">
-                <TabsList variant="line" className="zsd-main-tabs" aria-label="知书达理">
+                <TabsList variant="line" className="zsd-main-tabs" aria-label="知书达里">
                   {tabs.map(({ id, label, icon: Icon }) => (
                     <TabsTrigger key={id} value={id}>
                       <Icon data-icon="inline-start" />

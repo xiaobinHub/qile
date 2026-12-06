@@ -28,7 +28,7 @@ def configure(service, child_id, binding, *, apply=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='为知书达理登记已核实的读者与微信绑定。')
+    parser = argparse.ArgumentParser(description='为知书达里登记已核实的读者与微信绑定。')
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--child-id', required=True)
     parser.add_argument('--binding-file', required=True, type=Path)

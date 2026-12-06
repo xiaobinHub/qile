@@ -230,43 +230,47 @@ export function OrdersPane({
   return (
     <div className="zsd-pane">
       <div className="zsd-orders-toolbar">
-        <h2>我的订单</h2>
-        <ToggleGroup
-          className="zsd-order-types"
-          type="single"
-          variant="outline"
-          spacing={0}
-          aria-label="订单类型"
-          value={type}
-          onValueChange={(value) => {
-            if (value === "1" || value === "2") filter(value, status)
-          }}
-        >
-          <ToggleGroupItem value="1">借阅单</ToggleGroupItem>
-          <ToggleGroupItem value="2">还回单</ToggleGroupItem>
-        </ToggleGroup>
-        <ToggleGroup
-          className="zsd-order-statuses"
-          type="single"
-          spacing={1}
-          aria-label="订单状态"
-          value={status}
-          onValueChange={(value) => {
-            const nextStatus = statusOptions.find((option) => option === value)
-            if (nextStatus) filter(type, nextStatus)
-          }}
-        >
-          {statusOptions.map((code) => (
-            <ToggleGroupItem key={code} value={code}>
-              {statuses[code]}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
-        {pages.pagination && (
-          <p className="zsd-muted zsd-order-count" role="status">
-            共 {pages.pagination.total} 笔订单
-          </p>
-        )}
+        <div className="zsd-spread">
+          <h2>我的订单</h2>
+          {pages.pagination && (
+            <p className="zsd-muted zsd-order-count" role="status">
+              共 {pages.pagination.total} 笔订单
+            </p>
+          )}
+        </div>
+        <div className="zsd-wrap zsd-order-filters">
+          <ToggleGroup
+            className="zsd-order-types"
+            type="single"
+            variant="outline"
+            spacing={0}
+            aria-label="订单类型"
+            value={type}
+            onValueChange={(value) => {
+              if (value === "1" || value === "2") filter(value, status)
+            }}
+          >
+            <ToggleGroupItem value="1">借阅单</ToggleGroupItem>
+            <ToggleGroupItem value="2">还回单</ToggleGroupItem>
+          </ToggleGroup>
+          <ToggleGroup
+            className="zsd-order-statuses"
+            type="single"
+            spacing={1}
+            aria-label="订单状态"
+            value={status}
+            onValueChange={(value) => {
+              const nextStatus = statusOptions.find((option) => option === value)
+              if (nextStatus) filter(type, nextStatus)
+            }}
+          >
+            {statusOptions.map((code) => (
+              <ToggleGroupItem key={code} value={code}>
+                {statuses[code]}
+              </ToggleGroupItem>
+            ))}
+          </ToggleGroup>
+        </div>
       </div>
       <div className="zsd-scroll zsd-personal-content" ref={ref} onScroll={onScroll}>
         <ReceiptList api={api} active={active} receipts={receipts} />

@@ -1,4 +1,4 @@
-"""Foshan Library worker for the 知书达理 page plugin."""
+"""Foshan Library worker for the 知书达里 page plugin."""
 
 import logging
 import re

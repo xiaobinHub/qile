@@ -92,8 +92,9 @@ const records = [
 ]
 const findRecords = [
   { ...book, place: "佛山市图书馆主馆网络借阅书库·超长名称验收样例".repeat(2) },
-  { ...records[1], cover: "" },
-  ...records.slice(2),
+  { ...records[1], cover: "", author: "", canLoanCount: 0 },
+  { ...records[2], title: "佛山陶艺：从石湾窑到岭南生活的工艺、材料与百年传承", canLoanCount: null },
+  ...records.slice(3),
   ...Array.from({ length: 18 }, (_, index) => ({
     ...book,
     recordId: String(200 + index),
@@ -567,6 +568,14 @@ async function verifyFindLayout(page) {
       pane.querySelector('[role="radio"][aria-checked="false"]'),
     )
     const searchStyle = getComputedStyle(pane.querySelector('button[type="submit"]'))
+    const grid = pane.querySelector(".zsd-book-grid")
+    const cards = [...grid.querySelectorAll(".zsd-book-card")].slice(0, 4)
+    const cardAlignment = cards.map((card) => {
+      const rect = card.getBoundingClientRect()
+      const title = card.querySelector(".zsd-book-title").getBoundingClientRect()
+      const stock = card.querySelector(".zsd-book-stock").getBoundingClientRect()
+      return { titleInset: title.top - rect.top, stockInset: rect.bottom - stock.bottom }
+    })
     return {
       headerBadges: panel.querySelectorAll('.zsd-nav [data-slot="badge"]').length,
       categoryLabels: pane.querySelectorAll(".zsd-category-name").length,
@@ -580,7 +589,9 @@ async function verifyFindLayout(page) {
       inactiveSortColor: inactiveSortStyle.backgroundColor,
       primaryColor: searchStyle.backgroundColor,
       controlsInOrder: input.right <= search.left && search.right <= sort.left,
-      stock: pane.querySelector(".zsd-book-card .zsd-book-info > .zsd-book-meta:last-child").textContent.trim(),
+      stock: cards[0].querySelector(".zsd-book-stock").textContent.trim(),
+      cardAlignment,
+      cardRowGap: getComputedStyle(grid).rowGap,
       coverWidth: cover.getBoundingClientRect().width,
       coverHeight: cover.getBoundingClientRect().height,
       coverBorders: ["Top", "Right", "Bottom", "Left"].map((side) =>
@@ -603,6 +614,16 @@ async function verifyFindLayout(page) {
   assert.equal(layout.selectedSortColor, layout.primaryColor)
   assert.notEqual(layout.selectedSortColor, layout.inactiveSortColor)
   assert.equal(layout.stock, "可借 3 册")
+  assert.equal(layout.cardRowGap, "12px")
+  const [firstCard] = layout.cardAlignment
+  assert.ok(
+    layout.cardAlignment.every(({ titleInset, stockInset }) =>
+      Math.abs(titleInset - firstCard.titleInset) <= 1 &&
+      Math.abs(stockInset - firstCard.stockInset) <= 1 &&
+      Math.abs(titleInset - stockInset) <= 1,
+    ),
+    JSON.stringify(layout.cardAlignment),
+  )
   assert.deepEqual([layout.coverWidth, layout.coverHeight], [84, 126])
   assert.deepEqual(layout.coverBorders, [0, 0, 0, 0])
   assert.equal(layout.overflowX, "hidden")
@@ -903,7 +924,7 @@ async function run() {
   checks.push("PC search uses cart-style rows with stock in plain text and reset before submit")
   checks.push("PC favorites show a row skeleton and preserve other books through failed and successful removal")
   checks.push("PC checkout skeleton, retry, shared book metadata and address picker")
-  checks.push("PC orders have a compact toolbar, two-book previews, filter-specific results and retry")
+  checks.push("PC orders show filters below the heading, two-book previews, filter-specific results and retry")
 
   const recovery = await desktop.newPage({ viewport: { width: 1440, height: 900 } })
   recovery.on("pageerror", (error) => failures.push(error.message))
@@ -1008,7 +1029,7 @@ async function run() {
   await ipad.getByRole("button", { name: "返回借书车", exact: true }).tap()
   await ipad.getByRole("button", { name: "我的订单", exact: true }).tap()
   await verifyOrders(ipad, { portrait: true })
-  checks.push("iPad WebKit orders wrap the filters and return from logistics to the expanded order")
+  checks.push("iPad WebKit orders show filters below the heading and return from logistics to the expanded order")
   await ipad.getByRole("button", { name: "图书馆账号", exact: true }).tap()
   const account = ipad.getByRole("dialog", { name: "图书馆账号" })
   await account.getByText("已连接", { exact: true }).waitFor()
@@ -1183,13 +1204,36 @@ async function verifyOrders(page, { portrait = false } = {}) {
   assert.equal(await first.getByText("¥0.00", { exact: true }).count(), 1)
   assert.equal(await cards.nth(1).getByRole("button", { name: "查看物流", exact: true }).count(), 0)
   assert.ok(await cards.nth(1).getByText("运单号 JD-TEST-52", { exact: true }).isVisible())
-  const layout = await toolbar.evaluate((element) => {
-    const types = element.querySelector(".zsd-order-types").getBoundingClientRect()
-    const statuses = element.querySelector(".zsd-order-statuses").getBoundingClientRect()
-    return { stacked: statuses.top >= types.bottom, overflow: element.scrollWidth > element.clientWidth + 1 }
+  const toolbarLayout = () =>
+    toolbar.evaluate((element) => {
+      const title = element.querySelector("h2").getBoundingClientRect()
+      const count = element.querySelector(".zsd-order-count").getBoundingClientRect()
+      const types = element.querySelector(".zsd-order-types").getBoundingClientRect()
+      const statuses = element.querySelector(".zsd-order-statuses").getBoundingClientRect()
+      return {
+        countBesideTitle: count.left >= title.right && count.top < title.bottom,
+        filtersBelowTitle: Math.min(types.top, statuses.top) >= title.bottom,
+        filtersShareRow: statuses.top < types.bottom,
+        overflow: element.scrollWidth > element.clientWidth + 1,
+      }
+    })
+  assert.deepEqual(await toolbarLayout(), {
+    countBesideTitle: true,
+    filtersBelowTitle: true,
+    filtersShareRow: true,
+    overflow: false,
   })
-  assert.equal(layout.stacked, portrait)
-  assert.equal(layout.overflow, false)
+  if (!portrait) {
+    const viewport = page.viewportSize()
+    await page.setViewportSize({ width: 390, height: 844 })
+    try {
+      const narrowLayout = await toolbarLayout()
+      assert.equal(narrowLayout.filtersBelowTitle, true)
+      assert.equal(narrowLayout.overflow, false)
+    } finally {
+      await page.setViewportSize(viewport)
+    }
+  }
   const cover = await books.first().locator(".zsd-cart-cover").boundingBox()
   assert.ok(cover && cover.width === 56 && cover.height === 84)
   const scrollport = page.locator(".zsd-personal-content").filter({ has: page.locator("article.zsd-order") })
