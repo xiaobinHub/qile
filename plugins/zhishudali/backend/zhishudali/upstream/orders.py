@@ -4,7 +4,7 @@ import re
 
 from .catalog import fields, page_query, paginated_rows
 from .errors import invalid, malformed
-from .values import LIBRARY_CODE, ORDER_ID, READER_ID, UNSAFE_TEXT, WAYBILL, display, identifier, safe_cover
+from .values import LIBRARY_CODE, ORDER_ID, READER_ID, RECORD_ID, UNSAFE_TEXT, WAYBILL, display, identifier, safe_cover
 
 
 def history_query(body):
@@ -39,7 +39,7 @@ def _order_books(rows, order_id, cover_hosts):
         id_ = identifier(row.get("orderdetailsrecno"), ORDER_ID) if isinstance(row, dict) else None
         if not id_ or id_ in seen or identifier(row.get("orderrecno"), ORDER_ID) != order_id:
             raise _history_error()
-        record_id = identifier(row.get("bibrecno"), ORDER_ID)
+        record_id = identifier(row.get("bibrecno"), RECORD_ID)
         if record_id is None:
             raise _history_error()
         seen.add(id_)

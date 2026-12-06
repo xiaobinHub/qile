@@ -12,7 +12,7 @@ from lele_plugin_sdk.bridge import BridgeError
 
 from .journal import digest, operation_id
 from .upstream import LibraryError, cart_entries, map_addresses, map_cart, map_coupons
-from .upstream.values import COVER_HOSTS, valid_volume
+from .upstream.values import COVER_HOSTS, RECORD_ID, valid_volume
 
 ORDER_REJECTIONS = {'UPSTREAM_REJECTED', 'AUTH_EXPIRED', 'UPSTREAM_ACCESS_DENIED', 'UPSTREAM_RATE_LIMIT', 'QUERY_BUSY'}
 IDENTIFIER = re.compile(r'[1-9]\d{0,11}')
@@ -38,7 +38,7 @@ def _check_input(value):
         raise LibraryError('VALIDATION_ERROR', '每次可选 1 至 20 册图书。')
     for item in items:
         if (not isinstance(item, dict) or set(item) != {'recordId', 'libraryCode', 'volume'}
-                or not _is(item.get('recordId'), IDENTIFIER) or not _is(item.get('libraryCode'), LIBRARY) or not valid_volume(item.get('volume'))):
+                or not _is(item.get('recordId'), RECORD_ID) or not _is(item.get('libraryCode'), LIBRARY) or not valid_volume(item.get('volume'))):
             raise LibraryError('VALIDATION_ERROR', '所选图书或册次格式不正确。')
     if len({(item['recordId'], item['volume']) for item in items}) != len(items):
         raise LibraryError('ORDER_SELECTION_INVALID', '同一图书册次只能选一次。')
@@ -147,14 +147,30 @@ def _keys(selected):
                                                 'volume:' + digest([row['key'][0], row['key'][2]]))]
 
 
+def _intent(selected, address, groups):
+    delivery = [address[field] for field in ('id', 'name', 'phone', 'province', 'city', 'area', 'town', 'detail')]
+    books = sorted([*row['key'], row['deleteId']] for row in selected)
+    coupons = sorted([group['libraryCode'], group['coupon']['id'], group['amount']] for group in groups)
+    return digest([books, delivery, coupons])
+
+
+def _conflict_message(keys, selected, titles=None):
+    conflicts = set(keys)
+    books = []
+    for row in selected:
+        if conflicts.intersection(_keys([row])):
+            record, _, volume = row['key']
+            title = (titles or {}).get(tuple(row['key']))
+            books.append(f'《{title}》({volume})' if title else f'{record} ({volume})')
+    return '以下图书已有借阅提交记录：' + '、'.join(books) + '。请返回借书车选择其余图书，再核对订单。'
+
+
 def _receipt(operation):
     state = operation['state']
     result = operation.get('result') or {}
     if state in ('prepared', 'dispatching'):
         elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(operation['updatedAt'])
-        if state == 'prepared' and elapsed > timedelta(seconds=60):
-            status, message = 'rejected', '本次确认没有发出，请重新核对订单。'
-        elif state == 'dispatching' and elapsed > timedelta(seconds=45):
+        if state == 'dispatching' and elapsed > timedelta(seconds=45):
             status, message = 'uncertain', '提交结果待核对，请在官方小程序查看订单。'
         else:
             status, message = 'processing', '正在确认本次提交，请稍候。'
@@ -162,8 +178,10 @@ def _receipt(operation):
         status = {'succeeded': 'submitted', 'needs_repair': 'submitted', 'failed': 'rejected',
                   'cancelled': 'rejected'}.get(state, 'uncertain')
         message = result.get('message', '提交结果待核对，请在官方小程序查看订单。')
+        if result.get('conflictKeys'):
+            message = _conflict_message(result['conflictKeys'], operation['baseline']['items'])
     count = result.get('count', len((operation.get('baseline') or {}).get('items', [])))
-    return {'id': operation['operationId'], 'status': status, 'cleanup': 'done' if state == 'succeeded' else 'pending',
+    return {'id': operation['operationId'], 'status': status, 'cleanup': 'done' if state in ('succeeded', 'failed', 'cancelled') else 'pending',
             'count': count, 'amount': 0, 'message': message}
 
 
@@ -176,9 +194,9 @@ class Checkout:
     def _live(self):
         return _snapshot(self.client, self.token, self.reader)
 
-    def _owned(self, identifier, *, optional=False):
-        operation = self.journal.get(identifier, optional=optional)
-        if operation and operation['kind'] != 'library-order':
+    def _owned(self, identifier):
+        operation = self.journal.get(identifier)
+        if operation['kind'] != 'library-order':
             raise LibraryError('ORDER_NOT_FOUND', '找不到本次借阅回执。')
         return operation
 
@@ -189,20 +207,40 @@ class Checkout:
     def prepare(self, body):
         _check_input(body)
         address, groups, payload, selected = _assemble(body, self._live())
-        previous = self.journal.call('operation.find-order', {'resourceKeys': _keys(selected)}).get('operation')
-        if previous:
-            return {'receipt': _receipt(previous)}
-        identifier = str(uuid.uuid4())
+        keys = _keys(selected)
+        intent = _intent(selected, address, groups)
+        match = self.journal.call('operation.find-order', {'resourceKeys': keys, 'intentDigest': intent})
+        titles = {(item['book']['recordId'], group['libraryCode'], item['volume']): item['book']['title']
+                  for group in groups for item in group['items']}
+        if match.get('conflictKeys'):
+            raise LibraryError('ORDER_SELECTION_CONFLICT', _conflict_message(match['conflictKeys'], selected, titles))
+        if match.get('operation'):
+            return {'receipt': _receipt(match['operation'])}
+        # Legacy UUIDv4 quotes could return a different receipt without recording
+        # its ID. New confirmations remain distinguishable after snapshot expiry.
+        identifier = str(uuid.uuid5(uuid.NAMESPACE_URL, 'zhishudali/checkout/' + uuid.uuid4().hex))
         expiry = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
         self.journal.call('private.put', {'collection': 'checkout-quote', 'recordId': identifier, 'expectedRevision': 0,
                                          'expiresAt': expiry, 'payload': {'input': body, 'digest': digest([payload, selected]),
-                                                                          'items': selected,
+                                                                          'items': selected, 'intentDigest': intent, 'resourceKeys': keys,
                                                                           'bindingRevision': self.session['bindingRevision']}})
         return {'quote': {'id': identifier, 'expiresAt': expiry, 'address': address, 'groups': groups,
                           'count': len(selected), 'amount': 0}}
 
-    def status(self, identifier):
-        return _receipt(self._owned(identifier))
+    def status(self, identifier, *, before_submit=False):
+        identifier = operation_id(identifier)
+        result = self.journal.call('operation.order-status', {'operationId': identifier})
+        if result['operation']:
+            return _receipt(result['operation'])
+        if result.get('legacyUncertain'):
+            return {'id': identifier, 'count': result['count'], 'amount': 0, 'status': 'uncertain', 'cleanup': 'pending',
+                    'message': '旧版确认可能关联已有借阅订单，请核对原回执或馆方订单记录。'}
+        waiting = result['quoteExpiresAt'] is not None
+        if waiting and before_submit:
+            return None
+        return {'id': identifier, 'count': result['count'], 'amount': 0,
+                'status': 'processing' if waiting else 'rejected', 'cleanup': 'pending' if waiting else 'done',
+                'message': '尚未收到本次提交，正在核对。' if waiting else '本次借阅未提交，可返回借书车重新确认。'}
 
     def receipts(self):
         return {'items': [_receipt(row) for row in self.journal.call('operation.list', {})['operations']]}
@@ -213,23 +251,19 @@ class Checkout:
 
     def submit(self, identifier):
         identifier = operation_id(identifier)
-        existing = self._owned(identifier, optional=True)
-        if existing:
-            return _receipt(existing)
         record = self.journal.call('private.get', {'collection': 'checkout-quote', 'recordId': identifier})['record']
-        if not record or record['payload']['bindingRevision'] != self.session['bindingRevision']:
-            raise LibraryError('ORDER_QUOTE_EXPIRED', '确认信息已过期，请重新核对订单。')
+        if not record:
+            # Another request can be admitted before the snapshot expires.
+            return self.status(identifier)
+        if record['payload']['bindingRevision'] != self.session['bindingRevision']:
+            raise LibraryError('BINDING_CHANGED', '图书馆账号已改变，请重新确认操作。')
         quote = record['payload']
         keys = _keys(quote['items'])
-        try:
-            admitted = self.journal.begin(identifier, 'library-order', {'digest': quote['digest']}, keys,
-                                          baseline={'items': quote['items']})
-        except BridgeError as error:
-            if error.code == 'ORDER_ALREADY_RECORDED':
-                previous = self.journal.call('operation.find-order', {'resourceKeys': keys}).get('operation')
-                if previous:
-                    return _receipt(previous)
-            raise
+        admitted = self.journal.begin(identifier, 'library-order', {'digest': quote['digest']}, keys,
+                                      baseline={'items': quote['items']})
+        if rejection := admitted.get('rejection'):
+            message = _conflict_message(rejection['conflictKeys'], quote['items']) if rejection.get('conflictKeys') else rejection['message']
+            raise LibraryError(rejection['code'], message)
         operation = admitted['operation']
         if not admitted['mayExecute']:
             return _receipt(operation)

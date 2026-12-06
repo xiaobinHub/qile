@@ -73,7 +73,7 @@ function LibraryWorkspace({
 
   return (
     <>
-      {page !== "my" && operations.pending && (
+      {page !== "my" && (operations.pending.length > 0 || operations.lookups.length > 0) && (
         <div className="zsd-operation">
           <OperationNotice operations={operations} />
         </div>

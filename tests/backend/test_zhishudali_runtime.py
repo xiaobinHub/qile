@@ -11,20 +11,23 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from psycopg.types.json import Jsonb
 
 from deploy.zhishudali_binding import configure as configure_binding
 from deploy.zhishudali_receipts import _digest as legacy_digest, import_receipts
+from deploy.plugin_runtime import PluginRuntimeService
 from lele_growth.child_service import ApiError
-from lele_growth.plugins import library_sessions
+from lele_growth.plugins import library_orders, library_sessions
 from lele_growth.plugins.catalog import register_release
 from lele_growth.plugins.credential_vault import CredentialVault
 from lele_growth.plugins.policy import active_context
 from lele_growth.plugins.private_bridge import PluginBridge
+from lele_growth.plugins.private_store import purge_expired_library_quotes
 from tests.backend.test_plugin_runtime import DatabaseFixture
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -154,9 +157,9 @@ class LibraryRuntimeTests(DatabaseFixture):
                                     {'recordId': '102', 'libraryCode': LIB_B, 'volume': '套装:第一册'}],
                           'addressId': '11', 'coupons': [{'libraryCode': LIB_A, 'couponId': '31'}, {'libraryCode': LIB_B, 'couponId': '32'}]}
 
-    def call(self, action, payload):
+    def call(self, action, payload, *, context=None):
         try:
-            return self.bridge.handle(self.context_data, action, payload)['data']
+            return self.bridge.handle(context or self.context_data, action, payload)['data']
         except ApiError as error:
             raise BridgeError(error.kind, error.error) from None
 
@@ -172,6 +175,27 @@ class LibraryRuntimeTests(DatabaseFixture):
         challenge = self.request('auth/captcha', revision)
         request = revision | {'challengeId': challenge['challengeId'], 'username': self.client.card, 'password': 'test-password', 'code': 'ABCDE'}
         return request, self.request('auth/login', request)
+
+    def cart_row(self, item):
+        row, = [entry for entry in self.request('member/cart')['items']
+                if (entry['book']['recordId'], entry['book']['libCode'], entry['volume'])
+                == (item['recordId'], item['libraryCode'], item['volume'])]
+        return {**item, 'rowRef': row['rowRef']}
+
+    def sibling_context(self):
+        sibling = str(uuid.uuid4())
+
+        def configure(cur):
+            cur.execute("INSERT INTO lele.children(id,name,owner_id) VALUES (%s,'另一个测试儿童',%s)", (sibling, self.user_id))
+            cur.execute('INSERT INTO lele.memberships(child_id,user_id,membership_version) VALUES(%s,%s,%s)',
+                        (sibling, self.user_id, str(uuid.uuid4())))
+            cur.execute('INSERT INTO lele.child_plugins(child_id,plugin_id,installed,enabled) VALUES(%s,%s,true,true)',
+                        (sibling, self.plugin_id))
+            current = active_context(cur, self.plugin_id, sibling)
+            library_sessions.configure(cur, current, self.client.binding)
+            return current
+
+        return self.service.transaction(configure)
 
     def test_old_member_id_is_closed_atomically_and_never_applied_to_another_book(self):
         self.login()
@@ -196,7 +220,7 @@ class LibraryRuntimeTests(DatabaseFixture):
         self.assertEqual(forbidden.exception.code, 'RESOURCE_FORBIDDEN')
 
         fresh = str(uuid.uuid4())
-        self.request('member/cart/remove', {**target, 'operationId': fresh})
+        self.request('member/cart/remove', {**self.cart_row(target), 'operationId': fresh})
         self.assertEqual(self.request(f'member/operations/{fresh}')['state'], 'succeeded')
         self.assertEqual(self.request('member/operations/close-if-unstarted', {**close, 'operationId': fresh})['state'], 'succeeded')
         self.assertEqual(self.client.removals, [[701]])
@@ -234,12 +258,13 @@ class LibraryRuntimeTests(DatabaseFixture):
         self.login()
         identifier = str(uuid.uuid4())
         path = 'member/cart/remove'
+        target = self.cart_row(self.selection['items'][0])
         start = threading.Barrier(2)
 
         def delete():
             start.wait(timeout=5)
             try:
-                self.request(path, {**self.selection['items'][0], 'operationId': identifier})
+                self.request(path, {**target, 'operationId': identifier})
                 return 'succeeded'
             except LibraryError as error:
                 self.assertEqual(error.code, 'OPERATION_CANCELLED')
@@ -391,6 +416,146 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
         self.assertEqual(caught.exception.code, 'ORDER_CHANGED')
         self.assertEqual(self.client.orders, [])
 
+    def test_member_readback_releases_only_its_original_cart_membership(self):
+        self.login()
+        a, b = self.selection['items']
+        quotes = [self.request('checkout/prepare', self.selection | {'items': [item], 'coupons': [coupon]})['quote']['id']
+                  for item, coupon in zip((a, b), self.selection['coupons'])]
+        operation_id = str(uuid.uuid4())
+        shown = self.cart_row(a)
+        original_cart = self.client.cart
+
+        def fail_read_after_removal(token, reader_id):
+            if self.client.removals:
+                raise LibraryError('UPSTREAM_NETWORK', '模拟借书车回读失败。')
+            return original_cart(token, reader_id)
+
+        with patch.object(self.client, 'cart', side_effect=fail_read_after_removal):
+            with self.assertRaises(LibraryError) as lost:
+                self.request('member/cart/remove', shown | {'operationId': operation_id})
+        self.assertEqual(lost.exception.code, 'ACTION_UNCONFIRMED')
+        self.client.cart_memberships[0]['list'].append(membership(101, 901))
+        # A new tab with empty sessionStorage still obeys the durable per-target fence.
+        discover = 'member/operations/conflicts'
+        self.assertEqual(self.request(discover, {'cart': [b]})['items'], [])
+        with patch.dict(self.context_data, self.sibling_context()):
+            self.login()
+            self.assertEqual(self.request(discover, {'cart': [a]})['items'], [])
+            with self.assertRaises(BridgeError) as forbidden:
+                self.request('member/operations/' + operation_id)
+            self.assertEqual(forbidden.exception.code, 'RESOURCE_FORBIDDEN')
+        found = self.request(discover, {'cart': [a], 'addresses': [{'id': '11'}]})['items']
+        self.assertEqual([row['operationId'] for row in found], [operation_id])
+        self.assertEqual([{key: item[key] for key in a} for item in found[0]['pendingTargets']], [a])
+        with self.assertRaises(LibraryError) as blocked:
+            self.request('checkout/submit', {'id': quotes[0]})
+        self.assertEqual(blocked.exception.code, 'MEMBER_TARGET_PENDING')
+        self.assertTrue(self.request('member/favorites/remove', {'recordId': a['recordId'], 'operationId': str(uuid.uuid4())})['ok'])
+        self.assertEqual(self.request('checkout/submit', {'id': quotes[1]})['status'], 'submitted')
+        self.assertEqual(self.request('member/operations/' + operation_id)['state'], 'succeeded')
+        self.assertEqual(self.request('member/operations/' + operation_id)['state'], 'succeeded')
+        self.assertEqual(self.request(discover, {'cart': [a]})['items'], [])
+        self.assertEqual([row['deleteId'] for row in self.client.cart_memberships[0]['list']], [703, 901])
+        self.assertEqual(self.client.removals, [[701], [702]])
+
+    def test_member_lookup_waits_for_the_original_execution_lease_to_end(self):
+        self.login()
+        identifier = str(uuid.uuid4())
+        first, second = [self.cart_row(item) for item in self.selection['items']]
+        update = Journal.update
+
+        def lose_finish(journal, operation, action, **fields):
+            if action == 'operation.finish':
+                raise OSError('simulate a lost journal finish')
+            return update(journal, operation, action, **fields)
+
+        with patch.object(Journal, 'update', lose_finish), self.assertRaises(LibraryError):
+            self.request('member/cart/remove', first | {'operationId': identifier})
+        self.context_data['scopeToken'] = uuid.uuid4().hex
+        path = 'member/operations/' + identifier
+        self.assertEqual(self.request(path)['state'], 'dispatching')
+        with self.assertRaises(BridgeError) as busy:
+            self.request('member/cart/remove', second | {'operationId': str(uuid.uuid4())})
+        self.assertEqual(busy.exception.code, 'OPERATION_IN_PROGRESS')
+        self.sql("UPDATE lele.plugin_external_leases SET lease_until=now()-interval '1 second' WHERE operation_id=%s", (identifier,))
+        self.assertEqual(self.request(path)['state'], 'succeeded')
+        self.assertEqual(self.client.removals, [[701]])
+
+    def test_late_delete_from_an_old_tab_cannot_remove_the_readded_row(self):
+        self.login()
+        item = self.selection['items'][0]
+        old_row = self.cart_row(item)
+        self.request('member/cart/remove', old_row | {'operationId': str(uuid.uuid4())})
+        self.client.cart_memberships[0]['list'].append(membership(101, 901))
+        for stale in (old_row, item):
+            with self.assertRaises(LibraryError) as changed:
+                self.request('member/cart/remove', stale | {'operationId': str(uuid.uuid4())})
+            self.assertEqual(changed.exception.code, 'CART_ROW_CHANGED')
+        fresh_row = self.cart_row(item)
+        self.assertNotEqual(old_row['rowRef'], fresh_row['rowRef'])
+        self.assertEqual(self.client.removals, [[701]])
+        self.request('member/cart/remove', fresh_row | {'operationId': str(uuid.uuid4())})
+        self.assertEqual(self.client.removals, [[701], [901]])
+
+    def test_final_member_dispatch_check_refuses_without_locking_the_unsent_item(self):
+        self.login()
+        item = self.cart_row(self.selection['items'][0])
+        identifier = str(uuid.uuid4())
+        guard = Journal.guard
+
+        def expire_before_check(journal, operation):
+            self.sql("UPDATE lele.plugin_external_leases SET lease_until=now() WHERE operation_id=%s", (identifier,))
+            return guard(journal, operation)
+
+        with patch.object(Journal, 'guard', expire_before_check), self.assertRaises(LibraryError) as stopped:
+            self.request('member/cart/remove', item | {'operationId': identifier})
+        self.assertEqual(stopped.exception.code, 'OPERATION_STOPPED')
+        self.assertEqual(self.client.removals, [])
+        self.assertEqual(self.request('member/operations/' + identifier)['state'], 'failed')
+        self.assertEqual(self.request('member/operations/conflicts', {'cart': [self.selection['items'][0]]})['items'], [])
+        self.request('member/cart/remove', item | {'operationId': str(uuid.uuid4())})
+        self.assertEqual(self.client.removals, [[701]])
+
+    def test_legacy_partial_batch_blocks_only_its_one_unconfirmed_volume(self):
+        self.login()
+        journal = Journal(self.call, self.call('library.get', {}), float('inf'))
+        first, pending = self.selection['items']
+        untouched = dict(first, recordId='103')
+        identifier = str(uuid.uuid4())
+        op = journal.begin(identifier, 'library-member', {'path': 'member/cart/add', 'digest': digest(identifier)},
+                           ['member:' + digest(identifier)])['operation']
+        journal.guard(op)
+        outcome = {'added': [first], 'alreadyPresent': [], 'notSubmitted': [untouched], 'conflicts': [],
+                   'failed': {'action': pending, 'uncertain': True, 'message': '回包丢失'}}
+        journal.update(op, 'operation.finish', stage='complete', state='partially_succeeded', result=outcome)
+        discover = 'member/operations/conflicts'
+        self.assertEqual(self.request(discover, {'cart': [first, untouched]})['items'], [])
+        found = self.request(discover, {'cart': [pending]})['items']
+        self.assertEqual([(row['operationId'], row['pendingTargets']) for row in found], [(identifier, [pending])])
+        for index, (item, coupon) in enumerate(zip((first, pending), self.selection['coupons'])):
+            quote = self.request('checkout/prepare', self.selection | {'items': [item], 'coupons': [coupon]})['quote']
+            if index == 0:
+                self.assertEqual(self.request('checkout/submit', {'id': quote['id']})['status'], 'submitted')
+            else:
+                with self.assertRaises(LibraryError) as blocked:
+                    self.request('checkout/submit', {'id': quote['id']})
+                self.assertEqual(blocked.exception.code, 'MEMBER_TARGET_PENDING')
+        self.assertEqual(len(self.client.orders), 1)
+
+    def test_forty_long_volume_labels_fit_the_receipt_byte_budget(self):
+        self.login()
+        journal = Journal(self.call, self.call('library.get', {}), float('inf'))
+        targets = [{'recordId': f'{i:012}', 'libraryCode': 'L' * 40, 'volume': '📘' * 156 + f'{i:04}'} for i in range(40)]
+        keys = ['volume:' + digest([item['recordId'], item['volume']]) for item in targets]
+        baseline = {'targets': targets}
+        canonical = {'path': 'member/cart/add', 'digest': digest(targets)}
+        with self.assertRaises(BridgeError) as oversized:
+            journal.begin(str(uuid.uuid4()), 'library-member', canonical, keys, baseline={'data': '甲' * 12000})
+        self.assertEqual(oversized.exception.code, 'VALIDATION_ERROR')
+        result = journal.begin(str(uuid.uuid4()), 'library-member', canonical, keys, baseline=baseline)
+        self.assertTrue(result['mayExecute'])
+        self.assertEqual(result['operation']['baseline']['targets'], targets)
+
     def test_quote_refuses_duplicate_cart_ids_even_on_unselected_items(self):
         self.login()
         self.client.cart_memberships[0]['list'][1]['deleteId'] = 701
@@ -428,6 +593,7 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
         self.assertEqual(pending['status'], 'uncertain')
         self.client.offline = True
         self.assertEqual(self.request('checkout/status/' + quote['id']), pending)
+        self.assertEqual(self.request('checkout/submit', {'id': quote['id']}), pending)
         self.assertEqual(self.request('checkout/receipts')['items'], [pending])
         self.client.offline = False
         self.assertEqual(self.request('checkout/prepare', self.selection), {'receipt': pending})
@@ -439,12 +605,283 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
         original = self.selection | {'items': self.selection['items'][:1], 'coupons': self.selection['coupons'][:1]}
         quote = self.request('checkout/prepare', original)['quote']
         self.client.submit_unknown = True
-        pending = self.request('checkout/submit', {'id': quote['id']})
+        self.assertEqual(self.request('checkout/submit', {'id': quote['id']})['status'], 'uncertain')
         self.client.cart_memberships[0]['list'].pop(0)
         self.client.cart_memberships[1]['list'].append(membership(101, 801))
         shifted = self.selection | {'items': [original['items'][0] | {'libraryCode': LIB_B}], 'coupons': self.selection['coupons'][1:]}
-        self.assertEqual(self.request('checkout/prepare', shifted), {'receipt': pending})
+        with self.assertRaises(LibraryError) as conflict:
+            self.request('checkout/prepare', shifted)
+        self.assertEqual(conflict.exception.code, 'ORDER_SELECTION_CONFLICT')
         self.assertEqual(len(self.client.orders), 1)
+
+    def test_partial_overlap_at_prepare_and_submit_preserves_the_other_book(self):
+        self.login()
+        first, second = (self.selection | {'items': [item], 'coupons': [coupon]}
+                         for item, coupon in zip(self.selection['items'], self.selection['coupons']))
+        self.client.cart_memberships[0]['list'][0]['title'] = '原订单图书'
+        combined = self.request('checkout/prepare', self.selection)['quote']
+        original = self.request('checkout/prepare', first)['quote']
+        self.client.cleanup_fails = True
+        self.assertEqual(self.request('checkout/submit', {'id': original['id']})['cleanup'], 'pending')
+        for path, body in [('checkout/prepare', self.selection), ('checkout/submit', {'id': combined['id']})]:
+            with self.subTest(path=path), self.assertRaises(LibraryError) as conflict:
+                self.request(path, body)
+            self.assertEqual(conflict.exception.code, 'ORDER_SELECTION_CONFLICT')
+            self.assertIn('原订单图书' if path.endswith('prepare') else '101', str(conflict.exception))
+        self.assertEqual(len(self.client.orders), 1)
+        remaining = self.request('checkout/prepare', second)['quote']
+        self.assertEqual(self.request('checkout/submit', {'id': remaining['id']})['count'], 1)
+        self.assertEqual([groups[0]['list'][0]['bibRecno'] for _, groups in self.client.orders], ['101', '102'])
+
+    def test_only_the_same_delivery_coupon_and_cart_memberships_share_a_receipt(self):
+        self.login()
+        first = self.request('checkout/prepare', self.selection)['quote']
+        self.client.cleanup_fails = True
+        receipt = self.request('checkout/submit', {'id': first['id']})
+        reversed_selection = self.selection | {'items': self.selection['items'][::-1], 'coupons': self.selection['coupons'][::-1]}
+        self.assertEqual(self.request('checkout/prepare', reversed_selection), {'receipt': receipt})
+        with patch.object(self.client, 'address_detail', '另一个有效地址'):
+            with self.assertRaises(LibraryError) as changed:
+                self.request('checkout/prepare', self.selection)
+            self.assertEqual(changed.exception.code, 'ORDER_SELECTION_CONFLICT')
+        coupons = self.client.coupons_mine('', '501')
+        with patch.object(self.client, 'coupons_mine', return_value=coupons + [coupons[0] | {'couponrecno': 35}]):
+            with self.assertRaises(LibraryError) as changed:
+                self.request('checkout/prepare', self.selection | {'coupons': [
+                    {'libraryCode': LIB_A, 'couponId': '35'}, self.selection['coupons'][1]]})
+            self.assertEqual(changed.exception.code, 'ORDER_SELECTION_CONFLICT')
+        self.client.cart_memberships[0]['list'][0]['deleteId'] = 901
+        self.client.cart_memberships[1]['list'][0]['deleteId'] = 902
+        fresh = self.request('checkout/prepare', self.selection)['quote']
+        self.client.cleanup_fails = False
+        self.assertEqual(self.request('checkout/cleanup', {'id': first['id']})['cleanup'], 'done')
+        self.assertEqual(self.request('checkout/submit', {'id': fresh['id']})['status'], 'submitted')
+        self.assertEqual(len(self.client.orders), 2)
+
+    def test_competing_tabs_recover_an_equivalent_quote_and_reject_a_partial_match(self):
+        _, session = self.login()
+        single = self.selection | {'items': self.selection['items'][:1], 'coupons': self.selection['coupons'][:1]}
+        first, equivalent, combined = (self.request('checkout/prepare', body)['quote']['id']
+                                       for body in (single, single, self.selection))
+        entered, release = threading.Event(), threading.Event()
+
+        def pause_after_dispatch():
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError('test did not release the upstream response')
+            raise LibraryError('UPSTREAM_REJECTED', '模拟馆方明确拒绝原单。')
+
+        other = self.context_data | {'scopeToken': uuid.uuid4().hex}
+        call = partial(self.call, context=other)
+        path = f'binding/{session["bindingRevision"]}/checkout/submit'
+        self.client.after_insert = pause_after_dispatch
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            sending = pool.submit(self.request, 'checkout/submit', {'id': first})
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(handle(call, self.client, path, 'POST', {'id': equivalent})['id'], first)
+                with self.assertRaises(LibraryError) as wrong:
+                    handle(call, self.client, path, 'POST', {'id': combined})
+                self.assertEqual(wrong.exception.code, 'ORDER_SELECTION_CONFLICT')
+            finally:
+                release.set()
+            done = sending.result(timeout=5)
+        self.assertEqual(self.request('checkout/status/' + equivalent), done)
+        self.assertEqual(done['status'], 'rejected')
+        closed = self.request('checkout/status/' + combined)
+        self.assertEqual(closed['status'], 'rejected')
+        self.assertIn('101', closed['message'])
+        self.assertEqual(self.request('checkout/submit', {'id': combined}), closed)
+        self.assertEqual(len(self.client.orders), 1)
+
+    def test_other_child_with_same_reader_gets_a_conflict_without_receipt_details(self):
+        self.login()
+        identifier = self.request('checkout/prepare', self.selection)['quote']['id']
+        self.client.submit_unknown = True
+        self.request('checkout/submit', {'id': identifier})
+        with patch.dict(self.context_data, self.sibling_context()):
+            self.login()
+            with self.assertRaises(LibraryError) as conflict:
+                self.request('checkout/prepare', self.selection)
+            self.assertEqual(conflict.exception.code, 'ORDER_SELECTION_CONFLICT')
+            self.assertNotIn(identifier, str(conflict.exception))
+            self.assertEqual(self.request('checkout/receipts')['items'], [])
+            with self.assertRaises(BridgeError) as denied:
+                self.request('checkout/status/' + identifier)
+            self.assertEqual(denied.exception.code, 'RESOURCE_FORBIDDEN')
+        self.assertEqual(len(self.client.orders), 1)
+
+    def test_record_ids_keep_leading_zeroes_through_submission(self):
+        self.login()
+        rows = self.client.cart_memberships[0]['list']
+        rows.extend([membership('000101', 801), membership('001234567890', 802)])
+        items = [self.selection['items'][0] | {'recordId': key} for key in ('000101', '101', '001234567890')]
+        selection = self.selection | {'items': items, 'coupons': self.selection['coupons'][:1]}
+        self.assertIn('000101', [item['book']['recordId'] for item in self.request('checkout/context')['cart']])
+        for invalid in ('', 'a101', '1234567890123', '１２３'):
+            with self.subTest(invalid=invalid), self.assertRaises(LibraryError) as caught:
+                self.request('checkout/prepare', selection | {'items': [items[0] | {'recordId': invalid}]})
+            self.assertEqual(caught.exception.code, 'VALIDATION_ERROR')
+        quote = self.request('checkout/prepare', selection)['quote']
+        self.assertEqual(self.request('checkout/submit', {'id': quote['id']})['count'], 3)
+        self.assertEqual([item['bibRecno'] for item in self.client.orders[0][1][0]['list']],
+                         ['000101', '101', '001234567890'])
+
+    def expire_quote(self, identifier):
+        self.sql("""UPDATE lele.plugin_private_records SET expires_at=now()-interval '1 minute'
+WHERE child_id=%s AND plugin_id=%s AND collection='checkout-quote' AND record_id=%s""",
+                 (self.child_id, self.plugin_id, identifier))
+
+    def test_unrecorded_legacy_quote_alias_never_certifies_an_uncertain_order_as_unsent(self):
+        self.login()
+        a, b = (self.selection | {'items': [item], 'coupons': [coupon]}
+                for item, coupon in zip(self.selection['items'], self.selection['coupons']))
+
+        def legacy_quote(body):
+            fresh = self.request('checkout/prepare', body)['quote']['id']
+            identifier = str(uuid.uuid4())
+            self.sql("""UPDATE lele.plugin_private_records SET record_id=%s,payload=payload-'intentDigest'-'resourceKeys'
+WHERE child_id=%s AND plugin_id=%s AND collection='checkout-quote' AND record_id=%s""",
+                     (identifier, self.child_id, self.plugin_id, fresh))
+            return identifier
+
+        original, orphan, disjoint = legacy_quote(a), legacy_quote(self.selection), legacy_quote(b)
+        modern = self.request('checkout/prepare', b)['quote']['id']
+        self.client.submit_unknown = True
+        receipt = self.request('checkout/submit', {'id': original})
+        for identifier in (orphan, disjoint, modern):
+            self.expire_quote(identifier)
+        self.assertEqual(self.request('checkout/status/' + orphan)['status'], 'uncertain')
+        self.assertEqual(self.request('checkout/status/' + disjoint)['status'], 'rejected')
+        self.service.transaction(purge_expired_library_quotes)
+        self.assertEqual(self.request('checkout/status/' + orphan)['status'], 'uncertain')
+        self.assertEqual(self.request('checkout/submit', {'id': orphan})['status'], 'uncertain')
+        self.assertEqual(self.request('checkout/status/' + disjoint)['status'], 'rejected')
+        self.assertEqual(self.request('checkout/status/' + modern)['status'], 'rejected')
+        self.assertEqual(self.request('checkout/status/' + original), receipt)
+        self.assertEqual(len(self.client.orders), 1)
+
+    def test_prepared_quote_replay_agrees_with_status_and_only_live_quotes_can_match(self):
+        _, session = self.login()
+        for expiry in ('lease', 'quote'):
+            with self.subTest(expiry=expiry):
+                identifier = self.request('checkout/prepare', self.selection)['quote']['id']
+                snapshot = self.call('private.get', {'collection': 'checkout-quote', 'recordId': identifier})['record']['payload']
+                journal = Journal(self.call, self.call('library.get', {}), float('inf'))
+                op = journal.begin(identifier, 'library-order', {'digest': snapshot['digest']},
+                                   snapshot['resourceKeys'], baseline={'items': snapshot['items']})['operation']
+                if expiry == 'lease':
+                    self.sql("UPDATE lele.plugin_external_leases SET lease_until=now()-interval '1 second' WHERE operation_id=%s",
+                             (identifier,))
+                else:
+                    self.expire_quote(identifier)
+                fresh = self.request('checkout/prepare', self.selection)
+                self.assertIn('quote', fresh)
+                self.client.offline = True
+                try:
+                    replay = self.request('checkout/submit', {'id': identifier})
+                    self.assertEqual(replay['status'], 'rejected')
+                    self.assertEqual(self.request('checkout/status/' + identifier), replay)
+                finally:
+                    self.client.offline = False
+                with self.assertRaises(BridgeError):
+                    journal.guard(op)
+        self.assertEqual(self.client.orders, [])
+
+    def test_status_serializes_with_admission_after_quote_was_read(self):
+        self.login()
+        identifier = self.request('checkout/prepare', self.selection)['quote']['id']
+        path = 'checkout/status/' + identifier
+        self.assertEqual(self.request(path)['status'], 'processing')
+        reached, proceed = threading.Event(), threading.Event()
+        begin = Journal.begin
+
+        def delayed(journal, *args, **kwargs):
+            reached.set()
+            if not proceed.wait(10):
+                raise TimeoutError('test did not release admission')
+            return begin(journal, *args, **kwargs)
+
+        with patch.object(Journal, 'begin', delayed), ThreadPoolExecutor(max_workers=1) as pool:
+            late = pool.submit(self.request, 'checkout/submit', {'id': identifier})
+            try:
+                self.assertTrue(reached.wait(5))
+                self.expire_quote(identifier)
+                before = self.request(path)
+                self.assertEqual(before['status'], 'rejected')
+                self.assertIn('本次借阅未提交', before['message'])
+                self.service.transaction(purge_expired_library_quotes)
+                self.assertEqual(self.request(path), before)
+            finally:
+                proceed.set()
+            with self.assertRaises(BridgeError) as denied:
+                late.result(timeout=5)
+        self.assertEqual(denied.exception.code, 'ORDER_QUOTE_EXPIRED')
+        self.assertEqual(self.client.orders, [])
+
+    def test_expiring_prepared_match_does_not_consume_a_fresh_confirmation(self):
+        self.login()
+        first, second = [self.request('checkout/prepare', self.selection)['quote']['id'] for _ in range(2)]
+        snapshot = self.call('private.get', {'collection': 'checkout-quote', 'recordId': first})['record']['payload']
+        journal = Journal(self.call, self.call('library.get', {}), float('inf'))
+        journal.begin(first, 'library-order', {'digest': snapshot['digest']}, snapshot['resourceKeys'],
+                      baseline={'items': snapshot['items']})
+        match = library_orders.match
+
+        def expire_after_match(cur, *args):
+            order, conflicts = match(cur, *args)
+            self.assertEqual(str(order['operation_id']), first)
+            cur.execute("UPDATE lele.plugin_external_leases SET lease_until=now() WHERE operation_id=%s", (first,))
+            return order, conflicts
+
+        with patch.object(library_orders, 'match', expire_after_match):
+            receipt = self.request('checkout/submit', {'id': second})
+        self.assertEqual((receipt['id'], receipt['status']), (second, 'submitted'))
+        self.assertEqual(self.request('checkout/status/' + first)['status'], 'rejected')
+        self.assertEqual(len(self.client.orders), 1)
+
+    def test_periodic_purge_is_bounded_and_only_removes_expired_library_quotes(self):
+        self.login()
+        ids = [self.request('checkout/prepare', self.selection)['quote']['id'] for _ in range(5)]
+        self.client.submit_unknown = True
+        receipt = self.request('checkout/submit', {'id': ids[0]})
+        for identifier in ids[:-1]:
+            self.expire_quote(identifier)
+        protected = self.plugin_id
+        other_plugin = self.sql('SELECT plugin_id FROM lele.child_plugins WHERE child_id=%s AND plugin_id<>%s LIMIT 1',
+                                (self.child_id, protected))[0][0]
+        for plugin, collection in [(other_plugin, 'checkout-quote'), (protected, 'other-collection')]:
+            self.sql("""INSERT INTO lele.plugin_private_records(child_id,plugin_id,collection,record_id,payload,expires_at)
+VALUES(%s,%s,%s,'keep','{}',now()-interval '1 hour')""", (self.child_id, plugin, collection))
+        self.assertEqual(self.service.transaction(lambda cur: purge_expired_library_quotes(cur, 2)), 2)
+        self.service.transaction(purge_expired_library_quotes)
+        self.assertEqual(self.service.transaction(purge_expired_library_quotes), 0)
+        self.assertEqual(self.sql("""SELECT record_id FROM lele.plugin_private_records WHERE child_id=%s
+AND plugin_id=%s AND collection='checkout-quote'""", (self.child_id, protected)), [(ids[-1],)])
+        self.assertEqual(self.sql("SELECT count(*) FROM lele.plugin_private_records WHERE child_id=%s AND record_id='keep'",
+                                  (self.child_id,)), [(2,)])
+        self.assertEqual(self.request('checkout/status/' + ids[0]), receipt)
+        self.assertEqual(self.request('checkout/status/' + ids[-1])['status'], 'processing')
+
+    def test_purge_skips_a_quote_locked_by_an_admission(self):
+        self.login()
+        identifier = self.request('checkout/prepare', self.selection)['quote']['id']
+        self.expire_quote(identifier)
+
+        def with_lock(cur):
+            cur.execute("""SELECT 1 FROM lele.plugin_private_records WHERE child_id=%s
+AND plugin_id=%s AND collection='checkout-quote' AND record_id=%s FOR SHARE""",
+                        (self.child_id, self.plugin_id, identifier))
+            def purge(other):
+                other.execute("SET LOCAL statement_timeout='2s'")
+                purge_expired_library_quotes(other)
+            self.service.transaction(purge)
+            cur.execute("""SELECT 1 FROM lele.plugin_private_records WHERE child_id=%s
+AND plugin_id=%s AND collection='checkout-quote' AND record_id=%s""", (self.child_id, self.plugin_id, identifier))
+            self.assertEqual(cur.fetchone(), (1,))
+
+        self.service.transaction(with_lock)
+        self.assertGreaterEqual(self.service.transaction(purge_expired_library_quotes), 1)
 
     def test_two_quotes_for_the_same_books_resolve_to_the_original_receipt(self):
         self.login()
@@ -452,6 +889,10 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
         second = self.request('checkout/prepare', self.selection)['quote']
         self.client.submit_unknown = True
         pending = self.request('checkout/submit', {'id': first['id']})
+        self.assertEqual(self.request('checkout/submit', {'id': second['id']}), pending)
+        self.expire_quote(second['id'])
+        self.service.transaction(purge_expired_library_quotes)
+        self.assertEqual(self.request('checkout/status/' + second['id']), pending)
         self.assertEqual(self.request('checkout/submit', {'id': second['id']}), pending)
         self.assertEqual(len(self.client.orders), 1)
 
@@ -509,7 +950,23 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
         self.assertEqual(self.client.removals, [])
 
     def test_import_preview_and_idempotent_recovery_preserve_the_legacy_receipt(self):
+        from deploy.zhishudali_receipts import _items
+        from zhishudali.upstream.values import valid_volume
+
+        for volume in ('1:1', '套装:第一册', '00001995', '书' * 160, '01', '书' * 161,
+                       ' 123', '1: 2', '1:2:3', '1|2', '1\x002', 'ab\ud800'):
+            with self.subTest(volume=volume):
+                key = ['000101', LIB_A, volume]
+                source_item = {'deleteId': 701, 'key': json.dumps(key)}
+                if valid_volume(volume):
+                    self.assertEqual(_items([source_item]), [{'deleteId': 701, 'key': key}])
+                else:
+                    with self.assertRaises(ApiError):
+                        _items([source_item])
+
         self.login()
+        self.client.cart_memberships[0]['list'][0].update(recno='000101', volinfo='00001995')
+        self.selection['items'][0].update(recordId='000101', volume='00001995')
         self.assertFalse(configure_binding(self.service, self.child_id, self.client.binding)['change'])
         identifier = str(uuid.uuid4())
         source = {'readerId': self.client.reader_id, 'readerNo': '501', 'cardNo': 'test-card'}
@@ -517,19 +974,38 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
             path = Path(folder) / (identifier + '.json')
             path.write_text(json.dumps({'id': identifier, 'owner': legacy_digest(list(source.values())), 'status': 'submitted',
                                         'createdAt': datetime.now(timezone.utc).isoformat(), 'cleanup': 'pending', 'amount': 0, 'count': 1,
-                                        'items': [{'deleteId': 701, 'key': json.dumps(['101', LIB_A, '1:1'])}]}))
+                                        'items': [{'deleteId': 701, 'key': json.dumps(['000101', LIB_A, '00001995'])}]}))
             path.chmod(0o600)
             preview = import_receipts(self.service, self.child_id, Path(folder), source)
             self.assertEqual(preview, {'toImport': 1, 'alreadyImported': 0, 'conflicts': 0, 'applied': False})
             self.assertEqual(self.request('checkout/receipts')['items'], [])
             self.assertEqual(import_receipts(self.service, self.child_id, Path(folder), source, apply=True)['toImport'], 1)
             self.assertEqual(self.request('checkout/status/' + identifier)['cleanup'], 'pending')
+            with self.assertRaises(LibraryError) as conflict:
+                self.request('checkout/prepare', self.selection)
+            self.assertEqual(conflict.exception.code, 'ORDER_SELECTION_CONFLICT')
             done = self.request('checkout/cleanup', {'id': identifier})
             self.assertEqual(done['cleanup'], 'done')
             self.assertEqual(import_receipts(self.service, self.child_id, Path(folder), source, apply=True)['alreadyImported'], 1)
             self.assertEqual(self.request('checkout/status/' + identifier), done)
         self.assertEqual(self.client.orders, [])
         self.assertEqual(self.client.removals, [[701]])
+
+
+class QuoteMaintenanceTests(unittest.TestCase):
+    def test_idle_runtime_schedules_bounded_cleanup_without_checkout_traffic(self):
+        runtime = Mock()
+        runtime.enabled = set()
+        runtime.stopped.is_set.side_effect = [False, False, False, True]
+        runtime._stage.side_effect = lambda _name, action: action()
+        now = [100.0]
+        def tick(_seconds):
+            now[0] += 30
+        runtime.stopped.wait.side_effect = tick
+        with patch('deploy.plugin_runtime.time.monotonic', side_effect=lambda: now[0]):
+            PluginRuntimeService._loop(runtime)
+        self.assertEqual([call.args for call in runtime.service.transaction.call_args_list],
+                         [(purge_expired_library_quotes,), (purge_expired_library_quotes,)])
 
 
 class CoverTests(unittest.TestCase):

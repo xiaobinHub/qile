@@ -2,7 +2,7 @@ import { useCallback, useId, useState } from "react"
 import { FieldLegend, FieldSet } from "@shared/components/ui/field"
 import { useResource, type LibraryApi } from "./api"
 import { cartKey, libraryName } from "./library-model"
-import { memberWriteError, type MemberOperations } from "./member-operations"
+import { memberWriteError, OperationNotice, type MemberOperations } from "./member-operations"
 import type {
   BookDetail,
   BookSelection,
@@ -112,12 +112,13 @@ export function VolumePicker({
 }) {
   const eligible = new Set(
     groups.flatMap((group) =>
-      group.options.filter((option) => !option.reason).map((option) => cartKey(option.item)),
+      group.options.filter((option) =>
+        !option.reason && operations.canWrite("member/cart/add", { items: [option.item] }),
+      ).map((option) => cartKey(option.item)),
     ),
   )
   const valid = selected.filter((option) => eligible.has(cartKey(option.item)))
   const selectedKeys = new Set(valid.map((option) => cartKey(option.item)))
-  const canAdd = operations.canWrite()
   return (
     <Overlay
       title="选择书库与册次"
@@ -131,7 +132,7 @@ export function VolumePicker({
             取消
           </Button>
           <Button
-            disabled={!valid.length || !canAdd}
+            disabled={!valid.length}
             onClick={() => onConfirm(valid.map((option) => option.item))}
           >
             确认加入借书车
@@ -155,19 +156,21 @@ export function VolumePicker({
                 key={key}
                 checked={checked}
                 disabled={
-                  !!option.reason || !canAdd || (!checked && remaining.length >= MAX_BATCH_ADD)
+                  !eligible.has(key) || (!checked && remaining.length >= MAX_BATCH_ADD)
                 }
                 onCheckedChange={(next) => setSelected(next ? [...remaining, option] : remaining)}
                 aria-label={`${label} ${option.volumeLabel}`}
               >
                 {option.volumeLabel}
                 {option.reason && <small className="zsd-muted"> · {option.reason}</small>}
+                {!option.reason && !operations.busy && !eligible.has(key) && <small className="zsd-muted"> · 此册有操作待核对</small>}
               </CheckRow>
             )
           })}
         </FieldSet>
       ))}
       {error && <Notice error>{error}</Notice>}
+      <OperationNotice operations={operations} />
     </Overlay>
   )
 }
@@ -217,8 +220,7 @@ export function Detail({
   const favorite = !!state?.favorites.includes(book.recordId)
   const ready = active && !member.loading && !member.error && !!state
   const favoritePath = favorite ? "member/favorites/remove" : "member/favorites/add"
-  const canFavorite = ready && operations.canWrite()
-  const canAdd = ready && operations.canWrite() && !detail.loading && !detail.error
+  const canFavorite = ready && operations.canWrite(favoritePath, { recordId: book.recordId })
   const holdings = detail.data?.holdings ?? []
   const pendingDetail = detail.loading && !detail.data
   const failedDetail = !!detail.error && !detail.data
@@ -233,6 +235,8 @@ export function Detail({
 
   const groups = holdingChoices(holdings, book.recordId, state?.cart ?? [], libraries, reference)
   const options = groups.flatMap((group) => group.options).filter((option) => !option.reason)
+  const canAdd = ready && !detail.loading && !detail.error &&
+    options.some((option) => operations.canWrite("member/cart/add", { items: [option.item] }))
   const favoriteCode =
     holdings.find((holding) => holding.available > 0)?.libraryCode ||
     holdings[0]?.libraryCode ||
@@ -315,7 +319,7 @@ export function Detail({
   }
 
   async function addToCart(items: CartAction[]) {
-    if (!canAdd || !items.length) return
+    if (!canAdd || !operations.canWrite("member/cart/add", { items })) return
     setFeedback(undefined)
     try {
       const result = await operations.write<CartAddResult>("member/cart/add", { items })
@@ -419,6 +423,7 @@ export function Detail({
           </section>
         </div>
         {member.error && <Retry message={member.error} onRetry={member.refresh} />}
+        <OperationNotice operations={operations} />
         {detail.data?.warnings?.map((warning, index) => (
           <Notice key={index}>{warning}</Notice>
         ))}

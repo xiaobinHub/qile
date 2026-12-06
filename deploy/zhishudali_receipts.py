@@ -17,10 +17,10 @@ sys.path.insert(0, str(ROOT / 'backend'))
 from lele_growth.child_service import ApiError, ChildService, require
 from lele_growth.plugins import library_sessions, private_store
 from lele_growth.plugins.external_operations import account_fingerprint
+from lele_growth.plugins.library_orders import valid_item_key
 from lele_growth.plugins.policy import active_context, row_dict
 
 ID = re.compile(r'[1-9][0-9]{0,11}')
-VOLUME = re.compile(r'[^:|\s\x00-\x1f\x7f][^:|\x00-\x1f\x7f]*:[^:|\s\x00-\x1f\x7f][^:|\x00-\x1f\x7f]*')
 FILE = re.compile(r'[a-f0-9-]{36}\.json')
 
 
@@ -47,8 +47,7 @@ def _items(value):
         require(isinstance(key, list) and len(key) == 3 and all(isinstance(part, str) for part in key),
                 400, '旧回执图书标识无效。')
         record, library, volume = key
-        require(ID.fullmatch(record) and re.fullmatch(r'[A-Za-z0-9_-]{1,40}', library)
-                and len(volume) <= 160 and VOLUME.fullmatch(volume), 400, '旧回执图书册次无效。')
+        require(valid_item_key(record, library, volume), 400, '旧回执图书册次无效。')
         items.append({'deleteId': identifier, 'key': key})
     require(len({item['deleteId'] for item in items}) == len(items), 400, '旧回执书车条目重复。')
     return items

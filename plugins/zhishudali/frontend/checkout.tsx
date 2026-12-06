@@ -7,7 +7,7 @@ import { CartBookCopy, LibraryMark } from "./cart"
 import { errorText, useResource, type LibraryApi } from "./api"
 import { cartItem, cartKey, cartUnavailable, groupCart } from "./library-model"
 import { OperationNotice, type MemberOperations } from "./member-operations"
-import { existingReceiptId, ReceiptCard, type Receipts } from "./receipts"
+import { existingReceiptId, isCheckoutRejection, ReceiptCard, type Receipts } from "./receipts"
 import type { Address, CartEntry, CartKey, CheckoutContext, Library, PrepareResult, Quote } from "./types"
 import { Button, Cover, Loading, NativeSelect, Notice, Overlay, PersonalEmptyState, Retry } from "./ui"
 
@@ -113,11 +113,11 @@ export function CheckoutPage({
   onClose: () => void
   notify: (message: string) => void
 }) {
-  const [addressId, setAddressId] = useState("")
+  const [addressId, setAddressId] = useState<string | null>()
   const [coupons, setCoupons] = useState<Record<string, string>>({})
   const [quote, setQuote] = useState<Quote>()
   const [expired, setExpired] = useState(false)
-  const [receiptId, setReceiptId] = useState("")
+  const [selectedReceiptId, setReceiptId] = useState("")
   const [error, setError] = useState("")
   const [preparing, setPreparing] = useState(false)
   const [addingAddress, setAddingAddress] = useState<HTMLElement>()
@@ -126,6 +126,7 @@ export function CheckoutPage({
   const preparingRef = useRef(false)
   const confirmingRef = useRef(false)
   const id = useId()
+  const receiptId = receipts.receiptIdsByQuote[selectedReceiptId] ?? selectedReceiptId
   const receipt = receipts.local[receiptId]
   const loadContext = useCallback(
     () => api.get<CheckoutContext>("checkout/context"),
@@ -134,10 +135,9 @@ export function CheckoutPage({
   const data = useResource(loadContext, active && !quote && !receiptId)
   const keys = new Set(items.map(cartKey))
   const addresses = data.data?.addresses ?? []
-  const address =
-    addresses.find((item) => item.id === addressId) ||
-    addresses.find((item) => item.isDefault) ||
-    addresses[0]
+  const address = addressId === undefined
+    ? addresses.find((item) => item.isDefault) ?? addresses[0]
+    : addresses.find((item) => item.id === addressId)
   const current = data.data?.cart.filter((entry) => keys.has(cartKey(cartItem(entry)))) ?? []
   const eligible =
     current.length > 0 && current.length === items.length && !current.some(cartUnavailable)
@@ -156,9 +156,10 @@ export function CheckoutPage({
   const covered = !!groups.length && groups.every((group) => !!group.couponId)
   const noMissingInfo = !!address && eligible && covered
   const busy = preparing || (!!receiptId && receipts.busy.has(receiptId))
+  const canCheckout = operations.canCheckout(items, quote?.address.id ?? address?.id)
   const ready =
-    active && !operations.blocked && !busy && !data.loading && !data.error && noMissingInfo
-  const canSaveAddress = operations.canWrite()
+    active && canCheckout && !busy && !data.loading && !data.error && noMissingInfo
+  const canSaveAddress = operations.canWrite("member/addresses/save", {})
 
   const headingRef = useRef<HTMLHeadingElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -215,6 +216,8 @@ export function CheckoutPage({
         return
       }
       setError(errorText(cause))
+      if (isCheckoutRejection(cause, "MEMBER_TARGET_PENDING"))
+        void operations.findConflicts({ cart: items, addresses: [{ id: address.id }] })
       data.refresh()
     } finally {
       preparingRef.current = false
@@ -223,7 +226,7 @@ export function CheckoutPage({
   }
 
   async function confirm() {
-    if (!quote || expired || busy || !active || operations.blocked || confirmingRef.current) return
+    if (!quote || expired || busy || !active || !canCheckout || confirmingRef.current) return
     if (Date.parse(quote.expiresAt) <= Date.now()) {
       setExpired(true)
       return
@@ -232,12 +235,27 @@ export function CheckoutPage({
     try {
       setReceiptId(quote.id)
       setQuote(undefined)
-      const actualId = await receipts.submit(quote)
+      const actualId = await receipts.submit(quote, () => {
+        void operations.findConflicts({ cart: items, addresses: [{ id: quote.address.id }] })
+      })
       if (actualId && api.isCurrent()) setReceiptId(actualId)
     } finally {
       confirmingRef.current = false
     }
   }
+
+  const addressPicker = (
+    <Button
+      variant="outline"
+      disabled={!active || busy}
+      onClick={(event) => {
+        setPendingAddressId(address?.id ?? "")
+        setPickingAddress(event.currentTarget)
+      }}
+    >
+      {address ? "更改地址" : "选择收货地址"}
+    </Button>
+  )
 
   return (
     <>
@@ -263,6 +281,7 @@ export function CheckoutPage({
           </div>
         </header>
         <div className="zsd-scroll zsd-checkout-body" ref={bodyRef}>
+        <OperationNotice operations={operations} />
         {receipt ? (
           <ReceiptCard receipt={receipt} receipts={receipts} />
         ) : receiptId ? (
@@ -306,7 +325,6 @@ export function CheckoutPage({
             {data.loading && !data.data && <CheckoutSkeleton count={items.length} />}
             {data.error && <Retry message={data.error} onRetry={data.refresh} />}
             {error && <Notice error>{error}</Notice>}
-            <OperationNotice operations={operations} />
             {data.data && (
               <>
                 {!eligible && <Notice error>所选图书的库存或借书车已变化，请返回调整册次。</Notice>}
@@ -314,21 +332,9 @@ export function CheckoutPage({
                   <div className="zsd-checkout-main">
                     <section className="zsd-box zsd-checkout-card" aria-label="收货地址">
                       {address ? (
-                        <AddressChoice
-                          address={address}
-                          action={
-                            <Button
-                              variant="outline"
-                              disabled={!active || busy}
-                              onClick={(event) => {
-                                setPendingAddressId(address.id)
-                                setPickingAddress(event.currentTarget)
-                              }}
-                            >
-                              更改地址
-                            </Button>
-                          }
-                        />
+                        <AddressChoice address={address} action={addressPicker} />
+                      ) : addresses.length ? (
+                        addressPicker
                       ) : (
                         <PersonalEmptyState compact title="请先新增收货地址。">
                           <Button
@@ -426,7 +432,7 @@ export function CheckoutPage({
                   返回修改
                 </Button>
                 <Button
-                  disabled={!active || expired || busy || operations.blocked}
+                  disabled={!active || expired || busy || !canCheckout}
                   onClick={() => void confirm()}
                 >
                   确认提交
@@ -456,7 +462,7 @@ export function CheckoutPage({
                 新增地址
               </Button>
               <Button
-                disabled={!addresses.some((item) => item.id === pendingAddressId)}
+                disabled={!addresses.some((item) => item.id === pendingAddressId) || !operations.canCheckout([], pendingAddressId)}
                 onClick={() => {
                   setAddressId(pendingAddressId)
                   setPickingAddress(undefined)
@@ -477,6 +483,7 @@ export function CheckoutPage({
                     name={id + "-address"}
                     value={item.id}
                     checked={pendingAddressId === item.id}
+                    disabled={!operations.canCheckout([], item.id)}
                     onChange={() => setPendingAddressId(item.id)}
                   />
                   <AddressChoice address={item} />
@@ -495,8 +502,8 @@ export function CheckoutPage({
           addresses={addresses}
           returnFocus={addingAddress}
           onClose={() => setAddingAddress(undefined)}
-          onSaved={(newId) => {
-            if (newId) setAddressId(newId)
+          onSaved={(savedId) => {
+            setAddressId(savedId ?? null)
             data.refresh()
             setAddingAddress(undefined)
             setPickingAddress(undefined)

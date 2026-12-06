@@ -1,4 +1,4 @@
-import { useCallback, useId, useState, type FormEvent } from "react"
+import { useCallback, useEffect, useId, useState, type FormEvent } from "react"
 import { Plus } from "lucide-react"
 import { Badge } from "@shared/components/ui/badge"
 import {
@@ -12,7 +12,7 @@ import {
 import { Input } from "@shared/components/ui/input"
 import { Textarea } from "@shared/components/ui/textarea"
 import { useResource, type LibraryApi } from "./api"
-import { memberWriteError, OperationNotice, type MemberOperations } from "./member-operations"
+import { memberWriteError, OperationNotice, type AddressSaveResult, type MemberOperations } from "./member-operations"
 import { GUANGDONG_AREAS } from "./regions"
 import type { Address, AddressInput, Items } from "./types"
 import { Button, CheckRow, Loading, NativeSelect, Notice, Overlay, PersonalEmptyState, Retry } from "./ui"
@@ -64,6 +64,7 @@ export function AddressEditor({
     isDefault: address?.isDefault ?? !addresses.length,
   }))
   const [error, setError] = useState("")
+  const [saved, setSaved] = useState<AddressSaveResult>()
   const [invalid, setInvalid] = useState<"name" | "detail">()
   const outOfProvince = draft.province !== "广东省"
   const cities = [
@@ -76,6 +77,12 @@ export function AddressEditor({
     ]),
   ]
   const areaLabel = ["东莞市", "中山市"].includes(draft.city) ? "镇／街道" : "区／县"
+  const canSave = operations.canWrite("member/addresses/save", { id: address?.id, input: draft })
+
+  useEffect(() => {
+    if (saved && api.isCurrent())
+      onSaved(typeof saved.savedAddressId === "string" ? saved.savedAddressId : undefined)
+  }, [api, onSaved, saved])
 
   function edit<K extends keyof AddressInput>(key: K, value: AddressInput[K]) {
     setDraft((previous) => ({ ...previous, [key]: value }))
@@ -84,7 +91,7 @@ export function AddressEditor({
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!operations.canWrite()) return
+    if (!canSave) return
     setError("")
     const input: AddressInput = {
       ...draft,
@@ -99,31 +106,13 @@ export function AddressEditor({
       return
     }
     try {
-      const result = await operations.write<Partial<Items<Address>>>("member/addresses/save", {
+      const result = await operations.write<AddressSaveResult>("member/addresses/save", {
         ...(address ? { id: address.id } : {}),
         input,
-      })
-      if (!api.isCurrent()) return
-      const oldIds = new Set(addresses.map((item) => item.id))
-      const matches = (item: Address) =>
-        !oldIds.has(item.id) &&
-        item.name === input.name &&
-        item.phone === input.phone &&
-        item.province === input.province &&
-        item.city === input.city &&
-        item.area === input.area &&
-        item.detail === input.detail
-      let savedId = address?.id || result?.items?.find(matches)?.id
-      if (!savedId && !result?.items) {
-        try {
-          savedId = (await api.get<Items<Address>>("member/addresses")).items.find(matches)?.id
-        } catch {
-          // The confirmed write is retained. The parent reloads its current address list.
-        }
-      }
+      }, setSaved)
       if (!api.isCurrent()) return
       notify("收货地址已保存。")
-      onSaved(savedId)
+      setSaved(result ?? {})
     } catch (cause) {
       if (api.isCurrent()) setError(memberWriteError(cause))
     }
@@ -140,7 +129,7 @@ export function AddressEditor({
           <Button variant="outline" onClick={onClose} disabled={operations.busy}>
             取消
           </Button>
-          <Button type="submit" form={id} disabled={!operations.canWrite()}>
+          <Button type="submit" form={id} disabled={!canSave}>
             保存地址
           </Button>
         </>
@@ -281,7 +270,9 @@ export function AddressesPane({
   const [error, setError] = useState("")
   const data = updated && updated.before === addressList.data ? updated.result : addressList.data
   const addresses = data?.items ?? []
-  const canChange = active && !addressList.loading && !addressList.error && operations.canWrite()
+  const ready = active && !addressList.loading && !addressList.error
+  const canChange = (action: "save" | "default" | "remove", id?: string) =>
+    ready && operations.canWrite(`member/addresses/${action}`, { id })
 
   async function change(action: "default" | "remove", address: Address) {
     setError("")
@@ -310,7 +301,7 @@ export function AddressesPane({
             setError("")
             setEditor({ anchor: event.currentTarget })
           }}
-          disabled={!canChange}
+          disabled={!canChange("save")}
         >
           <Plus data-icon="inline-start" />
           新增地址
@@ -332,7 +323,7 @@ export function AddressesPane({
                   <Button
                     variant="ghost"
                     onClick={() => void change("default", address)}
-                    disabled={!canChange}
+                    disabled={!canChange("default", address.id)}
                   >
                     设为默认
                   </Button>
@@ -343,7 +334,7 @@ export function AddressesPane({
                     setError("")
                     setEditor({ address, anchor: event.currentTarget })
                   }}
-                  disabled={!canChange}
+                  disabled={!canChange("save", address.id)}
                 >
                   编辑
                 </Button>
@@ -354,7 +345,7 @@ export function AddressesPane({
                     setError("")
                     setRemoval({ address, anchor: event.currentTarget })
                   }}
-                  disabled={!canChange}
+                  disabled={!canChange("remove", address.id)}
                 >
                   删除
                 </Button>
@@ -392,7 +383,7 @@ export function AddressesPane({
               </Button>
               <Button
                 variant="destructive"
-                disabled={!canChange}
+                disabled={!canChange("remove", removal.address.id)}
                 onClick={() => void change("remove", removal.address)}
               >
                 确认删除

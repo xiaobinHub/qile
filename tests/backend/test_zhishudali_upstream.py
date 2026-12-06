@@ -881,7 +881,8 @@ class LibraryMemberTests(LibraryCase):
         self.assertEqual(added.body["volinfo"], TEXT_VOLUME)
         self.assertEqual(added.body["libraryCode"], B)
         self.assertNotIn("deleteId", added.body)
-        result = view.write("member/cart/remove", selection(B, TEXT_VOLUME))
+        row, = [entry for entry in view.read("member/cart", {})["items"] if entry["volume"] == TEXT_VOLUME]
+        result = view.write("member/cart/remove", selection(B, TEXT_VOLUME, rowRef=row["rowRef"]))
         self.assertEqual(result["state"]["cart"], [selection(A)])
         self.assertEqual(next(call.body for call in self.fake.calls if call.path == "/reader/deleteCart"), [602])
 
@@ -1026,6 +1027,23 @@ class LibraryMemberTests(LibraryCase):
 
 
 class LibraryOrderTests(LibraryCase):
+    def test_history_preserves_catalog_record_ids_and_rejects_invalid_ids(self):
+        view = self.fake.view(self.client)
+        order = self.fake.order({"type": "1", "status": "9"})
+        detail = order["list"][0]
+        record_ids = ["000101", "101", "001234567890"]
+        order["list"] = [
+            {**detail, "orderdetailsrecno": number, "bibrecno": record_id}
+            for number, record_id in enumerate(record_ids, start=79)
+        ]
+        self.fake.overrides["/order/queryOrders"] = lambda _: envelope(page([order], 1, 10))
+        books = view.read("orders/history", {})["items"][0]["books"]
+        self.assertEqual([book["recordId"] for book in books], record_ids)
+        for invalid in ("1234567890123", "１２３", ""):
+            with self.subTest(invalid=invalid):
+                order["list"][0]["bibrecno"] = invalid
+                self.error("UPSTREAM_FORMAT", view.read, "orders/history", {})
+
     def test_order_history_authorizes_jd_code_zero_trace_and_checks_each_event(self):
         view = self.fake.view(self.client)
         order = view.read("orders/history", {"type": "2", "status": "9"})["items"][0]

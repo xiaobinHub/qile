@@ -114,7 +114,7 @@ const favoriteRecords = [
   ...records.slice(3, 5),
 ]
 const selectBook = { recordId: book.recordId, libraryCode: PUB, volume: "1:1" }
-const cartEntry = { book, volume: "1:1", volumeLabel: "全册" }
+const cartEntry = { book, volume: "1:1", volumeLabel: "全册", rowRef: crypto.randomBytes(32).toString("base64url") }
 const orderRecords = [
   {
     id: "51",
@@ -326,6 +326,7 @@ function mockLibrary(initial = true, {
         break
       case "member/cart/remove":
         assert.ok(input.operationId)
+        assert.equal(input.rowRef, cartEntry.rowRef)
         if (removalError) return route.fulfill(removalError)
         removals++
         cart = false
@@ -934,9 +935,17 @@ async function run() {
   await signIn(recovery, origin, fixture.childId)
   await verifyMemberRecovery(recovery, recoveryMock, fixture.childId)
   await verifySubmissionRecovery(recovery, recoveryMock, fixture.childId)
+  await verifyUndeliveredQuote(recovery, recoveryMock, fixture.childId)
+  await verifyDelayedReceiptRedirect(recovery, recoveryMock)
+  await verifyUnknownReceiptCount(recovery, recoveryMock, fixture.childId)
+  await verifyCheckoutMemberBlock(recovery, recoveryMock, fixture.childId)
+  await verifySavedAddressSelection(recovery, recoveryMock)
+  await verifyIndependentMemberTargets(recovery, fixture.childId)
   await recovery.close()
   checks.push("Current endpoint errors leave the cart usable, lost removal results query the original receipt")
   checks.push("Reload after an ambiguous order queries the original quote ID and only retries cart cleanup")
+  checks.push("A restored undelivered quote is checked until the server closes it, then clears without a submission")
+  checks.push("Two outstanding member receipts survive reload while an unrelated cart row remains selectable for checkout")
 
   const tablet = await webkit.launch()
   browsers.push(tablet)
@@ -1456,6 +1465,323 @@ async function verifySubmissionRecovery(page, mock, childId) {
 
 async function confirmCheckout(page) {
   await page.getByRole("button", { name: "核对订单", exact: true }).click()
+}
+
+async function verifyUndeliveredQuote(page, mock, childId) {
+  const id = crypto.randomUUID()
+  const storageKey = `zhishudali:checkout-submissions:${childId}:2`
+  const submittedBefore = mock.submits()
+  await page.evaluate(({ storageKey, id }) =>
+    sessionStorage.setItem(storageKey, JSON.stringify([[id, 2]])), { storageKey, id })
+  let checks = 0
+  await page.route(`**/checkout/status/${id}`, (route) => {
+    checks += 1
+    const waiting = checks === 1
+    return route.fulfill({ json: { ok: true, data: {
+      id, status: waiting ? "processing" : "rejected", cleanup: waiting ? "pending" : "done",
+      count: waiting ? 2 : 0, amount: 0, message: waiting ? "尚未收到本次提交，正在核对。" : "本次借阅未提交。",
+    } } })
+  })
+  await page.reload()
+  await page.locator('[data-view="plugin:zhishudali"]').click()
+  await page.getByRole("tab", { name: "我的", exact: true }).click()
+  await page.getByRole("button", { name: "我的订单", exact: true }).click()
+  await page.getByText("本次借阅未提交。", { exact: true }).waitFor()
+  const terminal = page.locator("article").filter({ hasText: "本次借阅未提交。" })
+  await terminal.getByText("2 册 · 0 元", { exact: true }).waitFor()
+  assert.equal(await terminal.getByRole("button", { name: "查询提交状态" }).count(), 0)
+  assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), storageKey), null)
+  assert.equal(checks, 2)
+  assert.equal(mock.submits(), submittedBefore)
+}
+
+async function openCartCheckout(page) {
+  await page.getByRole("checkbox", { name: /全选/ }).first().check()
+  await page.getByRole("button", { name: "确认借书", exact: true }).click()
+  return page.locator(".zsd-checkout-page")
+}
+
+async function openRecoveryCheckout(page, mock) {
+  mock.restoreCart()
+  await page.reload()
+  await page.locator('[data-view="plugin:zhishudali"]').click()
+  await page.getByRole("tab", { name: "我的", exact: true }).click()
+  return openCartCheckout(page)
+}
+
+async function verifyDelayedReceiptRedirect(page, mock) {
+  const waiting = { id: quoteId, status: "processing", cleanup: "pending", count: 1, amount: 0, message: "正在核对本次确认。" }
+  const original = { ...waiting, id: crypto.randomUUID(), status: "submitted", message: "已找回原借阅回执。" }
+  const checked = { ...original, cleanup: "done", message: "原借阅回执已核对完成。" }
+  const refused = "本次回执查询未派发。"
+  const submissions = []
+  const conflictLookups = []
+  const observeRequest = (request) => {
+    if (new URL(request.url()).pathname.endsWith("/member/operations/conflicts"))
+      conflictLookups.push(request.postDataJSON())
+  }
+  let originalAvailable = false
+  let originalReads = 0
+  async function respond(route) {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith("/checkout/submit")) {
+      submissions.push(route.request().postDataJSON().id)
+      return route.fulfill({ json: {} })
+    }
+    if (path.endsWith("/checkout/status/" + quoteId))
+      return route.fulfill({ json: ok(originalAvailable ? original : waiting) })
+    if (path.endsWith("/checkout/status/" + original.id)) {
+      originalReads++
+      if (originalReads > 1)
+        return route.fulfill({ status: 503, json: { kind: "plugin_updating", error: refused, dispatchState: "not_dispatched" } })
+      return route.fulfill({ json: ok(checked) })
+    }
+    return route.fallback()
+  }
+
+  page.on("request", observeRequest)
+  await page.route("**/checkout/**", respond)
+  try {
+    const checkout = await openRecoveryCheckout(page, mock)
+    await confirmCheckout(page)
+    await checkout.getByRole("button", { name: "确认提交", exact: true }).click()
+    await checkout.getByText(waiting.message, { exact: true }).waitFor()
+    originalAvailable = true
+    await checkout.getByText(original.message, { exact: true }).waitFor()
+    await checkout.getByRole("button", { name: "查询提交状态", exact: true }).click()
+    await checkout.getByText(checked.message, { exact: true }).waitFor()
+    await checkout.getByRole("button", { name: "返回借书车" }).click()
+    await openCartCheckout(page)
+    await confirmCheckout(page)
+    await checkout.getByRole("button", { name: "确认提交", exact: true }).click()
+    await checkout.getByText(refused, { exact: true }).waitFor()
+    await checkout.getByText(checked.message, { exact: true }).waitFor()
+    assert.deepEqual(submissions, [quoteId])
+    assert.deepEqual(conflictLookups, [])
+    assert.equal(originalReads, 2)
+    checks.push("Open checkout follows a delayed receipt ID and queries the original order without resubmitting")
+  } finally {
+    page.off("request", observeRequest)
+    await page.unroute("**/checkout/**", respond)
+  }
+}
+
+async function verifyUnknownReceiptCount(page, mock, childId) {
+  const key = `zhishudali:checkout-submissions:${childId}:2`
+  const entries = [[crypto.randomUUID(), 3], [crypto.randomUUID(), 0]]
+  const message = "旧确认的提交结果待核对。"
+  const path = "**/checkout/status/*"
+  const respond = (route) => {
+    const id = new URL(route.request().url()).pathname.split("/").pop()
+    if (!entries.some(([savedId]) => savedId === id)) return route.fallback()
+    return route.fulfill({ json: ok({ id, status: "uncertain", cleanup: "pending", count: 0, amount: 0, message }) })
+  }
+  const submissions = mock.submits()
+  await page.route(path, respond)
+  try {
+    await page.evaluate(({ key, entries }) => sessionStorage.setItem(key, JSON.stringify(entries)), { key, entries })
+    for (let visit = 0; visit < 2; visit++) {
+      await page.reload()
+      await page.locator('[data-view="plugin:zhishudali"]').click()
+      await page.getByRole("tab", { name: "我的", exact: true }).click()
+      await page.getByRole("button", { name: "我的订单", exact: true }).click()
+      const cards = page.locator("article").filter({ hasText: message })
+      await cards.getByText("3 册 · 0 元", { exact: true }).waitFor()
+      await cards.getByText("册数待核对 · 0 元", { exact: true }).waitFor()
+      assert.equal(await cards.getByRole("button", { name: "查询提交状态", exact: true }).count(), 2)
+      assert.deepEqual(await page.evaluate((key) => JSON.parse(sessionStorage.getItem(key)), key), entries)
+    }
+    assert.equal(mock.submits(), submissions)
+    checks.push("An uncertain receipt with no server count retains its known book count after two reloads")
+  } finally {
+    await page.unroute(path, respond)
+    await page.evaluate((key) => sessionStorage.removeItem(key), key)
+  }
+}
+
+async function verifyCheckoutMemberBlock(page, mock, childId) {
+  const storageKey = `zhishudali:checkout-submissions:${childId}:2`
+  const blocked = "所选项目有会员操作待核对。"
+  const unsent = "宿主未派发本次请求。"
+  const path = /\/(?:checkout\/(?:submit|status\/[^/]+)|member\/operations\/conflicts)$/
+  const conflictLookups = [], submissions = []
+  let scenario, reads = 0
+  const respond = (route) => {
+    const request = route.request()
+    const url = new URL(request.url()).pathname
+    if (url.endsWith("/member/operations/conflicts")) {
+      conflictLookups.push(request.postDataJSON())
+      return route.fulfill({ json: ok({ items: [] }) })
+    }
+    if (url.endsWith("/checkout/submit")) {
+      submissions.push(request.postDataJSON().id)
+      if (scenario === "blocked")
+        return route.fulfill({ json: { ok: false, error: { code: "MEMBER_TARGET_PENDING", message: blocked } } })
+    } else reads++
+    return route.fulfill({ status: 503, json: {
+      kind: "MEMBER_TARGET_PENDING", error: unsent, dispatchState: "not_dispatched",
+    } })
+  }
+  await page.route(path, respond)
+  try {
+    for (scenario of ["blocked", "unsent", "restored"]) {
+      if (scenario === "restored")
+        await page.evaluate(({ key, id }) => sessionStorage.setItem(key, JSON.stringify([[id, 1]])), { key: storageKey, id: quoteId })
+      const checkout = await openRecoveryCheckout(page, mock)
+      await confirmCheckout(page)
+      await checkout.getByRole("button", { name: "确认提交", exact: true }).click()
+      await checkout.getByText(scenario === "blocked" ? blocked : unsent, { exact: true }).waitFor()
+      if (scenario === "blocked")
+        await checkout.getByRole("button", { name: "重新查找原操作" }).waitFor()
+      const restored = scenario === "restored"
+      await checkout.getByRole("heading", { name: restored ? "提交结果待核对" : "借阅订单未提交" }).waitFor()
+      assert.deepEqual(await page.evaluate((key) => JSON.parse(sessionStorage.getItem(key)), storageKey), restored ? [[quoteId, 1]] : null)
+      assert.equal(submissions.length, scenario === "blocked" ? 1 : 2)
+      assert.deepEqual(conflictLookups, [{ cart: [selectBook], addresses: [{ id: address.id }] }])
+    }
+    assert.ok(reads > 0)
+    checks.push("Only a plugin-confirmed member blocker looks up the checkout targets; restored quotes survive a refused status read")
+  } finally {
+    await page.unroute(path, respond)
+    await page.evaluate((key) => sessionStorage.removeItem(key), storageKey)
+  }
+}
+
+async function verifySavedAddressSelection(page, mock) {
+  const path = /\/(?:checkout\/(?:context|prepare)|member\/(?:addresses(?:\/save)?|operations\/[^/]+))$/
+  const confirmedId = "13", otherId = "12"
+  let scenario, rows, operationId
+  const saves = [], prepares = [], statusReads = []
+  const respond = (route) => {
+    const request = route.request()
+    const url = new URL(request.url()).pathname
+    if (url.endsWith("/member/addresses/save")) {
+      const body = request.postDataJSON()
+      operationId = body.operationId
+      saves.push(operationId)
+      const saved = { ...body.input, id: confirmedId }
+      const concurrent = { ...saved, id: otherId, town: "并发新增街道" }
+      const atSave = [address, concurrent, saved]
+      rows = scenario === "removed" ? [address, concurrent] : atSave
+      if (scenario === "recovered") return route.fulfill({ json: {} })
+      return route.fulfill({ json: ok({ items: atSave, ...(scenario === "legacy" ? {} : { savedAddressId: confirmedId }) }) })
+    }
+    if (url.endsWith("/member/operations/" + operationId)) {
+      statusReads.push(operationId)
+      const unrelated = statusReads.length === 1
+      return route.fulfill({ json: ok({
+        operationId: unrelated ? crypto.randomUUID() : operationId, path: "member/addresses/save",
+        state: "succeeded", savedAddressId: unrelated ? otherId : confirmedId,
+      }) })
+    }
+    if (url.endsWith("/member/addresses")) return route.fulfill({ json: ok({ items: rows }) })
+    if (url.endsWith("/checkout/context")) return route.fulfill({ json: ok({ cart: [cartEntry], addresses: rows, coupons: [coupon] }) })
+    if (url.endsWith("/checkout/prepare")) {
+      const { addressId } = request.postDataJSON()
+      prepares.push(addressId)
+      return route.fulfill({ json: ok({ quote: {
+        id: quoteId, expiresAt: new Date(Date.now() + 180000).toISOString(),
+        address: rows.find((item) => item.id === addressId), count: 1, amount: 0,
+        groups: [{ libraryCode: PUB, libraryName: "预借书库", items: [cartEntry], coupon, amount: 0 }],
+      } }) })
+    }
+    return route.fallback()
+  }
+  await page.route(path, respond)
+  try {
+    for (scenario of ["immediate", "recovered", "legacy", "removed", "list"]) {
+      rows = [address]
+      operationId = undefined
+      const checkout = await openRecoveryCheckout(page, mock)
+      if (scenario === "list") {
+        await checkout.getByRole("button", { name: "返回借书车" }).click()
+        await page.getByRole("button", { name: "收货地址", exact: true }).click()
+        await page.getByRole("button", { name: "新增地址", exact: true }).click()
+      } else {
+        await checkout.getByRole("button", { name: "更改地址" }).click()
+        await page.getByRole("dialog", { name: "更换收货地址" }).getByRole("button", { name: "新增地址" }).click()
+      }
+      const editor = page.getByRole("dialog", { name: "新增地址", exact: true })
+      await editor.getByLabel("收件人姓名").fill("新收件人")
+      await editor.getByLabel("手机号").fill(address.phone)
+      await editor.getByLabel("城市", { exact: true }).selectOption(address.city)
+      await editor.getByLabel("区／县", { exact: true }).selectOption(address.area)
+      await editor.getByLabel("详细地址").fill("已核对的新地址")
+      await editor.getByRole("button", { name: "保存地址" }).click()
+      if (scenario === "recovered") {
+        await editor.getByText(/回执与原操作不一致/).waitFor()
+        assert.ok(await editor.getByRole("button", { name: "保存地址" }).isDisabled())
+        await editor.getByRole("button", { name: "核对操作结果" }).click()
+      }
+      await editor.waitFor({ state: "hidden" })
+      if (scenario === "list") {
+        const list = page.locator(".zsd-addresses")
+        await list.getByText("共 3 个", { exact: true }).waitFor()
+        assert.equal(await list.locator("li").filter({ hasText: "新收件人" }).count(), 2)
+        await list.getByText(/并发新增街道/).waitFor()
+        continue
+      }
+      let expectedId = confirmedId
+      if (scenario === "legacy" || scenario === "removed") {
+        const choose = checkout.getByRole("button", { name: "选择收货地址" })
+        await choose.waitFor()
+        assert.ok(await checkout.getByRole("button", { name: "核对订单" }).isDisabled())
+        await choose.click()
+        const picker = page.getByRole("dialog", { name: "更换收货地址" })
+        assert.equal(await picker.locator("input:checked").count(), 0)
+        expectedId = scenario === "removed" ? otherId : confirmedId
+        await picker.locator(`input[value="${expectedId}"]`).check()
+        await picker.getByRole("button", { name: "使用此地址" }).click()
+      }
+      await checkout.getByText("新收件人", { exact: false }).waitFor()
+      await confirmCheckout(page)
+      await checkout.getByRole("heading", { name: "确认提交借阅订单" }).waitFor()
+      assert.equal(prepares.at(-1), expectedId)
+    }
+    assert.equal(saves.length, 5)
+    assert.deepEqual(statusReads, [saves[1], saves[1]])
+    checks.push("Checkout uses the verified saved address ID, reconciles its own lost response, and requires manual selection for legacy or missing addresses")
+  } finally {
+    await page.unroute(path, respond)
+  }
+}
+
+async function verifyIndependentMemberTargets(page, childId) {
+  const storageKey = `zhishudali:member-operation:${childId}:2`
+  const entries = [
+    { id: crypto.randomUUID(), path: "member/cart/remove", targets: [selectBook] },
+    { id: crypto.randomUUID(), path: "member/favorites/remove", targets: [{ recordId: "101" }] },
+  ]
+  let resolved = false
+  for (const entry of entries) {
+    await page.route(`**/member/operations/${entry.id}`, (route) => route.fulfill({ json: ok({
+      operationId: entry.id, path: entry.path, state: resolved ? "succeeded" : "uncertain",
+      pendingTargets: resolved ? [] : entry.targets,
+    }) }))
+  }
+  const otherEntry = { ...cartEntry, book: records[1], rowRef: crypto.randomBytes(32).toString("base64url") }
+  await page.route("**/member/cart", (route) => route.fulfill({ json: ok({
+    items: [cartEntry, otherEntry],
+  }) }))
+  await page.evaluate(({ storageKey, entries }) => sessionStorage.setItem(storageKey, JSON.stringify(entries)),
+    { storageKey, entries })
+  await page.reload()
+  await page.locator('[data-view="plugin:zhishudali"]').click()
+  await page.getByRole("tab", { name: "我的", exact: true }).click()
+  const check = page.getByRole("button", { name: "核对操作结果", exact: true })
+  await check.nth(1).waitFor()
+  const target = page.locator(".zsd-cart-row").filter({ hasText: book.title })
+  const other = page.locator(".zsd-cart-row").filter({ hasText: records[1].title })
+  assert.ok(await target.getByRole("button").isDisabled())
+  assert.ok(await other.getByRole("button").isEnabled())
+  await other.getByRole("checkbox").check()
+  assert.ok(await page.getByRole("button", { name: "确认借书", exact: true }).isEnabled())
+  resolved = true
+  await check.first().click()
+  await page.waitForFunction((key) => JSON.parse(sessionStorage.getItem(key)).length === 1, storageKey)
+  await check.click()
+  await page.waitForFunction((key) => sessionStorage.getItem(key) === null, storageKey)
+  assert.ok(await target.getByRole("button").isEnabled())
 }
 
 run()

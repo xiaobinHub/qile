@@ -7,7 +7,16 @@ from .regions import GUANGDONG_AREAS
 from .values import LIBRARY_CODE, READER_ID, RECORD_ID, UNSAFE_TEXT, count, identifier, valid_volume
 
 
+def check_list_owner(raw, reader_id):
+    if isinstance(raw, dict) and "readerId" in raw and identifier(raw["readerId"], READER_ID) != reader_id:
+        raise malformed("图书馆返回的列表归属与当前读者不符。")
+
+
 def favorite_entries(raw, reader_id):
+    reader_id = identifier(reader_id, READER_ID)
+    if reader_id is None:
+        raise malformed("图书馆返回的收藏列表归属异常。")
+    check_list_owner(raw, reader_id)
     rows = raw.get("list") if isinstance(raw, dict) else raw
     if raw is None:
         return []
@@ -30,6 +39,7 @@ def cart_entries(raw, reader_id, *, require_owner=True):
     reader_id = identifier(reader_id, READER_ID)
     if reader_id is None:
         raise error
+    check_list_owner(raw, reader_id)
     if isinstance(raw, list):
         groups = raw
     elif require_owner:
@@ -74,9 +84,44 @@ def cart_records(rows):
     return list({cart_key(row): row for row in rows}.values())
 
 
+def cart_memberships(rows):
+    """Index physical rows by the same normalized ID accepted by remove_cart."""
+    by_id = {}
+    for row in rows:
+        delete_id = identifier(row.get("deleteId"), READER_ID)
+        if delete_id is None or (delete_id in by_id and cart_key(by_id[delete_id]) != cart_key(row)):
+            raise malformed("图书馆返回的借书车行标识缺失或对应多条记录。")
+        by_id[delete_id] = row
+    return by_id
+
+
 def cart_selection(row):
     record_id, library, volume = cart_key(row)
     return {"recordId": record_id, "libraryCode": library, "volume": volume}
+
+
+def membership_id(rows, matches):
+    """One unambiguous membership in the reader's list."""
+    selected = [row for row in rows if matches(row)]
+    if len(selected) == 1:
+        key = identifier(selected[0].get("deleteId"), READER_ID)
+        if key and sum(identifier(row.get("deleteId"), READER_ID) == key for row in rows) == 1:
+            return int(key)
+    return None
+
+
+def added_cart_id(rows, action):
+    def same_volume(row):
+        return str(row["recno"]) == action["recordId"] and row["volinfo"] == action["volume"]
+
+    if any(same_volume(row) and row["libraryCode"] != action["libraryCode"] for row in rows):
+        return None
+    return membership_id(rows, same_volume)
+
+
+def original_rows_absent(rows, original_ids):
+    current = {identifier(row.get("deleteId"), READER_ID) for row in rows}
+    return bool(original_ids) and None not in current and current.isdisjoint(map(str, original_ids))
 
 
 def map_favorite(row, cover_hosts=()):

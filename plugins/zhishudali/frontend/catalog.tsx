@@ -173,7 +173,7 @@ function SearchCart({
   const soldOut = !!editions?.length && editions.every((edition) => edition.canLoanCount === 0)
 
   async function add(items: CartAction[]) {
-    if (!operations.canWrite() || !items.length) return
+    if (!operations.canWrite("member/cart/add", { items })) return
     const result = await operations.write<CartAddResult>("member/cart/add", { items })
     if (!api.isCurrent()) return
     const notice = cartResultNotice(result, libraries)
@@ -186,7 +186,7 @@ function SearchCart({
   }
 
   async function prepare(anchor: HTMLButtonElement) {
-    if (lock.current || preparing || soldOut || !operations.canWrite()) return
+    if (lock.current || preparing || soldOut || !operations.active || operations.busy) return
     lock.current = true
     setPreparing(true)
     setError(undefined)
@@ -212,6 +212,10 @@ function SearchCart({
         notify(unavailableCartMessage(groups))
         return
       }
+      if (!free.some((option) => operations.canWrite("member/cart/add", { items: [option.item] }))) {
+        notify("所选册次有操作待核对。")
+        return
+      }
       if (free.length === 1) await add([free[0].item])
       else {
         setSelected([])
@@ -231,7 +235,7 @@ function SearchCart({
       <Button
         className="zsd-book-row-action zsd-search-add"
         variant="outline"
-        disabled={soldOut || preparing}
+        disabled={soldOut || preparing || !operations.active || operations.busy}
         aria-busy={preparing || undefined}
         onClick={(event) => void prepare(event.currentTarget)}
       >

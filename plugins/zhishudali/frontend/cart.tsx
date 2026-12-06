@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { Loader2 } from "lucide-react"
 import { Skeleton } from "@shared/components/ui/skeleton"
-import { useResource, type LibraryApi } from "./api"
+import { RequestError, useResource, type LibraryApi } from "./api"
 import { bookPublication, cartItem, cartKey, cartUnavailable, displayVolume, groupCart, loanLabel } from "./library-model"
 import { memberWriteError, type MemberOperations } from "./member-operations"
 import type { Receipts } from "./receipts"
-import { MAX_BORROW, type CartEntry, type CartKey, type Items, type Library } from "./types"
+import { MAX_BORROW, type CartEntry, type CartKey, type Items, type Library, type MemberState } from "./types"
 import {
   Button,
   CheckRow,
@@ -16,7 +16,8 @@ import {
   useScrollPosition,
 } from "./ui"
 
-const volumeKey = (item: CartKey) => JSON.stringify([item.recordId, item.volume])
+type CartRow = CartEntry & { rowRef: string }
+const volumeKey = ({ book, volume }: CartRow) => JSON.stringify([book.recordId, volume])
 const SKELETON_ROWS = 5
 
 function useInitialArrival(keys: readonly string[]) {
@@ -107,7 +108,13 @@ export function CartPane({
   onCheckout: (items: CartKey[], anchor: HTMLElement) => void
 }) {
   const read = useCallback(
-    () => api.get<Items<CartEntry>>("member/cart"),
+    async () => {
+      const result = await api.get<Items<CartRow>>("member/cart")
+      const refs = result.items.map((entry) => entry.rowRef)
+      if (refs.some((ref) => typeof ref !== "string" || !ref) || new Set(refs).size !== refs.length)
+        throw new RequestError("借书车行标识缺失或重复，请刷新后重试。", "INVALID_RESPONSE")
+      return result
+    },
     [api, operations.revision],
   )
   const resource = useResource(read, active)
@@ -117,20 +124,20 @@ export function CartPane({
   const [removingKey, setRemovingKey] = useState("")
   const [gone, setGone] = useState<Set<string>>(() => new Set())
   const orderRef = useRef<string[]>([])
-  const hiddenAgainst = useRef<CartEntry[] | undefined>(undefined)
+  const hiddenAgainst = useRef<CartRow[] | undefined>(undefined)
   const { ref, onScroll } = useScrollPosition(active)
   const entries = resource.data?.items
   const visibleEntries = useMemo(() => {
-    const list = (entries ?? []).filter((entry) => !gone.has(cartKey(cartItem(entry))))
-    const byKey = new Map(list.map((entry) => [cartKey(cartItem(entry)), entry] as const))
+    const list = (entries ?? []).filter((entry) => !gone.has(entry.rowRef))
+    const byKey = new Map(list.map((entry) => [entry.rowRef, entry] as const))
     const kept = orderRef.current.flatMap((key) => {
       const entry = byKey.get(key)
       return entry ? [entry] : []
     })
-    const seen = new Set(kept.map((entry) => cartKey(cartItem(entry))))
-    const fresh = list.filter((entry) => !seen.has(cartKey(cartItem(entry))))
+    const seen = new Set(kept.map((entry) => entry.rowRef))
+    const fresh = list.filter((entry) => !seen.has(entry.rowRef))
     const next = [...kept, ...fresh]
-    orderRef.current = next.map((entry) => cartKey(cartItem(entry)))
+    orderRef.current = next.map((entry) => entry.rowRef)
     return next
   }, [entries, gone])
   const groups = groupCart(visibleEntries, libraries).map((group) => ({
@@ -140,32 +147,25 @@ export function CartPane({
     ),
   }))
   const arrival = useInitialArrival(
-    groups.flatMap((group) => group.items.map((entry) => cartKey(cartItem(entry)))),
+    groups.flatMap((group) => group.items.map((entry) => entry.rowRef)),
   )
   const eligible = useMemo(
     () =>
       new Map(
-        (entries ?? [])
+        visibleEntries
           .filter((entry) => !cartUnavailable(entry))
-          .map((entry) => {
-            const item = cartItem(entry)
-            return [cartKey(item), item]
-          }),
+          .map((entry) => [entry.rowRef, entry]),
       ),
-    [entries],
+    [visibleEntries],
   )
   const chosen = [...selected].flatMap((key) => {
     const item = eligible.get(key)
     return item ? [item] : []
   })
+  const chosenItems = chosen.map(cartItem)
   const writable = active && !resource.loading && !resource.error
   const canSelect = writable
-  const removeReady =
-    active &&
-    !!entries &&
-    !resource.error &&
-    !operations.pending &&
-    (!operations.busy || !!removingKey)
+  const removeReady = active && !!entries && !resource.error
 
   useEffect(() => {
     if (entries)
@@ -181,12 +181,12 @@ export function CartPane({
     setGone(new Set())
   }, [entries, resource.loading, gone])
 
-  function toggleMany(candidates: CartKey[], check: boolean) {
-    const next = new Set(chosen.map(cartKey))
+  function toggleMany(candidates: CartRow[], check: boolean) {
+    const next = new Set(chosen.map((entry) => entry.rowRef))
     const volumes = new Set(chosen.map(volumeKey))
     let capped = false
     for (const item of candidates) {
-      const key = cartKey(item)
+      const key = item.rowRef
       if (!check) next.delete(key)
       else if (!volumes.has(volumeKey(item))) {
         if (next.size >= MAX_BORROW) capped = true
@@ -200,33 +200,35 @@ export function CartPane({
     setLimitNotice(capped)
   }
 
-  function toggleOne(item: CartKey, check: boolean) {
+  function toggleOne(item: CartRow, check: boolean) {
     const next = new Set(
-      chosen.filter((previous) => volumeKey(previous) !== volumeKey(item)).map(cartKey),
+      chosen.filter((previous) => volumeKey(previous) !== volumeKey(item)).map((entry) => entry.rowRef),
     )
     if (check && next.size >= MAX_BORROW) {
       setLimitNotice(true)
       return
     }
-    if (check) next.add(cartKey(item))
+    if (check) next.add(item.rowRef)
     setSelected(next)
     setLimitNotice(false)
   }
 
-  function checkGroup(candidates: CartKey[]): boolean | "indeterminate" {
-    const current = candidates.filter((item) => selected.has(cartKey(item))).length
+  function checkGroup(candidates: CartRow[]): boolean | "indeterminate" {
+    const current = candidates.filter((item) => selected.has(item.rowRef)).length
     if (!current) return false
     return current === candidates.length ? true : "indeterminate"
   }
 
-  async function remove(item: CartKey) {
-    const key = cartKey(item)
-    if (removingKey || !operations.canWrite()) return
+  async function remove(entry: CartRow) {
+    const key = entry.rowRef
+    const item = { ...cartItem(entry), rowRef: key }
+    if (removingKey || !operations.canWrite("member/cart/remove", item)) return
     setRemovingKey(key)
     setError("")
     try {
-      await operations.write("member/cart/remove", item)
+      const response = await operations.write<{ state?: MemberState }>("member/cart/remove", item)
       if (!api.isCurrent()) return
+      const readded = response.state?.cart.some((row) => cartKey(row) === cartKey(item))
       hiddenAgainst.current = entries
       setGone((previous) => new Set(previous).add(key))
       setSelected((previous) => {
@@ -235,9 +237,12 @@ export function CartPane({
         next.delete(key)
         return next
       })
-      notify("已移出借书车。")
+      notify(readded ? "原借书车记录已移出，这一册已重新加入。" : "已移出借书车。")
     } catch (cause) {
-      if (api.isCurrent()) setError(memberWriteError(cause))
+      if (api.isCurrent()) {
+        setError(memberWriteError(cause))
+        if (cause instanceof RequestError && cause.code === "CART_ROW_CHANGED") resource.refresh()
+      }
     } finally {
       if (api.isCurrent()) setRemovingKey("")
     }
@@ -261,7 +266,9 @@ export function CartPane({
         )}
         {groups.map((group) => {
           const items = group.items
-          const groupEligible = items.filter((entry) => !cartUnavailable(entry)).map(cartItem)
+          const groupEligible = items.filter(
+            (entry) => !cartUnavailable(entry) && operations.canCheckout([cartItem(entry)]),
+          )
           return (
             <section className="zsd-cart-group" key={group.code}>
               <div className="zsd-cart-group-head">
@@ -283,12 +290,12 @@ export function CartPane({
               <div className="zsd-cart-list">
                 {items.map((entry) => {
                   const item = cartItem(entry)
-                  const key = cartKey(item)
+                  const key = entry.rowRef
                   const unavailable = cartUnavailable(entry)
                   const label = entry.volumeLabel || entry.volume
                   const book = entry.book
                   const conflict = chosen.find(
-                    (choice) => volumeKey(choice) === volumeKey(item) && cartKey(choice) !== key,
+                    (choice) => volumeKey(choice) === volumeKey(entry) && choice.rowRef !== key,
                   )
                   const arriveIndex = arrival.get(key)
                   const removing = removingKey === key
@@ -313,9 +320,9 @@ export function CartPane({
                       <CheckRow
                         className="zsd-cart-check zsd-check-icon"
                         checked={selected.has(key)}
-                        disabled={!canSelect || !!unavailable}
+                        disabled={!canSelect || !!unavailable || (!selected.has(key) && !operations.canCheckout([item]))}
                         aria-label={`${book.title} ${label} ${group.name}`}
-                        onCheckedChange={(check) => toggleOne(item, check === true)}
+                        onCheckedChange={(check) => toggleOne(entry, check === true)}
                       >
                         <span className="zsd-sr-only">
                           {book.title} {label}
@@ -334,8 +341,8 @@ export function CartPane({
                           className="zsd-cart-remove"
                           aria-label={`从借书车删除《${book.title}》${label}`}
                           aria-busy={removing || undefined}
-                          disabled={removing || !removeReady}
-                          onClick={() => void remove(item)}
+                          disabled={removing || !removeReady || !operations.canWrite("member/cart/remove", item)}
+                          onClick={() => void remove(entry)}
                         >
                           <span>删除</span>
                           {removing && (
@@ -370,8 +377,8 @@ export function CartPane({
             </Button>
           )}
           <Button
-            disabled={!chosen.length || !canSelect || operations.blocked}
-            onClick={(event) => onCheckout(chosen, event.currentTarget)}
+            disabled={!chosen.length || !canSelect || !operations.canCheckout(chosenItems)}
+            onClick={(event) => onCheckout(chosenItems, event.currentTarget)}
           >
             确认借书
           </Button>

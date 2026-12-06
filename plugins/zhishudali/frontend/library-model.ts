@@ -27,8 +27,8 @@ export const cartItem = ({ book, volume }: CartEntry): CartKey => ({
   volume,
 })
 
-export function groupCart(entries: CartEntry[], libraries: Library[]) {
-  const groups = new Map<string, { code: string; name: string; items: CartEntry[] }>()
+export function groupCart<T extends CartEntry>(entries: T[], libraries: Library[]) {
+  const groups = new Map<string, { code: string; name: string; items: T[] }>()
   for (const entry of entries) {
     const code = entry.book.libCode
     let group = groups.get(code)

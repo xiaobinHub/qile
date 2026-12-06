@@ -18,10 +18,11 @@ CATALOG_ROUTES = {
     'catalog/categories': 'GET', 'catalog/libraries': 'GET', 'catalog/find': 'POST', 'catalog/search': 'POST',
     'catalog/detail': 'POST',
 }
+MEMBER_CONFLICTS = 'member/operations/conflicts'
 READ_ROUTES = CATALOG_ROUTES | {
     'member/favorites': 'GET', 'member/cart': 'GET', 'member/state': 'GET',
     'member/addresses': 'GET', 'member/coupons': 'GET', 'orders/history': 'POST', 'orders/logistics': 'POST',
-    'checkout/context': 'GET', 'checkout/receipts': 'GET',
+    'checkout/context': 'GET', 'checkout/receipts': 'GET', MEMBER_CONFLICTS: 'POST',
 }
 MEMBER_WRITES = {'member/favorites/add', 'member/favorites/remove', 'member/cart/add', 'member/cart/remove',
                  'member/addresses/save', 'member/addresses/default', 'member/addresses/remove'}
@@ -70,7 +71,8 @@ def handle(call, client, path, method, body):
         raise LibraryError('BINDING_CHANGED', '请刷新图书馆连接后再继续。')
     revision, path = scoped.groups()
     read = READ_ROUTES.get(path) == method or (
-        method == 'GET' and path != MEMBER_CLOSE and path.startswith(('checkout/status/', 'member/operations/')))
+        method == 'GET' and path not in (MEMBER_CLOSE, MEMBER_CONFLICTS)
+        and path.startswith(('checkout/status/', 'member/operations/')))
     close = method == 'POST' and path == MEMBER_CLOSE
     write = method == 'POST' and path in MEMBER_WRITES | CHECKOUT_WRITES
     if not read and not write and not close:
@@ -88,6 +90,10 @@ def handle(call, client, path, method, body):
         raise LibraryError('BINDING_CHANGED', '图书馆账号已改变，请重新确认操作。')
     if session['status'] != 'connected':
         raise LibraryError('RECONNECT_REQUIRED', '请先连接佛山图书馆读者证。')
+    if path == 'checkout/submit':
+        receipt = Checkout(client, session, None, Journal(call, session, deadline)).status(body['id'], before_submit=True)
+        if receipt is not None:
+            return _verify_binding(call, session, receipt)
     if not receipt_route:
         session = auth.connected(call, client, session, deadline)
     try:
@@ -104,7 +110,10 @@ def handle(call, client, path, method, body):
 
 
 def _verified_response(call, client, session, path, body, deadline):
-    result = _with_session(call, client, session, path, body, deadline)
+    return _verify_binding(call, session, _with_session(call, client, session, path, body, deadline))
+
+
+def _verify_binding(call, session, result):
     call('library.verify-binding', {field: session[field] for field in ('bindingRevision', 'credentialId')})
     return result
 
@@ -113,8 +122,13 @@ def _with_session(call, client, session, path, body, deadline):
     journal = Journal(call, session, deadline)
     if path == MEMBER_CLOSE:
         return member_writes.close_unstarted(journal, body['operationId'], body['path'])
+    if path == MEMBER_CONFLICTS:
+        return member_writes.conflicts(journal, body)
     if path.startswith('member/operations/'):
-        return member_writes.status(journal, path.removeprefix('member/operations/'))
+        def member_view():
+            reader = client.reader(session['binding'], session['token'])
+            return LibraryView(client, session['token'], reader, reference_key=session['referenceKey'])
+        return member_writes.status(journal, path.removeprefix('member/operations/'), member_view)
     if path == 'checkout/receipts':
         return Checkout(client, session, None, journal).receipts()
     if path.startswith('checkout/status/'):

@@ -32,6 +32,7 @@ from lele_growth.plugins.events import EventDispatcher
 from lele_growth.plugins.gateway import PluginGateway, ContextSigner
 from lele_growth.plugins.policy import active_context, assert_fences, rows_dict
 from lele_growth.plugins.private_bridge import PluginBridge
+from lele_growth.plugins.private_store import purge_expired_library_quotes
 from lele_growth.plugins.scheduler import PluginScheduler
 from lele_growth.plugins.supervisor import PluginSupervisor, plugin_root, private_directory, socket_root
 from lele_growth.plugins.dev_mode import DevRegistry, WorkerAdmissions, installed_release
@@ -240,11 +241,15 @@ class PluginRuntimeService:
             return None
 
     def _loop(self):
+        next_quote_cleanup = 0
         while not self.stopped.is_set():
             self._stage('lease-recovery', self.scheduler.reap)
             self._stage('scheduling', self.scheduler.schedule_due)
             self._stage('events', self.events.dispatch)
             self._stage('reconcile', self.reconcile)
+            if time.monotonic() >= next_quote_cleanup:
+                self._stage('expired-library-quotes', lambda: self.service.transaction(purge_expired_library_quotes))
+                next_quote_cleanup = time.monotonic() + 60
             for plugin_id in {key[0] for key in self.enabled}:
                 try:
                     development = self.development.read(plugin_id)

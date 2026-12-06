@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { errorText, newOperationId, RequestError, type LibraryApi } from "./api"
-import type { OperationResult } from "./types"
+import type { CartKey, OperationResult } from "./types"
 import { Button, Notice } from "./ui"
 
 const memberWriteLabels = {
@@ -14,9 +14,29 @@ const memberWriteLabels = {
 }
 
 type MemberWritePath = keyof typeof memberWriteLabels
-type Operation = { id: string; path: MemberWritePath; label: string }
-type Pending = Operation & { message: string }
-type WriteOutcome = { failed?: { message?: string; uncertain?: boolean } }
+type MemberTarget = {
+  recordId?: string
+  libraryCode?: string
+  volume?: string
+  id?: string
+  setsDefault?: true
+}
+type MemberInput = MemberTarget & { items?: CartKey[]; input?: { isDefault?: boolean } }
+type Operation = { id: string; path: MemberWritePath; targets?: MemberTarget[] }
+export type AddressSaveResult = { savedAddressId?: string }
+type Pending = Operation & {
+  phase: "sending" | "checking" | "pending"
+  message: string
+  onAddressSaved?: (result: AddressSaveResult) => void
+}
+type ConflictTargets = Partial<Record<"cart" | "favorites" | "addresses", MemberTarget[]>>
+type Lookup = { key: string; targets: ConflictTargets; loading: boolean; message: string }
+type MemberStatus = OperationResult & AddressSaveResult & {
+  operationId?: string
+  path?: string
+  pendingTargets?: unknown
+}
+type WriteOutcome = { failed?: { action?: unknown; uncertain?: boolean } }
 
 const pendingMessage = "暂未确认操作结果。"
 const checkingMessage = "正在查询原操作结果…"
@@ -32,21 +52,98 @@ const ambiguousCodes = new Set([
   "plugin_context_revoked",
 ])
 
-function readStoredOperation(key: string): Pending | undefined {
-  try {
-    const stored = sessionStorage.getItem(key)
-    if (!stored) return
-    const { id, path, label } = JSON.parse(stored) as Operation
-    if (
-      typeof id === "string" &&
-      /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) &&
-      typeof path === "string" &&
-      Object.hasOwn(memberWriteLabels, path) &&
-      label === memberWriteLabels[path]
+function category(path: MemberWritePath) {
+  return path.split("/")[1]
+}
+
+function parseTargets(path: MemberWritePath, value: unknown): MemberTarget[] | undefined {
+  if (!Array.isArray(value)) return
+  const targets: MemberTarget[] = []
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return
+    switch (category(path)) {
+      case "cart":
+        if (
+          typeof item.recordId !== "string" ||
+          !item.recordId ||
+          typeof item.libraryCode !== "string" ||
+          !item.libraryCode ||
+          typeof item.volume !== "string" ||
+          !item.volume
+        )
+          return
+        targets.push({
+          recordId: item.recordId,
+          libraryCode: item.libraryCode,
+          volume: item.volume,
+        })
+        break
+      case "favorites":
+        if (typeof item.recordId !== "string" || !item.recordId) return
+        targets.push({ recordId: item.recordId })
+        break
+      default:
+        if (item.id !== undefined && (typeof item.id !== "string" || !item.id)) return
+        if (!item.id && path !== "member/addresses/save") return
+        targets.push({
+          ...(item.id ? { id: item.id } : {}),
+          ...(item.setsDefault ? { setsDefault: true } : {}),
+        })
+    }
+  }
+  return targets
+}
+
+function writeTargets(path: MemberWritePath, body: MemberInput) {
+  if (path === "member/cart/add") return parseTargets(path, body.items)
+  if (category(path) === "addresses")
+    return parseTargets(path, [
+      { id: body.id, setsDefault: path.endsWith("/default") || body.input?.isDefault },
+    ])
+  return parseTargets(path, [body])
+}
+
+function overlaps(group: string, a: MemberTarget, b: MemberTarget) {
+  if (group === "cart") return a.recordId === b.recordId && a.volume === b.volume
+  if (group === "favorites") return a.recordId === b.recordId
+  return a.id === b.id || !!(a.setsDefault && b.setsDefault)
+}
+
+function conflicts(entries: Pending[], group: string, targets: MemberTarget[]) {
+  return (
+    targets.length > 0 &&
+    entries.some(
+      (entry) =>
+        category(entry.path) === group &&
+        (entry.targets === undefined ||
+          entry.targets.some((target) => targets.some((other) => overlaps(group, target, other)))),
     )
-      return { id, path, label, message: checkingMessage }
+  )
+}
+
+function readOperation(id: unknown, path: unknown, targets: unknown): Operation | undefined {
+  if (
+    typeof id !== "string" ||
+    !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ||
+    typeof path !== "string" ||
+    !Object.hasOwn(memberWriteLabels, path)
+  )
+    return
+  const writePath = path as MemberWritePath
+  return { id, path: writePath, targets: parseTargets(writePath, targets) }
+}
+
+function readOperations(key: string): Pending[] {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(key) ?? "[]")
+    const entries = new Map<string, Pending>()
+    for (const item of Array.isArray(raw) ? raw : [raw]) {
+      const entry = readOperation(item?.id, item?.path, item?.targets)
+      if (entry) entries.set(entry.id, { ...entry, phase: "pending", message: checkingMessage })
+    }
+    return [...entries.values()]
   } catch {
-    // An unavailable or invalid journal does not provide an operation to recover.
+    return []
   }
 }
 
@@ -61,36 +158,113 @@ export function useMemberOperations(
   bindingRevision: number,
 ) {
   const storageKey = `zhishudali:member-operation:${encodeURIComponent(childId)}:${bindingRevision}`
-  const [revision, setRevision] = useState(0)
-  const [pending, setPending] = useState(() => readStoredOperation(storageKey))
+  const [entries, setEntries] = useState(() => readOperations(storageKey))
+  const current = useRef(entries)
   const [busy, setBusy] = useState(false)
-  const pendingRef = useRef<Pending | undefined>(pending)
-  const lock = useRef(false)
+  const sending = useRef(false)
+  const checking = useRef(new Set<string>())
+  const finding = useRef(new Set<string>())
+  const [lookups, setLookups] = useState<Lookup[]>([])
+  const [revision, setRevision] = useState(0)
   const refresh = useCallback(() => setRevision((value) => value + 1), [])
 
-  const updatePending = useCallback((value?: Pending) => {
-    pendingRef.current = value
-    setPending(value)
-  }, [])
+  const save = useCallback(
+    (next: Pending[], required = false) => {
+      try {
+        if (next.length)
+          sessionStorage.setItem(
+            storageKey,
+            JSON.stringify(next.map(({ id, path, targets }) => ({ id, path, targets }))),
+          )
+        else sessionStorage.removeItem(storageKey)
+      } catch {
+        if (required)
+          throw new RequestError(
+            "浏览器无法保留操作编号，请开启会话存储后再试。",
+            "STORAGE_UNAVAILABLE",
+          )
+      }
+      current.current = next
+      setEntries(next)
+    },
+    [storageKey],
+  )
 
-  const clearPending = useCallback(() => {
+  const update = useCallback(
+    (id: string, change?: Partial<Pending>) => {
+      save(
+        change
+          ? current.current.map((item) => (item.id === id ? { ...item, ...change } : item))
+          : current.current.filter((item) => item.id !== id),
+      )
+    },
+    [save],
+  )
+
+  async function findConflicts(targets: ConflictTargets) {
+    const key = JSON.stringify(targets)
+    if (!api.isCurrent() || finding.current.has(key)) return
+    finding.current.add(key)
+    const report = (message: string, loading: boolean) =>
+      setLookups((previous) => [
+        ...previous.filter((item) => item.key !== key),
+        { key, targets, message, loading },
+      ])
+    report("正在查找此项目的原操作…", true)
     try {
-      sessionStorage.removeItem(storageKey)
-    } catch {
-      // A retained identifier can still be checked against its final server state.
+      const { items } = await api.post<{ items: MemberStatus[] }>(
+        "member/operations/conflicts",
+        targets,
+      )
+      api.requireCurrent()
+      if (!Array.isArray(items)) throw new RequestError("会员回执格式不正确。", "INVALID_RESPONSE")
+      const merged = new Map(current.current.map((entry) => [entry.id, entry]))
+      for (const item of items) {
+        const entry = readOperation(item.operationId, item.path, item.pendingTargets)
+        if (!entry) throw new RequestError("会员回执格式不正确。", "INVALID_RESPONSE")
+        const previous = merged.get(entry.id)
+        if (previous) {
+          if (previous.path !== entry.path) throw new RequestError("回执与原操作不一致。", "OPERATION_CONFLICT")
+          merged.set(entry.id, { ...previous, targets: entry.targets })
+        } else
+          merged.set(entry.id, {
+            ...entry,
+            phase: "pending",
+            message: item.message || pendingMessage,
+          })
+      }
+      if (items.length) {
+        save([...merged.values()])
+        dismissLookup(key)
+      } else report("当前儿童和读者证下没有可核对的原操作。", false)
+    } catch (error) {
+      if (api.isCurrent()) report(errorText(error), false)
+    } finally {
+      finding.current.delete(key)
     }
-    updatePending(undefined)
-  }, [storageKey, updatePending])
+  }
 
-  const checkResult = useCallback(
-    async (operation: Operation, closeUnstarted: boolean) => {
-      updatePending({ ...operation, message: checkingMessage })
+  function dismissLookup(key: string) {
+    setLookups((previous) => previous.filter((item) => item.key !== key))
+  }
+
+  const check = useCallback(
+    async (id: string, closeUnstarted = true) => {
+      const operation = current.current.find((item) => item.id === id)
+      if (
+        !active ||
+        !api.isCurrent() ||
+        !operation ||
+        operation.phase === "sending" ||
+        checking.current.has(id)
+      )
+        return
+      checking.current.add(id)
+      update(id, { phase: "checking", message: checkingMessage })
       try {
         const find = async () => {
           try {
-            return await api.get<OperationResult>(
-              `member/operations/${encodeURIComponent(operation.id)}`,
-            )
+            return await api.get<MemberStatus>(`member/operations/${encodeURIComponent(id)}`)
           } catch (error) {
             if (error instanceof RequestError && error.code === "OPERATION_NOT_FOUND") return
             throw error
@@ -98,121 +272,150 @@ export function useMemberOperations(
         }
         let result = await find()
         if (closeUnstarted && !result) result = await find()
-        if (closeUnstarted && (!result || result.state === "prepared")) {
-          result = await api.post<OperationResult>("member/operations/close-if-unstarted", {
-            operationId: operation.id,
+        if (closeUnstarted && (!result || result.state === "prepared"))
+          result = await api.post<MemberStatus>("member/operations/close-if-unstarted", {
+            operationId: id,
             path: operation.path,
           })
-        }
         if (!api.isCurrent()) return
-        switch (result?.state) {
-          case "succeeded":
-          case "cancelled":
-          case "failed":
-          case "partially_succeeded":
-            refresh()
-            if (result.state === "partially_succeeded" && result.uncertain) {
-              updatePending({ ...operation, message: "部分操作已成功，其余结果待确认。" })
-            } else {
-              clearPending()
-              notify(
-                {
-                  succeeded: `${operation.label}已确认。`,
-                  cancelled: result.message || "原操作未发送，可以重新操作。",
-                  failed: result.message || `${operation.label}未成功。`,
-                  partially_succeeded: "部分操作已成功，请查看最新列表。",
-                }[result.state],
-              )
+        if (
+          (result?.operationId && result.operationId !== id) ||
+          (result?.path && result.path !== operation.path)
+        )
+          throw new RequestError("回执与原操作不一致。", "OPERATION_CONFLICT")
+
+        const label = memberWriteLabels[operation.path]
+        if (
+          result &&
+          (["succeeded", "cancelled", "failed"].includes(result.state) ||
+            (result.state === "partially_succeeded" && !result.uncertain))
+        ) {
+          update(id)
+          refresh()
+          if (result.state === "succeeded") {
+            notify(`${label}已确认。`)
+            if (operation.path === "member/addresses/save") {
+              const sameOperation = result.operationId === id && result.path === operation.path
+              operation.onAddressSaved?.(sameOperation ? result : {})
             }
-            break
-          default:
-            updatePending({
-              ...operation,
-              message:
-                result?.message ||
-                (result?.state === "prepared" || result?.state === "dispatching"
+          } else if (result.state === "partially_succeeded")
+            notify(result.message || "部分操作已成功，请查看最新列表。")
+          else
+            notify(
+              result.message ||
+                (result.state === "cancelled"
+                  ? "原操作未发送，可以重新操作。"
+                  : `${label}未成功。`),
+            )
+        } else {
+          const targets = parseTargets(operation.path, result?.pendingTargets)
+          update(id, {
+            ...(result ? { targets } : {}),
+            phase: "pending",
+            message:
+              result?.message ||
+              (result?.state === "partially_succeeded"
+                ? "部分操作已成功，其余结果待确认。"
+                : result?.state === "prepared" || result?.state === "dispatching"
                   ? "操作仍在处理中，请稍后查询。"
                   : pendingMessage),
-            })
+          })
+          if (result?.state === "partially_succeeded") refresh()
         }
       } catch (error) {
-        if (api.isCurrent()) updatePending({ ...operation, message: errorText(error) })
+        if (api.isCurrent()) update(id, { phase: "pending", message: errorText(error) })
+      } finally {
+        checking.current.delete(id)
       }
     },
-    [api, clearPending, notify, refresh, updatePending],
+    [active, api, notify, refresh, update],
   )
 
-  const check = useCallback(async () => {
-    const operation = pendingRef.current
-    if (!active || !api.isCurrent() || !operation || lock.current) return
-    lock.current = true
-    setBusy(true)
-    try {
-      await checkResult(operation, true)
-    } finally {
-      lock.current = false
-      if (api.isCurrent()) setBusy(false)
-    }
-  }, [active, api, checkResult])
-
   useEffect(() => {
-    void check()
-  }, [check])
+    if (!active) return
+    for (const entry of current.current) void check(entry.id)
+  }, [active, check])
 
-  function canWrite() {
-    return active && api.isCurrent() && !lock.current && !pendingRef.current
+  function available() {
+    return active && api.isCurrent() && !sending.current
   }
 
-  async function send<T>(operation: Operation, body: object): Promise<T> {
-    const { id, path, label } = operation
-    try {
-      sessionStorage.setItem(storageKey, JSON.stringify({ id, path, label }))
-    } catch {
-      throw new RequestError(
-        "浏览器无法保留操作编号，请开启会话存储后再试。",
-        "STORAGE_UNAVAILABLE",
-      )
-    }
-    lock.current = true
+  function canWrite(path: MemberWritePath, body: MemberInput) {
+    const targets = writeTargets(path, body)
+    return available() && !!targets?.length && !conflicts(current.current, category(path), targets)
+  }
+
+  function canCheckout(items: CartKey[], addressId?: string) {
+    return (
+      available() &&
+      !conflicts(current.current, "cart", items) &&
+      (!addressId || !conflicts(current.current, "addresses", [{ id: addressId }]))
+    )
+  }
+
+  async function write<T>(
+    path: MemberWritePath,
+    body: MemberInput,
+    onAddressSaved?: (result: AddressSaveResult) => void,
+  ): Promise<T> {
+    if (!canWrite(path, body))
+      throw new RequestError("此项目有操作待核对。", "OPERATION_IN_PROGRESS")
+    const id = newOperationId()
+    save(
+      [
+        ...current.current,
+        { id, path, targets: writeTargets(path, body), phase: "sending", message: "", onAddressSaved },
+      ],
+      true,
+    )
+    sending.current = true
     setBusy(true)
     try {
-      const result = await api.post<T>(path, { ...body, operationId: id })
+      let result: T
+      try {
+        result = await api.post<T>(path, { ...body, operationId: id })
+      } finally {
+        sending.current = false
+        if (api.isCurrent()) setBusy(false)
+      }
       api.requireCurrent()
-      const outcome = result as WriteOutcome | undefined
       refresh()
-      if (outcome?.failed?.uncertain) await checkResult(operation, false)
-      else clearPending()
+      const failure = (result as WriteOutcome | undefined)?.failed
+      if (failure?.uncertain) {
+        const targets = parseTargets(path, [failure.action])
+        update(id, { phase: "pending", ...(targets ? { targets } : {}) })
+        void check(id, false)
+      } else update(id)
       return result
     } catch (error) {
       if (!api.isCurrent()) throw error
       if (
         error instanceof RequestError &&
+        !["MEMBER_TARGET_PENDING", "OPERATION_IN_PROGRESS"].includes(error.code) &&
         error.dispatchState !== "not_dispatched" &&
         (error.transport || ambiguousCodes.has(error.code))
       ) {
-        await checkResult(operation, false)
+        update(id, { phase: "pending" })
+        void check(id, false)
         throw new RequestError(pendingMessage, "ACTION_UNCONFIRMED", id)
       }
-      clearPending()
+      update(id)
+      if (error instanceof RequestError && error.code === "MEMBER_TARGET_PENDING")
+        void findConflicts({ [category(path)]: writeTargets(path, body) })
       throw error
-    } finally {
-      lock.current = false
-      if (api.isCurrent()) setBusy(false)
     }
-  }
-
-  async function write<T>(path: MemberWritePath, body: object): Promise<T> {
-    if (!canWrite()) throw new RequestError("请先核对上一项操作。", "OPERATION_IN_PROGRESS")
-    return send<T>({ id: newOperationId(), path, label: memberWriteLabels[path] }, body)
   }
 
   return {
     revision,
-    pending,
+    pending: entries.filter((entry) => entry.phase !== "sending"),
+    lookups,
+    findConflicts,
+    dismissLookup,
     busy,
     active,
-    blocked: !active || busy || !!pending,
     canWrite,
+    canCheckout,
     write,
     refresh,
     check,
@@ -221,21 +424,60 @@ export function useMemberOperations(
 
 export type MemberOperations = ReturnType<typeof useMemberOperations>
 
+function targetLabel(entry: Pending) {
+  const { targets = [] } = entry
+  const target = targets[0]
+  if (!target) return ""
+  const name = target.recordId
+    ? [`书目 ${target.recordId}`, target.libraryCode, target.volume].filter(Boolean).join(" · ")
+    : target.id
+      ? `地址 ${target.id}`
+      : "新增地址"
+  return targets.length > 1 ? `${name} 等 ${targets.length} 项` : name
+}
+
 export function OperationNotice({ operations }: { operations: MemberOperations }) {
-  return operations.pending ? (
-    <Notice>
-      <div className="zsd-spread">
-        <span>
-          {operations.pending.label} · {operations.pending.message}
-        </span>
-        <Button
-          variant="outline"
-          disabled={!operations.active || operations.busy}
-          onClick={() => void operations.check()}
-        >
-          {operations.busy ? "正在核对…" : "核对操作结果"}
-        </Button>
-      </div>
-    </Notice>
-  ) : null
+  return (
+    <>
+      {operations.lookups.map((lookup) => (
+        <Notice key={lookup.key}>
+          <div className="zsd-spread">
+            <span>{lookup.message}</span>
+            {!lookup.loading && (
+              <div className="zsd-wrap">
+                <Button
+                  variant="outline"
+                  disabled={!operations.active}
+                  onClick={() => void operations.findConflicts(lookup.targets)}
+                >
+                  重新查找原操作
+                </Button>
+                <Button variant="ghost" onClick={() => operations.dismissLookup(lookup.key)}>
+                  关闭
+                </Button>
+              </div>
+            )}
+          </div>
+        </Notice>
+      ))}
+      {operations.pending.map((entry) => (
+        <Notice key={entry.id}>
+          <div className="zsd-spread">
+            <span>
+              {[memberWriteLabels[entry.path], targetLabel(entry), entry.message]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
+            <Button
+              variant="outline"
+              disabled={!operations.active || entry.phase === "checking"}
+              onClick={() => void operations.check(entry.id)}
+            >
+              {entry.phase === "checking" ? "正在核对…" : "核对操作结果"}
+            </Button>
+          </div>
+        </Notice>
+      ))}
+    </>
+  )
 }

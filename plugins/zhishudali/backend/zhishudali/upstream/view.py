@@ -1,4 +1,6 @@
+from collections import Counter
 from datetime import datetime, timezone
+from hmac import compare_digest
 
 from .catalog import (
     SEARCH_LIBRARIES, biblio_snapshot, book_identity, canonical_biblio, fields, find_query, input_id,
@@ -8,12 +10,15 @@ from .catalog import (
 from .client import _profile_matches
 from .errors import LibraryError, expired, invalid, malformed, unconfirmed
 from .members import (
-    address_payload, address_records, cart_entries, cart_key, cart_records, cart_selection,
+    added_cart_id, address_payload, address_records, cart_entries, cart_key, cart_memberships, cart_records, cart_selection,
+    check_list_owner,
     favorite_entries, favorite_records, map_cart_entry, map_coupons, map_favorite,
-    normalize_address, public_addresses,
+    membership_id, normalize_address, original_rows_absent, public_addresses,
 )
 from .orders import history_query, map_history, map_logistics
-from .references import BOOK_PURPOSE, BOOK_REFERENCE_LIMIT, make_reference, verify_reference
+from .references import (
+    BOOK_PURPOSE, BOOK_REFERENCE_LIMIT, cart_row_reference, make_reference, valid_cart_row_reference, verify_reference,
+)
 from .values import LIBRARY_CODE, MAX_CART_BATCH, ORDER_ID, READER_ID, RECORD_ID, WAYBILL, display, identifier, valid_volume
 
 
@@ -43,6 +48,46 @@ def _selection(body, *, cart, add):
     return action
 
 
+def member_targets(path, body):
+    """Validate the request and retain only the identifiers used for admission and readback."""
+    if path == "member/cart/add":
+        fields(body, ("items",), ("items",))
+        items = body["items"]
+        if not isinstance(items, list) or not 1 <= len(items) <= MAX_CART_BATCH:
+            raise invalid(f"每次请选择 1 至 {MAX_CART_BATCH} 册图书。")
+        actions = [_selection(item, cart=True, add=True) for item in items]
+        exact = {(item["recordId"], item["libraryCode"], item["volume"]) for item in actions}
+        if len(exact) != len(actions):
+            raise invalid("所选册次重复，请调整后重试。")
+        if len({(record_id, volume) for record_id, _, volume in exact}) != len(actions):
+            raise LibraryError("CART_SELECTION_CONFLICT", "同一册只能选择一个书库。")
+        return actions
+    if path == "member/cart/remove":
+        if isinstance(body, dict) and "rowRef" in body:
+            selection = dict(body)
+            reference = selection.pop("rowRef")
+            if not valid_cart_row_reference(reference):
+                raise invalid("借书车行标识无效，请刷新借书车后重试。")
+            return [{**_selection(selection, cart=True, add=False), "rowRef": reference}]
+        return [_selection(body, cart=True, add=False)]
+    if path == "member/favorites/add":
+        return [{"recordId": _selection(body, cart=False, add=True)["recordId"]}]
+    if path == "member/favorites/remove":
+        fields(body, ("recordId",), ("recordId",))
+        return [{"recordId": input_id(body["recordId"], RECORD_ID)}]
+    if path.startswith("member/addresses/"):
+        if path == "member/addresses/save":
+            fields(body, ("id", "input"), ("input",))
+        else:
+            fields(body, ("id",), ("id",))
+        target = {"id": input_id(body["id"], READER_ID)} if "id" in body else {}
+        if (path == "member/addresses/default" or
+                isinstance(body.get("input"), dict) and body["input"].get("isDefault") is True):
+            target["setsDefault"] = True
+        return [target]
+    raise LibraryError("NOT_FOUND", "请求的接口不存在。")
+
+
 def _state(favorites, cart):
     return {
         "favorites": [str(row["recno"]) for row in favorite_records(favorites)],
@@ -54,9 +99,20 @@ def _same_volume(item, action):
     return item["recordId"] == action["recordId"] and item["volume"] == action["volume"]
 
 
-def _in_cart(state, action):
-    matches = [item for item in state["cart"] if _same_volume(item, action)]
-    return next((item for item in matches if item["libraryCode"] == action["libraryCode"]), matches[0] if matches else None)
+def _other_cart_library(state, action):
+    return next((item for item in state["cart"] if _same_volume(item, action) and item["libraryCode"] != action["libraryCode"]), None)
+
+
+def address_values(row):
+    return {key: value for key, value in row.items() if key not in ("id", "memo")}
+
+
+def verified_address_id(rows, target_id, sets_default, *, matches, is_new):
+    if sets_default and sum(row["isDefault"] for row in rows) != 1:
+        return None
+    ids = [row["id"] for row in rows if matches(row) and
+           (row["id"] == target_id if target_id is not None else is_new(row["id"]))]
+    return ids[0] if len(ids) == 1 else None
 
 
 def _delete_ids(rows, matches):
@@ -73,6 +129,18 @@ def _delete_ids(rows, matches):
     ):
         raise malformed("图书馆返回的删除标识与所选记录不一致。")
     return list(ids)
+
+
+def _complete_rows(raw):
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict) and isinstance(raw.get("list"), list):
+        rows = raw["list"]
+        if (not raw.get("hasNextPage") and not raw.get("hasPreviousPage")
+                and str(raw.get("pageNum", 1)) == "1" and str(raw.get("pages", 1)) in ("0", "1")
+                and str(raw.get("total", len(rows))) == str(len(rows))):
+            return rows
+    raise malformed("图书馆记录不完整，请稍后核对。")
 
 
 class LibraryView:
@@ -123,17 +191,18 @@ class LibraryView:
             return self._logistics(body)
         raise LibraryError("NOT_FOUND", "请求的接口不存在。")
 
-    def write(self, path, body):
+    def write(self, path, body, *, track=None):
         self.client._session(self.token)
+        targets = track.targets if track else member_targets(path, body)
         with self.client._http.budget(30):
             if path == "member/favorites/add":
-                return self._add_favorite(body)
+                return self._add_favorite(body, track)
             if path == "member/cart/add":
-                return self._add_cart(body)
+                return self._add_cart(body["items"], targets, track)
             if path in ("member/favorites/remove", "member/cart/remove"):
-                return self._remove_book(body, cart=path == "member/cart/remove")
+                return self._remove_book(targets[0], cart=path == "member/cart/remove", track=track)
             if path in ("member/addresses/save", "member/addresses/default", "member/addresses/remove"):
-                return self._change_address(path.rsplit("/", 1)[1], body)
+                return self._change_address(path.rsplit("/", 1)[1], body, track)
         raise LibraryError("NOT_FOUND", "请求的接口不存在。")
 
     def _categories(self):
@@ -288,6 +357,21 @@ class LibraryView:
     def _cart_rows(self):
         return cart_entries(self.client.cart(self.token, self.readerId), self.readerId, require_owner=False)
 
+    def member_rows(self, path):
+        """Read a complete, reader-scoped list for a mutation or receipt."""
+        if path.startswith("member/cart/"):
+            raw = self.client.cart(self.token, self.readerId)
+            check_list_owner(raw, self.readerId)
+            groups = [raw] if isinstance(raw, dict) and "libraryCode" in raw else _complete_rows(raw)
+            for group in groups:
+                _complete_rows(group)
+            return cart_entries(groups, self.readerId)
+        if path.startswith("member/favorites/"):
+            raw = self.client.favorites(self.token, self.readerId)
+            _complete_rows(raw)
+            return favorite_entries(raw, self.readerId)
+        return self._address_rows()
+
     def _favorites(self):
         items = []
         for row in favorite_records(self._favorite_rows()):
@@ -297,9 +381,15 @@ class LibraryView:
         return {"items": items}
 
     def _cart(self):
+        rows = self.member_rows("member/cart/remove")
+        tuple_counts = Counter(map(cart_key, rows))
         items = []
-        for row in cart_records(self._cart_rows()):
+        for delete_id, row in cart_memberships(rows).items():
+            key = cart_key(row)
             entry = map_cart_entry(row, self.client.cover_hosts)
+            entry["rowRef"] = cart_row_reference(self.reference_key, self.readerNo, self.readerId, key, delete_id)
+            if tuple_counts[key] > 1:
+                entry["disabledReason"] = "同册有重复记录，请先核对借书车。"
             entry["book"]["catalogRef"] = self._book_ref(row, "cart")
             items.append(entry)
         return {"items": items}
@@ -345,13 +435,15 @@ class LibraryView:
         _, _, rows, _ = self._source(action["recordId"], body, [code], favorites=favorites)
         return next((row for row in rows if row.get("libraryCode") == code), rows[0])
 
-    def _add_favorite(self, body):
+    def _add_favorite(self, body, track):
         action = _selection(body, cart=False, add=True)
         record_id, library = action["recordId"], action["libraryCode"]
-        favorites, cart = self._favorite_rows(), self._cart_rows()
+        favorites, cart = self.member_rows("member/favorites/add"), self._cart_rows()
         before = _state(favorites, cart)
         if record_id in before["favorites"]:
             return {"ok": True, "alreadyPresent": True, "state": before}
+        if track:
+            track.result["wasAbsent"] = True
         row = self._fresh_book(action, body, favorites)
         if row.get("libraryCode") != library:
             holdings = self._holdings(record_id, [library])
@@ -364,36 +456,27 @@ class LibraryView:
             if not error.uncertain:
                 raise
         try:
-            after = _state(self._favorite_rows(), cart)
+            rows = self.member_rows("member/favorites/add")
+            after = _state(rows, cart)
         except LibraryError as error:
             raise unconfirmed(error) from None
-        if record_id not in after["favorites"]:
+        if record_id not in after["favorites"] or (track and not membership_id(rows, lambda row: str(row["recno"]) == record_id)):
             raise unconfirmed()
         return {"ok": True, "alreadyPresent": False, "state": after}
 
-    def _add_cart(self, body):
-        fields(body, ("items",), ("items",))
-        items = body["items"]
-        if not isinstance(items, list) or not 1 <= len(items) <= MAX_CART_BATCH:
-            raise invalid(f"每次请选择 1 至 {MAX_CART_BATCH} 册图书。")
-        actions = [_selection(item, cart=True, add=True) for item in items]
-        exact = {(action["recordId"], action["libraryCode"], action["volume"]) for action in actions}
-        if len(exact) != len(actions):
-            raise invalid("所选册次重复，请调整后重试。")
-        if len({(record_id, volume) for record_id, _, volume in exact}) != len(actions):
-            raise LibraryError("CART_SELECTION_CONFLICT", "同一册只能选择一个书库。")
-        favorites, cart = self._favorite_rows(), self._cart_rows()
+    def _add_cart(self, items, actions, track):
+        favorites, cart = self._favorite_rows(), self.member_rows("member/cart/add")
         before = _state(favorites, cart)
         result = {"state": before, "added": [], "alreadyPresent": [], "conflicts": []}
         pending = []
         for action, item in zip(actions, items):
-            current = _in_cart(before, action)
-            if current is None:
-                pending.append((action, item))
-            elif current == action:
+            other = _other_cart_library(before, action)
+            if other:
+                result["conflicts"].append({"action": action, "existing": other})
+            elif action in before["cart"]:
                 result["alreadyPresent"].append(action)
             else:
-                result["conflicts"].append({"action": action, "existing": current})
+                pending.append((action, item))
         if not pending:
             return result
         info = self.client.member_info(self.token, self._openid)
@@ -426,35 +509,44 @@ class LibraryView:
                 raise LibraryError("INVALID_VOLUME", "馆藏册次已变化，请重新打开详情选择。")
             payload = {**canonical_biblio(row_for_holding(row, holding)), "volinfo": volume}
             submissions.append((action, payload))
-        return self._submit_cart(submissions, result, favorites)
+        return self._submit_cart(submissions, result, favorites, track)
 
-    def _submit_cart(self, submissions, result, favorites):
+    def _submit_cart(self, submissions, result, favorites, track):
         result["notSubmitted"] = []
         for index, (action, payload) in enumerate(submissions):
+            if track:
+                track.cart_sending(action, result)
             failure = None
             try:
                 self.client._add_book(self.token, self.readerId, payload, cart=True)
             except LibraryError as error:
                 failure = error
+                if track and error.code == "CART_DUPLICATE":
+                    track.cart_duplicate(action)
             stop = failure is not None
             if failure is None or failure.uncertain or failure.code == "CART_DUPLICATE":
                 try:
-                    result["state"] = _state(favorites, self._cart_rows())
+                    rows = self.member_rows("member/cart/add")
+                    result["state"] = _state(favorites, rows)
                 except LibraryError as error:
                     failure = unconfirmed(error)
                 else:
-                    current = _in_cart(result["state"], action)
-                    if current is None:
+                    present = action in result["state"]["cart"]
+                    other = _other_cart_library(result["state"], action)
+                    row_id = added_cart_id(rows, action)
+                    if (not present and not other) or (present and (other or track and row_id is None)):
                         failure = unconfirmed(failure)
                     else:
-                        if current != action:
-                            result["conflicts"].append({"action": action, "existing": current})
+                        if other:
+                            result["conflicts"].append({"action": action, "existing": other})
                             stop = True
                         elif failure and failure.code == "CART_DUPLICATE":
                             result["alreadyPresent"].append(action)
                         else:
                             result["added"].append(action)
                         failure = None
+                        if track:
+                            track.cart_readback(action, result, row_id)
             if stop or failure is not None:
                 denied_before_send = failure is not None and failure.code in (
                     "CART_NOT_SUBMITTED", "OPERATION_STOPPED", "QUERY_BUSY", "REQUEST_TIMEOUT",
@@ -474,21 +566,36 @@ class LibraryView:
             }
         return result
 
-    def _remove_book(self, body, *, cart):
+    def _remove_book(self, action, *, cart, track):
+        favorites = self._favorite_rows() if cart else self.member_rows("member/favorites/remove")
+        entries = self.member_rows("member/cart/remove") if cart else self._cart_rows()
         if cart:
-            action = _selection(body, cart=True, add=False)
             key = (action["recordId"], action["libraryCode"], action["volume"])
-            def matches(row):
-                return cart_key(row) == key
+            memberships = cart_memberships(entries)
+            original = None
+            reference = action.get("rowRef")
+            if reference:
+                # Check the requested tuple against every live ID so a reused ID cannot prove absence.
+                for delete_id in memberships:
+                    expected = cart_row_reference(self.reference_key, self.readerNo, self.readerId, key, delete_id)
+                    if compare_digest(reference, expected):
+                        original = delete_id
+                        break
+            if original is not None and cart_key(memberships[original]) == key:
+                ids = [int(original)]
+            elif original is not None or any(cart_key(row) == key for row in entries):
+                raise LibraryError("CART_ROW_CHANGED", "这条借书车记录需要重新确认，请刷新后再删除。")
+            else:
+                ids = []
         else:
-            fields(body, ("recordId",), ("recordId",))
-            record_id = input_id(body["recordId"], RECORD_ID)
+            record_id = action["recordId"]
             def matches(row):
                 return str(row["recno"]) == record_id
-        favorites, entries = self._favorite_rows(), self._cart_rows()
-        ids = _delete_ids(entries if cart else favorites, matches)
+            ids = _delete_ids(favorites, matches)
         if not ids:
             return {"ok": True, "alreadyAbsent": True, "state": _state(favorites, entries)}
+        if track:
+            track.result["originalIds"] = ids
         confirmed = 0
         failure = None
         try:
@@ -504,32 +611,34 @@ class LibraryView:
             failure = error
         try:
             if cart:
-                entries = self._cart_rows()
+                entries = self.member_rows("member/cart/remove")
             else:
-                favorites = self._favorite_rows()
+                favorites = self.member_rows("member/favorites/remove")
         except LibraryError as error:
             raise unconfirmed(error) from None
-        if any(matches(row) for row in (entries if cart else favorites)):
+        if not original_rows_absent(entries if cart else favorites, ids) or (not cart and any(matches(row) for row in favorites)):
             raise unconfirmed(failure)
         return {"ok": True, "alreadyAbsent": False, "state": _state(favorites, entries)}
 
-    def _change_address(self, operation, body):
-        if operation == "save":
-            fields(body, ("id", "input"), ("input",))
-        else:
-            fields(body, ("id",), ("id",))
+    def _change_address(self, operation, body, track):
         id_ = input_id(body["id"], READER_ID) if "id" in body else None
         before = self._address_rows()
         target = next((row for row in before if row["id"] == id_), None)
         if id_ is not None and target is None:
             raise LibraryError("ADDRESS_NOT_FOUND", "该地址已不存在，请重新加载列表。")
         if operation == "default" and target["isDefault"]:
+            if sum(row["isDefault"] for row in before) != 1:
+                raise malformed("图书馆有多个默认地址，请先核对收货地址。")
             return {"ok": True, "items": public_addresses(before)}
         try:
             if operation == "remove":
+                if track:
+                    track.result["wasPresent"] = True
                 self.client._remove_address(self.token, id_)
             else:
                 expected = {**target, "isDefault": True} if operation == "default" else normalize_address(body["input"], target)
+                if track:
+                    track.address_expected(expected, before, creating=target is None)
                 self.client._save_address(
                     self.token, address_payload(expected, target, self.readerNo), editing=target is not None,
                 )
@@ -541,14 +650,13 @@ class LibraryView:
         except LibraryError as error:
             raise unconfirmed(error) from None
         if operation == "remove":
-            confirmed = all(row["id"] != id_ for row in after)
-        else:
-            existing_ids = {row["id"] for row in before}
-            confirmed = sum(
-                (row["id"] == id_ if id_ is not None else row["id"] not in existing_ids)
-                and all(row[key] == value for key, value in expected.items() if key not in ("id", "memo"))
-                for row in after
-            ) == 1
-        if not confirmed:
+            if any(row["id"] == id_ for row in after):
+                raise unconfirmed()
+            return {"ok": True, "items": public_addresses(after)}
+        previous = {row["id"] for row in before}
+        values = address_values(expected)
+        saved = verified_address_id(after, id_, expected["isDefault"],
+                                    matches=lambda row: address_values(row) == values, is_new=lambda id_: id_ not in previous)
+        if saved is None:
             raise unconfirmed()
-        return {"ok": True, "items": public_addresses(after)}
+        return {"ok": True, "items": public_addresses(after), **({"savedAddressId": saved} if operation == "save" else {})}

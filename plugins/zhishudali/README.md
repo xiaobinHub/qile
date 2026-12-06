@@ -4,7 +4,7 @@
 
 ## 本地构建与安装
 
-宿主运行服务需支持平台 API 1.4，家长端需支持前端协议 1.1。采用已有的插件 v3 表和插件凭据密钥。
+宿主运行服务需支持平台 API 1.5，以便在同一事务中校验借阅确认和登记订单。家长端需支持前端协议 1.1。采用已有的插件 v3 表和插件凭据密钥。
 
 先更新家长端的图片来源白名单，再部署插件。封面使用图书馆返回的已校验 HTTPS 地址，浏览器从图源加载。只读书目查询短时复用已核验的馆方读者身份，馆方会话凭据保存在服务端。
 
@@ -45,6 +45,7 @@ node_modules/.bin/tsc --noEmit -p plugins/zhishudali/tsconfig.json
 `LELE_TEST_CONFIG` 指向本机 `lele_test*` 配置。浏览器脚本在独立库安装当前开发包，使用 Chromium 和 WebKit 验证宿主入口及借阅流程，业务响应由测试提供。报告和截图在 `output/zhishudali-qa/`。
 
 ```sh
-PYTHONPATH=backend .venv/bin/python -m unittest tests.backend.test_zhishudali_runtime tests.backend.test_zhishudali_upstream
-node tests/browser/zhishudali_acceptance.cjs output/plugin-releases/zhishudali/1.0.5/zhishudali-1.0.5-dirty.tar.gz
+PYTHONPATH=backend .venv/bin/python -m unittest tests.backend.test_zhishudali_runtime tests.backend.test_zhishudali_member_writes tests.backend.test_zhishudali_upstream
+node tests/browser/zhishudali_member_operations.mjs
+node tests/browser/zhishudali_acceptance.cjs output/plugin-releases/zhishudali/1.0.59/zhishudali-1.0.59-dirty.tar.gz
 ```

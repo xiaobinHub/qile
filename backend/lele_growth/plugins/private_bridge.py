@@ -29,7 +29,7 @@ class PluginBridge:
                 403, '插件上下文不正确。', 'plugin_context_invalid')
 
         def work(cur):
-            if plugin_id == library_sessions.PLUGIN_ID and action == 'operation.finish' and not job:
+            if plugin_id == library_sessions.PLUGIN_ID and action == 'operation.finish' and not job and payload.get('stage') != 'reconciled':
                 from .external_operations import finish_admitted
                 current = load_context(cur, plugin_id, child_id)
                 outcome = finish_admitted(cur, current, context, payload)
@@ -61,7 +61,7 @@ class PluginBridge:
             require(action in ('actor.info', 'private.get', 'private.put', 'private.delete',
                                'credential.get', 'session.get', 'session.begin', 'session.finish', 'session.fail', 'session.disconnect', 'session.invalidate', 'operation.begin', 'operation.mark-dispatch',
                                'operation.stage', 'operation.finish', 'operation.get', 'operation.list', 'operation.check-dispatch', 'operation.find-order',
-                               'operation.close-member',
+                               'operation.close-member', 'operation.order-status',
                                'courseSync.get', 'courseSync.check', 'courseSync.preview', 'courseSync.save', 'courseSync.run', 'courseSync.purge'),
                     400, '插件Bridge动作不存在。', 'plugin_bridge_action_unavailable')
             if action == 'actor.info':

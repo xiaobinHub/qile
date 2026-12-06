@@ -24,6 +24,16 @@ def _sign(token, purpose, reader_no, payload):
     return _encode(hmac.digest(token.encode("ascii"), message, "sha256"))
 
 
+def cart_row_reference(key, reader_no, reader_id, row_key, delete_id):
+    """Expose only the MAC. The upstream membership ID stays on the server."""
+    payload = json.dumps([reader_id, *row_key, delete_id], ensure_ascii=True, separators=(",", ":"))
+    return _sign(key, "cart-row-v1", reader_no, payload)
+
+
+def valid_cart_row_reference(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", value) is not None
+
+
 def make_reference(token, purpose, reader_no, value):
     serialized = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     try:

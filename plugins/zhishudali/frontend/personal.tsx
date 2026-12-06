@@ -46,10 +46,11 @@ function FavoritesPane({
   const favorites = [
     ...new Map(result.data?.items.map((book) => [book.recordId, book]) ?? []).values(),
   ]
-  const canRemove =
-    active && !removingId && !result.loading && !result.error && operations.canWrite()
+  const canRemove = (recordId: string) =>
+    active && !removingId && !result.loading && !result.error &&
+    operations.canWrite("member/favorites/remove", { recordId })
   async function remove(book: BookSummary) {
-    if (!canRemove) return
+    if (!canRemove(book.recordId)) return
     setRemovingId(book.recordId)
     setError("")
     try {
@@ -96,7 +97,7 @@ function FavoritesPane({
                       variant="outline"
                       aria-label={`取消收藏《${book.title || "未命名图书"}》`}
                       aria-busy={removing || undefined}
-                      disabled={!canRemove}
+                      disabled={!canRemove(book.recordId)}
                       onClick={() => void remove(book)}
                     >
                       取消收藏
