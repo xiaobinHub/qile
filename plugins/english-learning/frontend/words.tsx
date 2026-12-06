@@ -1,4 +1,4 @@
-import { memo, useCallback, useRef, useState } from "react"
+import { lazy, memo, Suspense, useCallback, useRef, useState } from "react"
 import { Plus, Printer, Search } from "lucide-react"
 import { Switch } from "@shared/components/ui/switch"
 import { EntryDialog } from "./entry-dialog"
@@ -6,9 +6,10 @@ import { EntryMenu, type EntryChange } from "./entry-menu"
 import { useListPosition, type WorkspaceViewport } from "./list-position"
 import { PageHeading } from "./page-heading"
 import { invoke, message, type Context, type Word } from "./shared"
-import { WordPrint } from "./word-print"
-import { defaultSheet } from "./word-sheet"
+import { defaultSheet } from "./word-sheet-options"
 import "./words.css"
+
+const WordPrint = lazy(() => import("./word-print"))
 
 const wordSkills = [
   { key: "canRead", label: "会读" },
@@ -132,12 +133,20 @@ export function Words({
             headingRef={headingRef}
           />
           <div className="elw-body">
-            <WordPrint
-              context={context}
-              words={sheet}
-              options={sheetOptions}
-              onOptionsChange={setSheetOptions}
-            />
+            <Suspense
+              fallback={
+                <p className="elw-empty" role="status">
+                  正在打开字帖…
+                </p>
+              }
+            >
+              <WordPrint
+                context={context}
+                words={sheet}
+                options={sheetOptions}
+                onOptionsChange={setSheetOptions}
+              />
+            </Suspense>
           </div>
         </>
       ) : (

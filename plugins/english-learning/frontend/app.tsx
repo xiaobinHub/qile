@@ -164,6 +164,7 @@ export function App({ context }: { context: Context }) {
                   context={context}
                   words={wordBook.entries}
                   close={() => setImporting(false)}
+                  refreshWords={wordBook.refresh}
                   saved={(created, existing) => {
                     setImporting(false)
                     context.notify(

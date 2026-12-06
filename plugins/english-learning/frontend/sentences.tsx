@@ -1,5 +1,5 @@
-import { Fragment, useMemo, useRef, useState } from "react"
-import { ChevronDown, Plus, Search } from "lucide-react"
+import { Fragment, useId, useMemo, useRef, useState } from "react"
+import { Check, Plus, Search } from "lucide-react"
 import { EntryDialog } from "./entry-dialog"
 import { EntryMenu, type EntryChange } from "./entry-menu"
 import { PageHeading } from "./page-heading"
@@ -15,11 +15,11 @@ import {
   type SentenceMark,
 } from "./shared"
 
-const markOptions = sentenceMarks.map((mark) => (
-  <option key={mark} value={mark}>
-    {mark === "重点练习" ? "需练习" : mark}
-  </option>
-))
+const markChoices = sentenceMarks.map((value) => ({
+  value,
+  label: value === "重点练习" ? "需练习" : value,
+}))
+const filterChoices = [{ value: "", label: "全部标记" }, ...markChoices] as const
 
 function translationOf(sentence: Sentence) {
   return sentence.turns
@@ -66,26 +66,45 @@ function SentenceReading({ sentence }: { sentence: Sentence }) {
   )
 }
 
-function Mark({
-  sentence,
-  saving,
+function MarkChoices<Value extends SentenceMark | "">({
+  choices,
+  selected,
+  saving = false,
+  filterGroup = false,
   change,
 }: {
-  sentence: Sentence
-  saving: boolean
-  change: (mark: SentenceMark) => void
+  choices: readonly { value: Value; label: string }[]
+  selected: Value
+  saving?: boolean
+  filterGroup?: boolean
+  change: (value: Value) => void
 }) {
+  const name = useId()
   return (
-    <select
-      className="elw-mark"
-      aria-label="学习标记"
-      value={sentence.mark}
-      data-mark={sentence.mark}
-      disabled={saving}
-      onChange={(event) => change(event.target.value as SentenceMark)}
+    <div
+      className={filterGroup ? "eng-sentence-filter" : "eng-sentence-marks"}
+      role="radiogroup"
+      aria-label={filterGroup ? "按句子标记筛选" : "学习标记"}
+      aria-disabled={saving}
     >
-      {markOptions}
-    </select>
+      {choices.map(({ value, label }) => (
+        <label
+          key={value}
+          className={filterGroup ? "eng-sentence-filter-option" : "eng-sentence-mark"}
+        >
+          <input
+            type="radio"
+            name={name}
+            value={value}
+            checked={selected === value}
+            onChange={() => {
+              if (!saving) change(value)
+            }}
+          />
+          {label}
+        </label>
+      ))}
+    </div>
   )
 }
 
@@ -104,7 +123,7 @@ export function SentenceBook({
   const [filter, setFilter] = useState<SentenceMark | "">("")
   const [selected, setSelected] = useState(() => new Set<string>())
   const [operation, setOperation] = useState<EntryChange | "import">()
-  const [saving, setSaving] = useState(false)
+  const [pendingMark, setPendingMark] = useState<{ id: string; mark: SentenceMark }>()
   const pending = useRef(false)
   const query = normalizeForSearch(search)
   const visible = sentences.filter((item) => {
@@ -142,7 +161,7 @@ export function SentenceBook({
   async function changeMark(id: string, mark: SentenceMark) {
     if (pending.current) return
     pending.current = true
-    setSaving(true)
+    setPendingMark({ id, mark })
     try {
       await invoke(context, "sentence-mark", { id, mark })
       await refresh()
@@ -150,7 +169,7 @@ export function SentenceBook({
       if (!context.signal.aborted) context.notify(message(error))
     } finally {
       pending.current = false
-      if (!context.signal.aborted) setSaving(false)
+      if (!context.signal.aborted) setPendingMark(undefined)
     }
   }
   return (
@@ -183,17 +202,12 @@ export function SentenceBook({
                   onChange={(event) => setSearch(event.target.value)}
                 />
               </label>
-              <label className="eng-sentence-filter">
-                <select
-                  aria-label="按句子标记筛选"
-                  value={filter}
-                  onChange={(event) => setFilter(event.target.value as SentenceMark | "")}
-                >
-                  <option value="">全部标记</option>
-                  {markOptions}
-                </select>
-                <ChevronDown size={15} aria-hidden="true" />
-              </label>
+              <MarkChoices
+                choices={filterChoices}
+                selected={filter}
+                change={setFilter}
+                filterGroup
+              />
             </div>
             <div className="elw-actions">
               {chosen.length > 0 && (
@@ -224,12 +238,14 @@ export function SentenceBook({
                   checked={selected.has(item.id)}
                   onChange={(event) => selectForPrint(item.id, event.target.checked)}
                 />
+                <Check size={13} strokeWidth={2.5} aria-hidden="true" />
               </label>
               <SentenceReading sentence={item} />
               <div className="eng-sentence-tile-footer">
-                <Mark
-                  sentence={item}
-                  saving={saving}
+                <MarkChoices
+                  choices={markChoices}
+                  selected={pendingMark?.id === item.id ? pendingMark.mark : item.mark}
+                  saving={pendingMark !== undefined}
                   change={(mark) => void changeMark(item.id, mark)}
                 />
                 <EntryMenu

@@ -32,7 +32,7 @@ BOOK_ACTIONS = {
     'sentence-edit': ('dialogue', 'edit'), 'sentence-delete': ('dialogue', 'delete'),
 }
 FIELDS = {
-    'wordbook': {'cursor'}, 'wordbook-import': {'entries'}, 'wordbook-mark': {'id', 'mark'},
+    'wordbook': {'cursor'}, 'wordbook-import': {'entries', 'previousBatchId'}, 'wordbook-mark': {'id', 'mark'},
     'wordbook-mastery': {'id', *WORD_SKILL_KEYS},
     'sentences': {'cursor'}, 'sentence-import': {'source'}, 'sentence-mark': {'id', 'mark'},
     'wordbook-edit': {'id', 'source', 'version'}, 'sentence-edit': {'id', 'source', 'version'},
@@ -138,17 +138,31 @@ def wordbook(cur, scope, body):
     if cursor != '':
         private_store.namespace(cursor)
     cur.execute("""
-        SELECT record_id, payload->>'source', payload->>'mark', payload->'version',
-               payload->'canRead', payload->'canWrite'
-        FROM lele.plugin_private_records
-        WHERE child_id=%s AND plugin_id=%s AND collection=%s
-          AND payload->>'kind'='word' AND record_id>%s
-        ORDER BY record_id LIMIT %s
-    """, (scope['child_id'], scope['plugin_id'], ITEM, cursor, WORD_BOOK_PAGE_SIZE + 1))
+        SELECT word.record_id, word.payload->>'source', word.payload->>'mark', word.payload->'version',
+               word.payload->'canRead', word.payload->'canWrite',
+               COALESCE((batch.payload->>'importedAt')::timestamptz,
+                        (word.payload->>'createdAt')::timestamptz, word.created_at),
+               COALESCE(batch.payload->>'importId', batch.record_id, word.record_id),
+               COALESCE((batch.payload->>'importOffset')::integer, 0) + COALESCE((
+                   SELECT entry.ordinality - 1
+                   FROM jsonb_array_elements_text(batch.payload->'createdIds') WITH ORDINALITY AS entry(id)
+                   WHERE entry.id=word.record_id
+               ), 0)
+        FROM lele.plugin_private_records word
+        LEFT JOIN lele.plugin_private_records batch
+          ON batch.child_id=word.child_id AND batch.plugin_id=word.plugin_id
+          AND batch.collection=%s AND batch.record_id=word.payload->>'batchId'
+        WHERE word.child_id=%s AND word.plugin_id=%s AND word.collection=%s
+          AND word.payload->>'kind'='word' AND word.record_id>%s
+        ORDER BY word.record_id LIMIT %s
+    """, (BATCH, scope['child_id'], scope['plugin_id'], ITEM, cursor, WORD_BOOK_PAGE_SIZE + 1))
     rows = cur.fetchall()
     words = [{'id': key, 'source': source, 'mark': mark if mark in WORD_MARKS else WORD_MARKS[0],
-              'version': version, **word_skills(mark, can_read, can_write)}
-             for key, source, mark, version, can_read, can_write in rows[:WORD_BOOK_PAGE_SIZE]]
+              'version': version, **word_skills(mark, can_read, can_write),
+              'importOrder': {'at': imported_at.astimezone(timezone.utc).isoformat(timespec='microseconds'),
+                              'batchId': import_id, 'index': import_index}}
+             for key, source, mark, version, can_read, can_write, imported_at, import_id, import_index
+             in rows[:WORD_BOOK_PAGE_SIZE]]
     return {'words': words, 'nextCursor': words[-1]['id'] if len(rows) > WORD_BOOK_PAGE_SIZE else None}
 
 
@@ -209,6 +223,13 @@ def import_entries(cur, scope, body, op, *, generate=True):
     capacity(cur, scope, len(set(keys) - found.keys()))
     created_at = timestamp()
     created, existing = [], []
+    batch = {'id': op, 'kind': kind, 'createdAt': created_at, 'createdIds': created, 'existingIds': existing}
+    if 'previousBatchId' in body:
+        previous = load(cur, scope, BATCH, operation_id(body['previousBatchId']))
+        valid(previous['kind'] == kind, '上一批录入记录不匹配。')
+        batch.update(importId=previous.get('importId', previous['id']),
+                     importedAt=previous.get('importedAt', previous['createdAt']),
+                     importOffset=previous.get('importOffset', 0) + len(previous['createdIds']))
     for key, source in zip(keys, sources):
         if key in found:
             existing.append(found[key])
@@ -219,8 +240,7 @@ def import_entries(cur, scope, body, op, *, generate=True):
             private_store.put(cur, scope, ITEM, item['id'], item, expected_revision=0)
             created.append(item['id'])
             found[key] = item['id']
-    private_store.put(cur, scope, BATCH, op, {'id': op, 'kind': kind, 'createdAt': created_at,
-                      'createdIds': created, 'existingIds': existing}, expected_revision=0)
+    private_store.put(cur, scope, BATCH, op, batch, expected_revision=0)
     return {'batchId': op, 'created': len(created), 'existing': len(existing)}
 
 
@@ -350,7 +370,8 @@ def practice_print(cur, scope, body):
 
 def mutation(cur, scope, action, body, op):
     if action == 'wordbook-import':
-        return import_entries(cur, scope, {**body, 'kind': 'word'}, op, generate=False)
+        result = import_entries(cur, scope, {**body, 'kind': 'word'}, op, generate=False)
+        return {**result, 'continuationBatchId': op}
     if action == 'sentence-import':
         return import_entries(cur, scope, {'kind': 'dialogue', 'entries': [body.get('source')]},
                               op, generate=False)

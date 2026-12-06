@@ -13,6 +13,7 @@ export type Word = {
   canRead: boolean
   canWrite: boolean
   version: number
+  importOrder?: { at: string; batchId: string; index: number }
 }
 export const sentenceMarks = ["待练习", "重点练习", "已学会"] as const
 export type SentenceMark = (typeof sentenceMarks)[number]
@@ -154,7 +155,16 @@ async function readEntries<T>(context: Context, route: "wordbook" | "sentences",
 
 export async function readWordBook(context: Context) {
   const words = await readEntries<Word>(context, "wordbook", "words")
-  return words.sort((a, b) => a.source.localeCompare(b.source, "en"))
+  return words.sort((a, b) => {
+    if (!a.importOrder || !b.importOrder) {
+      return Number(Boolean(b.importOrder)) - Number(Boolean(a.importOrder))
+    }
+    return (
+      b.importOrder.at.localeCompare(a.importOrder.at) ||
+      a.importOrder.batchId.localeCompare(b.importOrder.batchId) ||
+      a.importOrder.index - b.importOrder.index
+    )
+  })
 }
 
 export async function readSentences(context: Context) {

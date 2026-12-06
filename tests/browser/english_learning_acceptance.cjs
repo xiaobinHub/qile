@@ -166,11 +166,12 @@ async function main() {
     const dialog = page.getByRole("dialog", { name: "批量录入单词" })
     await dialog
       .getByRole("textbox", { name: "英文单词" })
-      .fill("BAT\napple\nred pencil\nAPPLE\ndiscard")
+      .fill("BAT\nred pencil\napple\nAPPLE\ndiscard")
     await dialog.getByText("新增 3 · 重复 2", { exact: true }).waitFor()
     await dialog.getByRole("button", { name: "保存单词", exact: true }).click()
     await input("选中 apple").waitFor()
-    assert.equal(await app.locator("tbody tr").count(), 4)
+    const spellings = app.locator("tbody .elw-spelling")
+    assert.deepEqual(await spellings.allTextContents(), ["red pencil", "apple", "discard", "bat"])
     const appleRead = skillSwitch("会读 apple")
     const appleWrite = skillSwitch("会写 apple")
     assert.equal(await app.getByRole("switch").count(), 8)
@@ -296,15 +297,18 @@ async function main() {
     assert.equal(await app.evaluate((element) => element.scrollTop), 0)
     await page.setViewportSize(originalViewport)
     await checkWorkspace()
-    const preview = app.locator(".elw-preview img")
+    const preview = app.getByRole("img", { name: "字帖第 1 页", exact: true })
     const previewArea = app.locator(".elw-preview")
+    const sheetWords = input("本次选词")
     await preview.evaluate((img) => img.decode())
+    assert.equal(await sheetWords.inputValue(), "apple\nbat")
     const paper = await preview.boundingBox()
     assert.ok(Math.abs(paper.width / paper.height - 210 / 297) < 0.005)
     const frame = await app.boundingBox()
     const area = await previewArea.boundingBox()
     const bottomGap = frame.y + frame.height - area.y - area.height
     assert.ok(bottomGap > 0 && bottomGap <= 32, `Preview bottom gap was ${bottomGap}px`)
+    assert.ok(paper.width > (area.height * 210) / 297, "Paper should be wider than fit-to-height")
     const printPage = page.frameLocator('iframe[title="字帖打印文档"]').locator("body")
     assert.match(await printPage.textContent(), /apple/)
     assert.match(await printPage.textContent(), /bat/)
@@ -328,22 +332,54 @@ async function main() {
     await page.setViewportSize(originalViewport)
     const handwritten = await downloadPdf("单词字帖-手写体.pdf")
     assert.match(handwritten, /^%PDF-1\.4/)
-    assert.match(handwritten, /\/Subtype \/Type3/)
+    assert.match(handwritten, /\/Subtype \/Type3 \/Name \/WorksheetHand\b/)
+    const beforeEditSrc = await preview.getAttribute("src")
+
+    await sheetWords.fill("")
+    assert.equal(await preview.count(), 0)
+    assert.ok(await button("打印字帖").isDisabled())
+    assert.ok(await button("下载 PDF").isDisabled())
+    await sheetWords.fill("paper plane\n无效词条")
+    assert.equal(await sheetWords.getAttribute("aria-invalid"), "true")
+    assert.ok(await button("打印字帖").isDisabled())
+    await sheetWords.fill("\n  paper plane  \n\nre‑read\nwe’re ready\n")
+    await printPage
+      .locator("title")
+      .filter({ hasText: /^paper plane$/ })
+      .first()
+      .waitFor({ state: "attached" })
+    assert.doesNotMatch(await printPage.textContent(), /apple|bat/)
+    assert.match(await printPage.textContent(), /we’re ready/)
+    await preview.evaluate((img) => img.decode())
+    assert.notEqual(await preview.getAttribute("src"), beforeEditSrc)
+    const editedPdf = await downloadPdf("单词字帖-编辑.pdf")
+    assert.match(editedPdf, /<706170657220706c616e65> Tj/)
+    assert.match(editedPdf, /<72658d72656164> Tj/)
+    assert.match(editedPdf, /<7765927265207265616479> Tj/)
+    assert.doesNotMatch(editedPdf, /<6170706c65> Tj/)
+
+    await sheetWords.fill("apple\nbat")
     await input("字体").selectOption("italic")
     const tracedBat = printPage
-      .locator('text[font-style="italic"]')
-      .filter({ hasText: "bat" })
+      .locator('g[transform]:has(use[href*="-italic-"])')
+      .filter({ hasText: /^bat$/ })
       .first()
     await tracedBat.waitFor({ state: "attached" })
-    const beforeBlankRows = Number(await tracedBat.getAttribute("y"))
+    const beforeBlankRows = await tracedBat.evaluate(
+      (node) => node.transform.baseVal.getItem(0).matrix.f,
+    )
     await input("练习空行").selectOption("4")
     await page.waitForFunction((previous) => {
       const frame = document.querySelector('iframe[title="字帖打印文档"]')
       return [
-        ...(frame?.contentDocument?.querySelectorAll('text[font-style="italic"]') ?? []),
-      ].some((node) => node.textContent === "bat" && Number(node.getAttribute("y")) > previous)
+        ...(frame?.contentDocument?.querySelectorAll('g[transform]:has(use[href*="-italic-"])') ??
+          []),
+      ].some(
+        (node) =>
+          node.textContent === "bat" && node.transform.baseVal.getItem(0).matrix.f > previous,
+      )
     }, beforeBlankRows)
-    const previewBeforeColors = await app.locator(".elw-preview img").getAttribute("src")
+    const previewBeforeColors = await preview.getAttribute("src")
     await button("字色 蓝色").click()
     await button("线格颜色 浅粉").click()
     await printPage.locator('g[stroke="#cf9bb2"]').waitFor({ state: "attached" })
@@ -351,10 +387,15 @@ async function main() {
     await preview.evaluate((img) => img.decode())
     assert.notEqual(await preview.getAttribute("src"), previewBeforeColors)
     const customized = await downloadPdf("单词字帖.pdf")
-    assert.match(customized, /\/BaseFont \/Times-Italic/)
+    assert.match(customized, /\/Subtype \/Type3 \/Name \/WorksheetHandItalic\b/)
     assert.match(customized, /0\.812 0\.608 0\.698 RG/)
     assert.match(customized, /0\.157 0\.404 0\.651 rg/)
     assert.equal(await button("打印字帖").isEnabled(), true)
+    await input("字体").selectOption("shuyao")
+    await printPage.locator('use[href*="-shuyao-"]').first().waitFor({ state: "attached" })
+    const shuyao = await downloadPdf("单词字帖-舒窈.pdf")
+    assert.match(shuyao, /\/Subtype \/Type3 \/Name \/WorksheetShuyao\b/)
+    await input("字体").selectOption("italic")
     await page.setViewportSize({ width: originalViewport.width, height: 380 })
     await button("返回单词书").click()
     assert.equal(await wordList.evaluate((element) => element.scrollTop), wordScroll)
@@ -366,6 +407,71 @@ async function main() {
     await button("生成字帖").click()
     assert.equal(await input("字体").inputValue(), "italic")
     assert.equal(await input("练习空行").inputValue(), "4")
+    await button("返回单词书").click()
+
+    await input("全选当前结果").check()
+    await button("生成字帖").click()
+    if (!tablet) await page.setViewportSize({ width: 1158, height: 891 })
+    const pageViewport = app.getByRole("region", { name: "字帖页面预览", exact: true })
+    const paperSheets = pageViewport.locator(".elw-paper")
+    await preview.evaluate((img) => img.decode())
+    assert.equal(await app.locator(".elw-pager").count(), 0)
+    assert.equal(await paperSheets.count(), 2)
+    const firstSheet = await paperSheets.first().boundingBox()
+    const secondSheet = await paperSheets.nth(1).boundingBox()
+    const sheetStep = secondSheet.y - firstSheet.y
+    assert.ok(sheetStep > firstSheet.height)
+    const zoomIn = button("放大预览")
+    const zoomOut = button("缩小预览")
+    const [plusBox, minusBox] = await Promise.all([zoomIn.boundingBox(), zoomOut.boundingBox()])
+    assert.equal(plusBox.x, minusBox.x)
+    assert.ok(minusBox.y >= plusBox.y + plusBox.height - 1)
+    assert.ok(plusBox.x > firstSheet.x + firstSheet.width)
+    const anchored = [zoomIn, app.locator(".elw-print-tools")]
+    const anchoredTops = await Promise.all(anchored.map(top))
+    await pageViewport.evaluate((element, scroll) => element.scrollTo(0, scroll), sheetStep * 0.9)
+    const pageTwo = app.getByRole("img", { name: "字帖第 2 页", exact: true })
+    await pageTwo.evaluate((img) => img.decode())
+    const scrollBeforeZoom = await pageViewport.evaluate((element) => element.scrollTop)
+    assert.ok(scrollBeforeZoom > firstSheet.height * 0.5)
+    assert.ok((await top(paperSheets.nth(1))) < secondSheet.y)
+    assert.deepEqual(await Promise.all(anchored.map(top)), anchoredTops)
+    assert.equal(await app.evaluate((element) => element.scrollTop), 0)
+    await page.screenshot({ path: path.join(dir, "print-preview-continuous.png") })
+
+    const pdfLink = app.getByRole("link", { name: "下载 PDF", exact: true })
+    const beforeZoomPdf = await pdfLink.getAttribute("href")
+    await zoomIn.click()
+    const zoomedFirst = await paperSheets.first().boundingBox()
+    const zoomedSecond = await paperSheets.nth(1).boundingBox()
+    const zoomedStep = zoomedSecond.y - zoomedFirst.y
+    assert.ok(zoomedFirst.width > firstSheet.width * 1.1)
+    assert.ok(Math.abs(zoomedFirst.width / zoomedFirst.height - 210 / 297) < 0.005)
+    assert.ok(await pageViewport.evaluate((element) => element.scrollWidth > element.clientWidth))
+    const afterZoomScroll = await pageViewport.evaluate((element) => element.scrollTop)
+    assert.ok(
+      Math.abs(scrollBeforeZoom / sheetStep - afterZoomScroll / zoomedStep) < 0.02,
+      "Zoom should preserve the reading position",
+    )
+    assert.equal(await pdfLink.getAttribute("href"), beforeZoomPdf)
+    await zoomOut.click()
+    assert.ok(Math.abs((await paperSheets.first().boundingBox()).width - firstSheet.width) < 2)
+    assert.match(await downloadPdf("单词字帖-多页.pdf"), /\/Type \/Pages \/Count 2\b/)
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    const viewportBox = await pageViewport.boundingBox()
+    const toolsBox = await app.locator(".elw-print-tools").boundingBox()
+    assert.ok(viewportBox.height < firstSheet.height + secondSheet.height)
+    assert.ok(
+      toolsBox.y >= (await previewArea.boundingBox()).y + (await previewArea.boundingBox()).height,
+    )
+    await pageViewport.evaluate((element) => element.scrollTo(0, element.scrollHeight))
+    await pageTwo.evaluate((img) => img.decode())
+    await input("练习空行").selectOption("2")
+    await preview.evaluate((img) => img.decode())
+    assert.equal(await paperSheets.count(), 1)
+    assert.equal(await pageViewport.evaluate((element) => element.scrollTop), 0)
+    await page.setViewportSize(originalViewport)
     await button("返回单词书").click()
 
     await choose("操作 apple", "修改")
@@ -406,12 +512,15 @@ async function main() {
     assert.equal(await skillSwitch("会读 green apple").getAttribute("aria-checked"), "false")
     assert.equal(await skillSwitch("会写 green apple").getAttribute("aria-checked"), "true")
     assert.equal(await skillSwitch("会读 discard").count(), 0)
+    assert.deepEqual(await spellings.allTextContents(), ["red pencil", "green apple", "bat"])
     await button("返回英语学习").click()
     await sentenceBook.click()
     await checkHeader("返回英语学习", "句子练习")
     const sentenceCards = app.locator(".eng-sentence-tile")
     const sentenceCard = (text) => sentenceCards.filter({ hasText: text })
     const originalOf = (card) => card.locator(".eng-sentence-text")
+    const markOf = (card) => card.getByRole("radiogroup", { name: "学习标记" })
+    const markChoice = (card, name) => markOf(card).getByRole("radio", { name, exact: true })
     const dialogue = sentenceCard("What color is it? It's red.")
     const original = originalOf(dialogue)
     assert.equal(await original.textContent(), "What color is it? It's red.")
@@ -421,6 +530,10 @@ async function main() {
       "它是什么颜色？\n它是红色的。",
     )
     assert.equal(await dialogue.getByRole("button").count(), 1)
+    assert.equal(
+      await dialogue.getByRole("button").evaluate((node) => getComputedStyle(node).backgroundColor),
+      "rgba(0, 0, 0, 0)",
+    )
     await original.click()
     assert.ok(await title("句子练习").isVisible())
     assert.equal(await title("句子卡").count(), 0)
@@ -437,7 +550,8 @@ async function main() {
     )
     assert.equal(await sentenceCards.count(), 2)
     const sentenceSearch = input("搜索句子内容")
-    const sentenceFilter = input("按句子标记筛选")
+    const sentenceFilter = app.getByRole("radiogroup", { name: "按句子标记筛选" })
+    const filterChoice = (name) => sentenceFilter.getByRole("radio", { name, exact: true })
     for (const [viewport, screenshot] of [
       [originalViewport, "sentence-cards.png"],
       [{ width: 390, height: 844 }, "sentence-cards-mobile.png"],
@@ -457,15 +571,33 @@ async function main() {
       const filterBox = await sentenceFilter.boundingBox()
       assert.equal(filterBox.height, searchBox.height)
       if (viewport.width >= 700) assert.equal(filterBox.y, searchBox.y)
+      if (viewport.width === 390) {
+        assert.equal(filterBox.y, (await button("打印句子").boundingBox()).y)
+      }
+      for (const [group, names] of [
+        [sentenceFilter, ["全部标记", "待练习", "需练习", "已学会"]],
+        [markOf(singleCard), ["待练习", "需练习", "已学会"]],
+      ]) {
+        const options = await group.getByRole("radio").evaluateAll((radios) =>
+          radios.map((radio) => {
+            const label = radio.labels[0]
+            const { left, right, top } = label.getBoundingClientRect()
+            return { name: label.textContent, left, right, top }
+          }),
+        )
+        assert.deepEqual(
+          options.map((option) => option.name),
+          names,
+        )
+        assert.ok(options.every((option) => option.top === options[0].top))
+        assert.ok(
+          options.every((option, index) => index === 0 || option.left >= options[index - 1].right),
+        )
+      }
       await page.screenshot({ path: path.join(dir, screenshot) })
     }
     await page.setViewportSize(originalViewport)
-    assert.deepEqual(await sentenceFilter.locator("option").allTextContents(), [
-      "全部标记",
-      "待练习",
-      "需练习",
-      "已学会",
-    ])
+    assert.ok(await filterChoice("全部标记").isChecked())
     await sentenceSearch.fill("  WHAT   COLOR ")
     await singleCard.waitFor({ state: "hidden" })
     assert.ok(await dialogue.isVisible())
@@ -473,24 +605,33 @@ async function main() {
     await sentenceSearch.fill("红色")
     assert.ok(await dialogue.isVisible())
     assert.equal(await sentenceCards.count(), 1)
-    await sentenceFilter.selectOption("已学会")
+    await filterChoice("已学会").check()
     await app.getByText("没有找到符合当前条件的句子卡。", { exact: true }).waitFor()
     assert.equal(await sentenceCards.count(), 0)
+    await filterChoice("全部标记").check()
+    await filterChoice("全部标记").press("ArrowRight")
+    assert.ok(await filterChoice("待练习").isChecked())
+    assert.equal(await sentenceFilter.getByRole("radio", { checked: true }).count(), 1)
+    await dialogue.waitFor()
 
     await sentenceSearch.fill("")
-    await sentenceFilter.selectOption("待练习")
-    const singleMark = singleCard.getByLabel("学习标记", { exact: true })
-    await singleMark.selectOption({ label: "需练习" })
+    await markChoice(singleCard, "需练习").check()
     await singleCard.waitFor({ state: "hidden" })
     assert.equal(await sentenceCards.count(), 1)
-    assert.equal(await sentenceFilter.inputValue(), "待练习")
-    await sentenceFilter.selectOption({ label: "需练习" })
+    assert.ok(await filterChoice("待练习").isChecked())
+    await filterChoice("需练习").check()
     await singleCard.waitFor()
-    assert.equal(await singleMark.locator("option:checked").textContent(), "需练习")
+    assert.ok(await markChoice(singleCard, "需练习").isChecked())
     assert.equal(await dialogue.count(), 0)
-    await singleMark.selectOption("已学会")
-    await singleCard.waitFor({ state: "hidden" })
-    await sentenceFilter.selectOption("已学会")
+    await filterChoice("全部标记").check()
+    await markChoice(singleCard, "需练习").press("ArrowRight")
+    await singleCard.locator('.eng-sentence-marks[aria-disabled="false"]').waitFor()
+    assert.ok(await markChoice(singleCard, "已学会").isChecked())
+    assert.ok(
+      await markChoice(singleCard, "已学会").evaluate((node) => node === document.activeElement),
+    )
+    assert.ok(await markChoice(dialogue, "待练习").isChecked())
+    await filterChoice("已学会").check()
     await singleCard.waitFor()
     assert.equal(await dialogue.count(), 0)
     await choose("操作 This is my book.", "修改")
@@ -502,7 +643,7 @@ async function main() {
     await editSentence.waitFor({ state: "hidden" })
     const editedCard = sentenceCard("I packed my notebook.")
     const editedOriginal = originalOf(editedCard)
-    assert.equal(await editedCard.getByLabel("学习标记", { exact: true }).inputValue(), "已学会")
+    assert.ok(await markChoice(editedCard, "已学会").isChecked())
     assert.equal(await editedOriginal.textContent(), config.editedSentence)
     await sentenceSearch.fill(" I'LL  BRING ")
     assert.ok(await editedCard.isVisible())
@@ -565,16 +706,25 @@ async function main() {
     const printSentence = button("打印句子")
     assert.ok(await printSentence.isDisabled())
     await sentenceSearch.fill("红色")
-    await dialogue.getByRole("checkbox").check()
+    const printChoice = dialogue.getByRole("checkbox")
+    const uncheckedColor = await printChoice.evaluate(
+      (node) => getComputedStyle(node).backgroundColor,
+    )
+    assert.notEqual(uncheckedColor, "rgb(255, 255, 255)")
+    await printChoice.check()
+    assert.notEqual(
+      await printChoice.evaluate((node) => getComputedStyle(node).backgroundColor),
+      uncheckedColor,
+    )
     await sentenceSearch.fill(firstPrintLine)
     assert.equal(await dialogue.count(), 0)
     await longCard.getByRole("checkbox").check()
     await app.getByText("已选 2 张", { exact: true }).waitFor()
     await sentenceSearch.fill("")
-    await sentenceFilter.selectOption("已学会")
+    await filterChoice("已学会").check()
     assert.equal(await sentenceCards.count(), 1)
     assert.ok(await app.getByText("已选 2 张", { exact: true }).isVisible())
-    await sentenceFilter.selectOption("")
+    await filterChoice("全部标记").check()
     assert.ok(await dialogue.getByRole("checkbox").isChecked())
     assert.equal(await editedCard.getByRole("checkbox").isChecked(), false)
     await app.evaluate((element) => (element.scrollTop = element.scrollHeight))

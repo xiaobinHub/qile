@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { Button } from "@shared/components/ui/button"
 import {
   Dialog,
@@ -10,52 +10,110 @@ import {
 } from "@shared/components/ui/dialog"
 import { invoke, message, operationId, type Context, type Word } from "./shared"
 
-const normalize = (value: string) => value.trim().replace(/\s+/g, " ").toLowerCase()
+// The wordbook API accepts up to 100 entries per request.
+const importBatchSize = 100
+
+const compactSpaces = (value: string) => value.trim().replace(/\s+/g, " ")
+const wordKey = (value: string) => compactSpaces(value).toLowerCase()
+
+function planImport(draft: string, words: Word[]) {
+  const known = new Set(words.map((word) => wordKey(word.source)))
+  const entries = new Map<string, string>()
+  let repeatedLines = 0
+  let fresh = 0
+  for (const line of draft.split(/\r\n?|\n|\u2028|\u2029/)) {
+    const source = compactSpaces(line)
+    if (!source) continue
+    const key = source.toLowerCase()
+    if (entries.has(key)) {
+      repeatedLines += 1
+      continue
+    }
+    entries.set(key, source)
+    if (!known.has(key)) fresh += 1
+  }
+  return { entries: [...entries.values()], repeatedLines, fresh }
+}
+
+type ImportRun = {
+  entries: string[]
+  offset: number
+  created: number
+  existing: number
+  operationId: string
+  previousBatchId?: string
+}
 
 export function ImportDialog({
   context,
   words,
   close,
   saved,
+  refreshWords,
 }: {
   context: Context
   words: Word[]
   close: () => void
   saved: (created: number, existing: number) => void
+  refreshWords: () => Promise<void>
 }) {
   const [draft, setDraft] = useState("")
   const [error, setError] = useState("")
   const [busy, setBusy] = useState(false)
   const [active, setActive] = useState(context.isActive())
   useEffect(() => context.onVisibility(setActive), [context])
-  const request = useRef("")
-  const entries = draft
-    .split(/\r?\n/)
-    .map((value) => value.trim())
-    .filter(Boolean)
-  const existing = new Set(words.map((word) => normalize(word.source)))
-  const unique = new Set(entries.map(normalize))
-  const fresh = [...unique].filter((key) => !existing.has(key)).length
-  const overLimit = entries.length > 100
+  const plan = useMemo(() => planImport(draft, words), [draft, words])
+  const request = useRef<ImportRun | undefined>(undefined)
+  const saving = useRef(false)
+  const [progress, setProgress] = useState<{ processed: number; total: number }>()
 
   async function submit() {
-    if (busy || !fresh || overLimit) return
+    if (saving.current || (!request.current && !plan.fresh)) return
+    const run = (request.current ??= {
+      entries: plan.entries,
+      offset: 0,
+      created: 0,
+      existing: plan.repeatedLines,
+      operationId: "",
+    })
+    saving.current = true
     setBusy(true)
     setError("")
+    const total = run.entries.length
     try {
-      request.current ||= operationId()
-      const result = await invoke<{ created: number; existing: number }>(
-        context,
-        "wordbook-import",
-        {
+      while (run.offset < total && !context.signal.aborted) {
+        const entries = run.entries.slice(run.offset, run.offset + importBatchSize)
+        // Reuse the ID when retrying a batch whose save response was interrupted.
+        run.operationId ||= operationId()
+        const result = await invoke<{
+          created: number
+          existing: number
+          continuationBatchId?: string
+        }>(context, "wordbook-import", {
           entries,
-          operationId: request.current,
-        },
-      )
-      if (!context.signal.aborted) saved(result.created, result.existing)
+          operationId: run.operationId,
+          ...(run.previousBatchId && { previousBatchId: run.previousBatchId }),
+        })
+        run.created += result.created
+        run.existing += result.existing
+        run.offset += entries.length
+        run.operationId = ""
+        run.previousBatchId = result.continuationBatchId
+        if (!context.signal.aborted && total > importBatchSize) {
+          setProgress({ processed: run.offset, total })
+        }
+      }
+      if (!context.signal.aborted) {
+        request.current = undefined
+        saved(run.created, run.existing)
+      }
     } catch (problem) {
-      if (!context.signal.aborted) setError(message(problem))
+      if (!context.signal.aborted) {
+        setError(message(problem))
+        void refreshWords()
+      }
     } finally {
+      saving.current = false
       if (!context.signal.aborted) setBusy(false)
     }
   }
@@ -78,7 +136,7 @@ export function ImportDialog({
         <DialogHeader>
           <DialogTitle>批量录入单词</DialogTitle>
           <DialogDescription>
-            每行一个英文单词或词组，每批最多 100 行。重复的内容会自动跳过。
+            每行录入一个英文单词或词组，例如 play basketball。重复的内容会自动跳过。
           </DialogDescription>
         </DialogHeader>
         <label className="eng-field">
@@ -88,29 +146,32 @@ export function ImportDialog({
             rows={7}
             value={draft}
             disabled={busy}
-            placeholder={"apple\nbat\nred pencil"}
+            placeholder={"apple\nred pencil\nplay basketball"}
             onChange={(event) => {
               setDraft(event.target.value)
-              request.current = ""
+              request.current = undefined
+              setProgress(undefined)
               setError("")
             }}
           />
         </label>
-        {entries.length > 0 && (
-          <p className="eng-muted" aria-live="polite">
-            新增 {fresh} · 重复 {entries.length - fresh}
+        {(progress || plan.entries.length > 0) && (
+          <p className="eng-muted" role="status">
+            {progress
+              ? `已处理 ${progress.processed} / ${progress.total} 条`
+              : `新增 ${plan.fresh} · 重复 ${plan.entries.length + plan.repeatedLines - plan.fresh}`}
           </p>
         )}
-        {(overLimit || error) && (
+        {error && (
           <p className="eng-error" role="alert">
-            {overLimit ? "每批最多录入 100 行。" : error}
+            {error}
           </p>
         )}
         <DialogFooter>
           <Button variant="outline" onClick={close} disabled={busy}>
             取消
           </Button>
-          <Button onClick={() => void submit()} disabled={!fresh || busy || overLimit}>
+          <Button onClick={() => void submit()} disabled={busy || (!plan.fresh && !error)}>
             {busy ? "正在保存…" : "保存单词"}
           </Button>
         </DialogFooter>

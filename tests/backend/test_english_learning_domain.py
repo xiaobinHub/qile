@@ -113,6 +113,36 @@ class EnglishDomainTests(PluginDatabaseCase):
         self.run_action('wordbook-mastery', id=bat, canWrite=False)
         self.assertEqual(skills(), {'apple': (False, True), 'bat': (True, False)})
 
+    def test_wordbook_order_survives_pagination_continued_import_and_edits(self):
+        with patch.object(domain, 'timestamp', side_effect=[
+                '2026-01-01T09:00:00+00:00', '2026-01-01T10:00:00+00:00',
+                '2026-01-01T11:00:00+00:00', '2026-01-01T12:00:00+00:00']):
+            legacy = self.add('zebra', 'ant')['batchId']
+            first = self.run_action('wordbook-import', entries=['whale', 'ant', 'bee'])
+            recent = self.run_action('wordbook-import', entries=['cat'])['batchId']
+            later = self.run_action('wordbook-import', entries=['bear', 'apple'],
+                                    previousBatchId=first['continuationBatchId'])
+        self.assertEqual((first['created'], first['existing'], later['created']), (2, 1, 2))
+        zebra = self.items()['zebra']['id']
+        self.run_action('wordbook-edit', id=zebra, version=1, source='zooplankton')
+
+        words = {}
+        with patch.object(domain, 'WORD_BOOK_PAGE_SIZE', 2):
+            cursor = ''
+            while cursor is not None:
+                page = domain.handle(self.transact, 'wordbook', {'cursor': cursor})
+                for word in page['words']:
+                    self.assertNotIn(word['source'], words)
+                    words[word['source']] = word['importOrder']
+                cursor = page['nextCursor']
+        self.assertEqual(words, {
+            'cat': {'at': '2026-01-01T11:00:00.000000+00:00', 'batchId': recent, 'index': 0},
+            **{source: {'at': '2026-01-01T10:00:00.000000+00:00', 'batchId': first['batchId'], 'index': index}
+               for index, source in enumerate(['whale', 'bee', 'bear', 'apple'])},
+            **{source: {'at': '2026-01-01T09:00:00.000000+00:00', 'batchId': legacy, 'index': index}
+               for index, source in enumerate(['zooplankton', 'ant'])},
+        })
+
     def test_book_edits_and_deletions_keep_marks_and_historical_sheets(self):
         self.add('apple', 'pear')
         self.add('Hello.', kind='dialogue')
