@@ -207,15 +207,22 @@ def capacity(cur, scope, adding):
             'english_item_quota')
 
 
-def matching_sources(cur, scope, kind, keys):
-    # Legacy/worker-created items may only have the shared Item fields.
+def matching_sources(cur, scope, kind, keys, *, exclude_id=None):
+    # Use the importer's Unicode rules for stored text too, including legacy items.
     cur.execute("""
         SELECT record_id, payload->>'source' FROM lele.plugin_private_records
         WHERE child_id=%s AND plugin_id=%s AND collection=%s AND payload->>'kind'=%s
-          AND NOT (payload ? 'variantOf')
-          AND lower(btrim(regexp_replace(payload->>'source', '[[:space:]]+', ' ', 'g'))) = ANY(%s)
-    """, (scope['child_id'], scope['plugin_id'], ITEM, kind, list(keys)))
-    return {source_key(source): key for key, source in cur.fetchall()}
+          AND NOT (payload ? 'variantOf') AND jsonb_typeof(payload->'source')='string'
+          AND record_id IS DISTINCT FROM %s
+    """, (scope['child_id'], scope['plugin_id'], ITEM, kind, exclude_id))
+    matches = {}
+    for record_id, source in cur:
+        key = source_key(source)
+        if key in keys:
+            matches[key] = record_id
+            if len(matches) == len(keys):
+                break
+    return matches
 
 
 def import_entries(cur, scope, body, op, *, generate=True):
@@ -299,8 +306,8 @@ def item_action(cur, scope, action, body, op, *, expected_kind=None):
         if item['kind'] == 'dialogue' and source == format_dialogue_text(existing_source):
             source = existing_source
         if source != existing_source and 'variantOf' not in item:
-            found = matching_sources(cur, scope, item['kind'], [source_key(source)])
-            require(not (set(found.values()) - {item['id']}), 409, '学习本中已经有这一条。', 'english_duplicate_source')
+            found = matching_sources(cur, scope, item['kind'], {source_key(source)}, exclude_id=item['id'])
+            require(not found, 409, '学习本中已经有这一条。', 'english_duplicate_source')
         discard_stages(cur, scope, item, edit(item, body, source, generate=expected_kind is None))
     elif action == 'delete':
         check_version(item, body)

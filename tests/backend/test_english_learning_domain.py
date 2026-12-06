@@ -298,6 +298,23 @@ class EnglishDomainTests(PluginDatabaseCase):
         self.assertEqual(updated['media']['us-1'], '/media/us-1')
         self.assertEqual(updated['content']['questions'], content['questions'])
 
+    def test_pasted_sentences_match_existing_text_across_unicode_whitespace(self):
+        original = 'A book\u00a0on the desk.\nThe CAFÉ\u202fopens\u3000soon.'
+        batch = self.run_action('sentence-import', source=original)
+        card, = self.get(domain.BATCH, batch['batchId'])['payload']['createdIds']
+        plain = 'a book on the desk.  The café opens soon.'
+        for pasted in (original, plain, plain.replace(' ', '\t')):
+            with self.subTest(pasted=pasted):
+                result = self.run_action('sentence-import', source=pasted)
+                self.assertEqual((result['created'], result['existing']), (0, 1))
+                self.assertEqual(self.get(domain.BATCH, result['batchId'])['payload']['existingIds'], [card])
+        self.assertEqual(self.get(domain.ITEM, card)['payload']['source'], original)
+
+        second = self.run_action('sentence-import', source='A book on the shelf.')
+        other, = self.get(domain.BATCH, second['batchId'])['payload']['createdIds']
+        self.assert_kind('english_duplicate_source', lambda: self.run_action(
+            'sentence-edit', id=other, version=1, source=plain))
+
     def test_dialogue_variants_and_results_remain_separate(self):
         self.add('What color is it?', kind='dialogue')
         original = self.items()['What color is it?']

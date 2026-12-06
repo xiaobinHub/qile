@@ -305,6 +305,24 @@ async function main() {
     assert.deepEqual(await Promise.all(fixedParts.map(top)), fixedTops)
     assert.ok(Math.abs(rowTop - (await top(firstWordRow)) - wordScroll) <= 1)
     assert.equal(await app.evaluate((element) => element.scrollTop), 0)
+    await page.locator('[data-view="calendar"]').click()
+    await nav.click()
+    assert.equal(await wordList.evaluate((element) => element.scrollTop), wordScroll)
+    const previousLists = []
+    for (let visit = 0; visit < 3; visit++) {
+      previousLists.push(await wordList.evaluateHandle((element) => new WeakRef(element)))
+      await button("生成字帖").click()
+      await button("返回单词书").click()
+      assert.equal(await wordList.evaluate((element) => element.scrollTop), wordScroll)
+    }
+    await page.requestGC()
+    for (const list of previousLists) {
+      assert.ok(
+        await list.evaluate((ref) => !ref.deref()),
+        "Detached word lists should be collected",
+      )
+      await list.dispose()
+    }
     await button("生成字帖").click()
     await checkHeader("返回单词书", "字帖预览")
     assert.equal(await app.evaluate((element) => element.scrollTop), 0)
