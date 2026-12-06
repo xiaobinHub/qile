@@ -90,7 +90,7 @@ class PackagedEnglishTests(PluginDatabaseCase):
         legacy['payload']['source'] = "\r\n\t\r\nWhat color is it? It's red.\r\n"
         legacy = transact(lambda cur, scope: private_store.put(
             cur, scope, domain.ITEM, dialogue, legacy['payload'], expected_revision=legacy['revision']))
-        edited_sentence = ('  Nora: I packed my notebook.\nLeo：I’ll bring the pencils.\n'
+        edited_sentence = ('  Mrs Friendly: I packed my notebook.\nMr Very Friendly：I’ll bring the pencils.\n'
                            'We can read by the window.\nThe library opens after breakfast.\n'
                            'Remember to bring your library card.\nSee you there.  ')
         pasted_sentence = '\r\n\t\r\n' + edited_sentence.replace('\n', '\r\n\u3000\r\n', 1) + '\r\n \r\n'

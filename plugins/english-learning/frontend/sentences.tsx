@@ -2,6 +2,7 @@ import { Fragment, memo, useCallback, useId, useMemo, useRef, useState } from "r
 import { Check, Plus, Search } from "lucide-react"
 import { EntryDialog } from "./entry-dialog"
 import { EntryMenu, type EntryChange } from "./entry-menu"
+import { ListEmptyState } from "./list-empty-state"
 import { PageHeading } from "./page-heading"
 import { PrintButton } from "./print-button"
 import { splitSentenceLine } from "./sentence-lines"
@@ -104,12 +105,12 @@ const SentenceReading = memo(function SentenceReading({ sentence }: { sentence: 
             {index > 0 && "\n"}
             <span className="eng-sentence-paragraph">
               {speaker && (
-                <span className="eng-sentence-speaker">
+                <span className="eng-sentence-speaker" title={speaker.trim()}>
                   <strong>{speaker}</strong>
-                  {separator}
+                  <span className="eng-sentence-speaker-separator">{separator}</span>
                 </span>
               )}
-              {text}
+              <span className="eng-sentence-utterance">{text}</span>
             </span>
           </Fragment>
         ))}
@@ -357,11 +358,12 @@ export function SentenceBook({
           ))}
         </ul>
         {!visible.length && (
-          <p className="elw-empty">
-            {sentences.length
-              ? "没有找到符合当前条件的句子卡。"
-              : "还没有句子卡。录入一句想练习的英文吧。"}
-          </p>
+          <ListEmptyState
+            title={sentences.length ? "没有找到符合当前条件的句子卡。" : "还没有句子卡"}
+            description={
+              sentences.length ? "可调整搜索词或筛选条件。" : "可点击「录入句子」添加想练习的英文。"
+            }
+          />
         )}
       </div>
       {operation && (

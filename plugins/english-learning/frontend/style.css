@@ -53,6 +53,19 @@
   text-align: center;
 }
 
+.english-learning .eng-list-empty[data-slot="empty"] {
+  flex: 0 0 auto;
+  min-height: 155px;
+  margin-block-start: 96px;
+  padding: 20px;
+}
+.eng-list-empty-art {
+  display: block;
+  width: 240px;
+  max-width: 100%;
+  height: auto;
+}
+
 .eng-home-cards {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -438,10 +451,16 @@
   line-height: 1.68;
 }
 .eng-sentence-speaker {
+  display: inline-block;
+  max-inline-size: 100%;
   color: var(--text-secondary);
   font-family: var(--font-sans, system-ui, sans-serif);
   font-size: 0.78em;
   line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+  vertical-align: top;
 }
 .eng-sentence-speaker strong {
   font-weight: 600;
@@ -453,24 +472,41 @@
   font-size: 0.9375rem;
   line-height: 1.85;
 }
-@media (min-width: 700px) {
-  .eng-sentence-text[data-speakers] {
-    --eng-sentence-gutter: 7rem;
-    background: linear-gradient(var(--eng-paper-rule), var(--eng-paper-rule))
-      calc(var(--eng-sentence-gutter) - 0.875rem) 0 / 1px 100% no-repeat;
-  }
-  .eng-sentence-text[data-speakers] .eng-sentence-paragraph {
-    padding-inline-start: var(--eng-sentence-gutter);
-  }
-  .eng-sentence-speaker {
-    /* A hanging label keeps first and wrapped lines aligned without splitting the spoken text. */
-    display: inline-block;
-    box-sizing: border-box;
-    inline-size: var(--eng-sentence-gutter);
-    margin-inline-start: calc(-1 * var(--eng-sentence-gutter));
-    padding-block-start: 0.25em;
-    padding-inline-end: 0.8rem;
-    vertical-align: top;
+@supports (grid-template-columns: subgrid) {
+  @media (min-width: 700px) {
+    .eng-sentence-text[data-speakers] {
+      position: relative;
+      grid-template-columns: fit-content(45%) minmax(0, 1fr);
+      column-gap: 0.875rem;
+    }
+    .eng-sentence-text[data-speakers]::before {
+      position: absolute;
+      grid-column: 1 / 2;
+      inset-block: 0;
+      inset-inline-end: 0;
+      border-inline-end: 1px solid var(--eng-paper-rule);
+      content: "";
+      pointer-events: none;
+    }
+    .eng-sentence-text[data-speakers] .eng-sentence-paragraph {
+      display: grid;
+      grid-column: 1 / -1;
+      grid-template-columns: subgrid;
+      align-items: start;
+    }
+    .eng-sentence-speaker {
+      grid-column: 1;
+      min-inline-size: 6.125rem;
+      padding-block-start: 0.25em;
+      padding-inline-end: 0.75rem;
+      text-align: end;
+    }
+    .eng-sentence-speaker-separator {
+      display: none;
+    }
+    .eng-sentence-utterance {
+      grid-column: 2;
+    }
   }
 }
 .eng-entry-form {

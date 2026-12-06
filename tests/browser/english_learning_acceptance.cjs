@@ -803,7 +803,7 @@ async function main() {
     await sentenceSearch.fill(" I'LL  BRING ")
     assert.ok(await editedCard.isVisible())
     await sentenceSearch.fill("")
-    assert.deepEqual(await editedOriginal.locator("strong").allTextContents(), ["  Nora:", "Leo："])
+    assert.deepEqual(await editedOriginal.locator("strong").allTextContents(), ["  Mrs Friendly:", "Mr Very Friendly："])
     const paragraphs = editedOriginal.locator(".eng-sentence-paragraph")
     assert.equal(await paragraphs.count(), config.editedSentence.split("\n").length)
     assert.equal(
@@ -817,7 +817,11 @@ async function main() {
     assert.ok(paragraphGap >= 9 && paragraphGap <= 11)
     const typography = await editedOriginal.evaluate((node) => {
       const { fontFamily, fontSize, fontWeight, lineHeight } = getComputedStyle(node)
-      const roleStyle = getComputedStyle(node.querySelector(".eng-sentence-speaker"))
+      const speakers = [...node.querySelectorAll(".eng-sentence-speaker")]
+      const utterances = [...node.querySelectorAll(".eng-sentence-utterance")]
+      const roleStyle = getComputedStyle(speakers[0])
+      const dialogueStart = utterances[0].getBoundingClientRect().left
+      const speakerEnds = speakers.map((label) => label.querySelector("strong").getBoundingClientRect().right)
       return {
         fontFamily,
         fontWeight,
@@ -826,14 +830,21 @@ async function main() {
         lineHeightRatio: Number.parseFloat(lineHeight) / Number.parseFloat(fontSize),
         roleFontSize: Number.parseFloat(roleStyle.fontSize),
         fontSize: Number.parseFloat(fontSize),
-        gutter: Number.parseFloat(getComputedStyle(node.firstElementChild).paddingInlineStart),
+        gutter: dialogueStart - node.getBoundingClientRect().left,
+        speakersAligned: speakerEnds.every((end) => Math.abs(end - speakerEnds[0]) < 1),
+        dialogueAligned: utterances.every((line) => Math.abs(line.getBoundingClientRect().left - dialogueStart) < 1),
+        speakersFit: speakers.every((label) =>
+          label.scrollWidth <= label.clientWidth + 1 && label.getBoundingClientRect().right < dialogueStart
+        ),
       }
     })
     assert.match(typography.fontFamily, /Georgia/)
     assert.equal(typography.fontWeight, "400")
     assert.ok(typography.width < typography.availableWidth)
     assert.ok(typography.lineHeightRatio >= 1.6)
-    assert.ok(typography.roleFontSize < typography.fontSize && typography.gutter > 0)
+    assert.ok(typography.roleFontSize < typography.fontSize)
+    assert.ok(typography.gutter > 112 && typography.dialogueAligned && typography.speakersFit, JSON.stringify(typography))
+    assert.ok(typography.speakersAligned, JSON.stringify(typography))
     await page.setViewportSize({ width: 390, height: 844 })
     assert.equal(
       await paragraphs.first().evaluate((node) => getComputedStyle(node).paddingInlineStart),

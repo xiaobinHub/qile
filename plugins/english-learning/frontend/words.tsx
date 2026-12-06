@@ -4,6 +4,7 @@ import { Switch } from "@shared/components/ui/switch"
 import { EntryDialog } from "./entry-dialog"
 import { EntryMenu, type EntryChange } from "./entry-menu"
 import { useListPosition, type WorkspaceViewport } from "./list-position"
+import { ListEmptyState } from "./list-empty-state"
 import { PageHeading } from "./page-heading"
 import { invoke, message, operationId, wordKey, type Context, type Word } from "./shared"
 import { defaultSheet } from "./word-sheet-options"
@@ -348,9 +349,12 @@ export function Words({
                 </tbody>
               </table>
               {!visible.length && (
-                <p className="elw-empty">
-                  {words.length ? "没有符合条件的单词。" : "单词书还是空的，可以一次粘贴多个单词。"}
-                </p>
+                <ListEmptyState
+                  title={words.length ? "没有符合条件的单词。" : "还没有单词"}
+                  description={
+                    words.length ? "可调整搜索词或筛选条件。" : "可点击「批量录入」一次添加多个单词。"
+                  }
+                />
               )}
             </div>
           </div>
