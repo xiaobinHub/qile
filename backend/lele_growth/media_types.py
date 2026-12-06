@@ -34,8 +34,8 @@ def invalid(message='图片格式或大小不正确，请重新选择 PNG、JPEG
     raise StoreError(HTTPStatus.BAD_REQUEST, message)
 
 
-def inspect_image(content, mime=None):
-    if not isinstance(content, bytes) or not 0 < len(content) <= MAX_IMAGE_BYTES:
+def inspect_image(content, mime=None, *, max_bytes=MAX_IMAGE_BYTES):
+    if not isinstance(content, bytes) or not 0 < len(content) <= max_bytes:
         invalid()
     try:
         with warnings.catch_warnings():

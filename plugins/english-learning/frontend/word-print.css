@@ -1,0 +1,270 @@
+.english-learning.elw .elw-print-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 295px);
+  gap: clamp(16px, 2.5vw, 24px);
+}
+
+.english-learning.elw .elw-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(18rem, 1fr);
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 16px;
+  background: var(--muted, #eef1f3);
+  border-radius: var(--radius-card);
+}
+
+.english-learning.elw .elw-preview-pages {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overflow-anchor: none;
+  overscroll-behavior-x: contain;
+  container-type: size;
+  scrollbar-gutter: stable both-edges;
+}
+
+.english-learning.elw .elw-preview-pages:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.english-learning.elw .elw-preview-stack {
+  --elw-paper-width: calc(min(100cqw - 8px, 44rem) * var(--elw-zoom));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  box-sizing: border-box;
+  width: max(100%, calc(var(--elw-paper-width) + 8px));
+  padding: 4px;
+}
+
+.english-learning.elw .elw-paper {
+  position: relative;
+  flex: none;
+  width: var(--elw-paper-width);
+  aspect-ratio: 210 / 297;
+  background: #fff;
+  box-shadow: 0 2px 8px #1f293322;
+}
+
+.english-learning.elw .elw-preview img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.english-learning.elw .elw-preview-empty {
+  display: grid;
+  min-height: 100%;
+  place-items: center;
+}
+
+.english-learning.elw .elw-preview-zoom {
+  display: grid;
+  align-self: start;
+  margin-block-start: 4px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-control);
+  background: var(--card);
+}
+
+.english-learning.elw .elw-preview-zoom button {
+  width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.english-learning.elw .elw-preview-zoom button + button {
+  border-block-start: 1px solid var(--border);
+}
+
+.english-learning.elw .elw-preview-zoom button:not(:disabled):hover {
+  background: var(--muted);
+}
+
+.english-learning.elw .elw-print-tools {
+  --elw-print-label-width: 70px;
+  --elw-print-field-gap: 8px;
+  display: grid;
+  align-self: start;
+  gap: 16px;
+  min-width: 0;
+  padding-inline-start: clamp(14px, 2vw, 22px);
+  border-inline-start: 1px solid var(--border, #d5dfe6);
+  background: var(--card, #fff);
+}
+
+.english-learning.elw .elw-print-tools h2 {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.4;
+  font-weight: 650;
+}
+
+.english-learning.elw .elw-print-summary {
+  display: grid;
+  gap: 6px;
+  padding-block-end: 14px;
+  border-block-end: 1px solid var(--border, #d5dfe6);
+}
+
+.english-learning.elw .elw-print-summary > .elw-muted {
+  font-size: 0.8125rem;
+}
+
+.english-learning.elw .elw-sheet-words {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 5.4rem;
+  max-height: 14rem;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-control);
+  background: var(--card);
+  color: inherit;
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+.english-learning.elw .elw-sheet-words:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.english-learning.elw .elw-sheet-words[aria-invalid="true"] {
+  border-color: var(--destructive-ink);
+}
+
+.english-learning.elw .elw-print-fields {
+  display: grid;
+  gap: 12px;
+}
+
+.english-learning.elw .elw-print-field {
+  display: grid;
+  grid-template-columns: var(--elw-print-label-width) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--elw-print-field-gap);
+  font-size: 0.875rem;
+}
+
+.english-learning.elw .elw-print-field select {
+  width: 100%;
+  min-width: 0;
+}
+
+.english-learning.elw .elw-print-swatch-field {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 0.875rem;
+}
+
+.english-learning.elw .elw-print-swatch-field legend {
+  float: left;
+  width: var(--elw-print-label-width);
+  margin-inline-end: var(--elw-print-field-gap);
+  padding: 0;
+  line-height: 36px;
+}
+
+.english-learning.elw .elw-print-swatches {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+}
+
+.english-learning.elw .elw-print-swatches button {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background: transparent;
+  color: #fff;
+}
+
+.english-learning.elw .elw-print-swatches button[aria-pressed="true"] {
+  border-color: var(--brand-ink, #a97c0a);
+}
+
+.english-learning.elw .elw-print-swatch-field:last-child button {
+  color: #1f2933;
+}
+
+.english-learning.elw .elw-print-swatches button span {
+  display: grid;
+  place-items: center;
+  width: 25px;
+  height: 25px;
+  border-radius: 50%;
+}
+
+.english-learning.elw .elw-print-actions {
+  display: grid;
+  gap: 8px;
+  padding-block-start: 15px;
+  border-block-start: 1px solid var(--border, #d5dfe6);
+}
+
+.english-learning.elw .elw-print-actions > p {
+  font-size: 0.8125rem;
+}
+
+@media (min-width: 761px) {
+  .english-learning.elw.elw-sheet-page {
+    display: flex;
+    flex-direction: column;
+    min-height: 100%;
+  }
+
+  .english-learning.elw.elw-sheet-page > .elw-body {
+    display: grid;
+    flex: 1;
+  }
+}
+
+@media (max-width: 760px) {
+  .english-learning.elw .elw-print-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .english-learning.elw .elw-print-tools {
+    padding-inline-start: 0;
+    border-inline-start: 0;
+  }
+
+  .english-learning.elw .elw-preview {
+    grid-template-rows: minmax(0, 1fr);
+    height: clamp(18rem, 62svh, 32rem);
+    gap: 8px;
+    padding: 10px;
+  }
+
+  .english-learning.elw .elw-preview-zoom button {
+    width: 44px;
+    min-height: 44px;
+  }
+
+  .english-learning.elw .elw-print-actions > :is(button, a) {
+    min-height: 44px;
+  }
+
+  .english-learning.elw .elw-print-field select {
+    font-size: 1rem;
+  }
+}

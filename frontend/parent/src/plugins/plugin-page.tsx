@@ -63,7 +63,7 @@ export function PluginPage({
   const notifyRef = useRef(notify)
   const activeRef = useRef(active)
   const session = useRef<PluginSession | null>(null)
-  const scrolls = useRef(new Map<HTMLElement, { top: number; left: number }>())
+  const scrolls = useRef(new WeakMap<HTMLElement, { top: number; left: number }>())
   notifyRef.current = notify
   const pageActive = active && state.confirmed
   activeRef.current = pageActive
@@ -110,20 +110,25 @@ export function PluginPage({
     if (!node) return
     const remember = (event: Event) => {
       const target = event.target
-      if (target instanceof HTMLElement)
-        scrolls.current.set(target, { top: target.scrollTop, left: target.scrollLeft })
+      if (!(target instanceof HTMLElement)) return
+      if (!scrolls.current.has(target)) target.dataset.pluginScrollPosition = ""
+      scrolls.current.set(target, { top: target.scrollTop, left: target.scrollLeft })
     }
     node.addEventListener("scroll", remember, true)
     return () => node.removeEventListener("scroll", remember, true)
   }, [])
   useLayoutEffect(() => {
     session.current?.handle?.setActive(pageActive)
-    if (!pageActive || !section.current) return
-    for (const [element, position] of scrolls.current) {
-      if (!section.current.contains(element)) continue
+    const node = section.current
+    if (!pageActive || !node) return
+    const restore = (element: HTMLElement) => {
+      const position = scrolls.current.get(element)
+      if (!position) return
       element.scrollTop = position.top
       element.scrollLeft = position.left
     }
+    restore(node)
+    node.querySelectorAll<HTMLElement>("[data-plugin-scroll-position]").forEach(restore)
   }, [pageActive])
   useLayoutEffect(() => {
     setMounted(false)

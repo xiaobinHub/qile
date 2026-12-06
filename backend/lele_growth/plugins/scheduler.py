@@ -109,6 +109,10 @@ class PluginScheduler:
                 context = active_context(cur, pair['plugin_id'], pair['child_id'])
                 created = 0
                 for task in context['manifest'].get('tasks', []):
+                    if context['plugin_id'] == 'english-learning' and task['id'] == 'generate-learning':
+                        from lele_growth.english_learning.generation import has_work
+                        if not has_work(cur, context, now):
+                            continue
                     if context['plugin_id'] == 'mison-booking' and task['id'] == 'auto-booking':
                         from .auto_booking import due as auto_due
                         pending = auto_due(cur, context, now)

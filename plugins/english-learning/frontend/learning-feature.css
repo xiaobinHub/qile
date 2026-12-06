@@ -1,0 +1,156 @@
+/* Shared controls for the dialogue and model settings pages. */
+.el-feature {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 1120px;
+  margin-inline: auto;
+  padding: clamp(18px, 3.5vw, 48px);
+  border-radius: var(--radius-card, 8px);
+  background: var(--card);
+  color: var(--foreground);
+  font: 400 var(--text-body, 14px)/1.55 var(--font-sans, sans-serif);
+  overflow-wrap: anywhere;
+}
+.el-feature *,
+.el-feature *::before,
+.el-feature *::after {
+  box-sizing: border-box;
+}
+.el-feature h1 {
+  margin: 12px 0 22px;
+  font-size: var(--text-page, 22px);
+  line-height: 1.3;
+  font-weight: 700;
+}
+.el-feature h2 {
+  font-size: var(--text-section, 16px);
+  margin: 0 0 12px;
+}
+.el-feature button,
+.el-feature input,
+.el-feature textarea,
+.el-feature select {
+  font: inherit;
+}
+.el-feature button {
+  cursor: pointer;
+  color: inherit;
+}
+.el-feature button:disabled {
+  opacity: 0.52;
+  cursor: default;
+}
+.el-feature :is(button, select, textarea, input):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.el-actions,
+.el-topline,
+.el-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 15px;
+}
+.el-heading,
+.el-topline {
+  justify-content: space-between;
+}
+.el-heading {
+  margin: 9px 0 18px;
+}
+.el-heading h1 {
+  margin: 0;
+}
+.el-link,
+.el-icon,
+.el-primary,
+.el-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 42px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: var(--radius-control, 6px);
+  background: transparent;
+}
+.el-link:hover:not(:disabled),
+.el-icon:hover:not(:disabled) {
+  background: var(--muted);
+}
+.el-icon {
+  min-width: 42px;
+  flex: none;
+}
+.el-back {
+  margin-inline-start: -8px;
+  gap: 2px;
+}
+.el-feature .el-primary {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-weight: 600;
+  padding-inline: 23px;
+}
+.el-feature .el-secondary {
+  background: var(--muted);
+  border: 1px solid var(--border);
+  padding-inline: 16px;
+}
+.el-feature small,
+.el-muted {
+  color: var(--muted-foreground);
+}
+.el-tabbar {
+  display: flex;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+}
+.el-tabbar button {
+  background: transparent;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  min-height: 44px;
+  padding: 6px 15px;
+  color: var(--muted-foreground);
+}
+.el-tabbar button[aria-pressed="true"] {
+  color: var(--foreground);
+  font-weight: 650;
+  border-bottom-color: var(--primary);
+}
+.el-feature :is(input:not([type="checkbox"]), textarea, select) {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 42px;
+  padding: 7px 11px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-control, 6px);
+  color: var(--foreground);
+  background: var(--card);
+}
+.el-feature input::placeholder,
+.el-feature textarea::placeholder {
+  color: var(--muted-foreground);
+}
+.el-fields {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.el-stack {
+  display: grid;
+  gap: 5px;
+}
+.el-error {
+  color: var(--destructive-ink, var(--destructive));
+  margin-block: 10px;
+}
+.el-notice {
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background: var(--muted);
+}

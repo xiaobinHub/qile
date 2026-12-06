@@ -84,6 +84,28 @@ def create_app(config_path, surface='parent'):
             return JSONResponse({**status,'ok':False,'databaseReady':False,'error':'数据库暂时无法访问。'},status_code=503)
         return {**status,'ok':True,'databaseReady':True}
 
+    if surface == 'parent':
+        @app.api_route('/api/children/{child_id}/plugins/english-learning/assets/{asset_id}', methods=['GET', 'HEAD'])
+        def english_asset(child_id: str, asset_id: str, request: Request):
+            from lele_growth.english_learning.media import read_generated
+            content, mime = read_generated(service, child_id, asset_id, request.cookies.get(cookie_name))
+            size = len(content)
+            headers = {'Accept-Ranges': 'bytes', 'Content-Length': str(size)}
+            if request.method == 'HEAD':
+                return Response(media_type=mime, headers=headers)
+            requested = request.headers.get('range')
+            # Short learning clips fit in memory. Serve single ranges (including
+            # Safari's initial probe) from the already authenticated, verified file.
+            if requested and (match := re.fullmatch(r'bytes=(\d{0,18})-(\d{0,18})', requested)):
+                first, last = match.groups()
+                start = int(first) if first else max(0, size - int(last or 0))
+                end = min(size - 1, int(last)) if first and last else size - 1
+                if start > end:
+                    return Response(status_code=416, headers={'Content-Range': f'bytes */{size}'})
+                headers.update({'Content-Range': f'bytes {start}-{end}/{size}', 'Content-Length': str(end - start + 1)})
+                return Response(content[start:end+1], media_type=mime, status_code=206, headers=headers)
+            return Response(content, media_type=mime, headers=headers)
+
     @app.api_route('/api/{path:path}',methods=['GET','POST','PATCH','DELETE','PUT','OPTIONS'])
     async def api(path:str,request:Request):
         upload=re.fullmatch(r'children/([^/]+)/assets',path) if request.method=='POST' and surface=='parent' else None

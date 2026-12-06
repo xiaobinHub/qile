@@ -155,6 +155,8 @@ def cleanup_service(s, *, apply=False, audit_detail=None):
                 s.transaction(lambda cur:s.audit(cur,None,'maintenance.media.cleanup.start',detail=audit_detail))
             try:
                 result = _cleanup(s,apply=apply)
+                from lele_growth.english_learning.media import cleanup_generated
+                result['englishMedia'] = cleanup_generated(s, apply=apply)
             except Exception:
                 if apply and audit_detail is not None:
                     try:

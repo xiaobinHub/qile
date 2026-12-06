@@ -1,0 +1,278 @@
+.eld-list,
+.eld-turns,
+.eld-tasks,
+.eld-results {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.eld-filters {
+  margin-bottom: 10px;
+}
+.eld-list li + li,
+.eld-results li + li {
+  border-top: 1px solid var(--border);
+}
+.eld-row {
+  display: flex;
+  align-items: center;
+  gap: clamp(12px, 2.3vw, 30px);
+  border: 0;
+  background: transparent;
+  text-align: start;
+  width: 100%;
+  padding: 15px 4px;
+}
+.eld-row:hover {
+  background: color-mix(in srgb, var(--muted) 45%, transparent);
+}
+.eld-row-copy {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 5px;
+}
+.eld-row-copy strong {
+  font-size: var(--text-section, 16px);
+}
+.eld-thumbnail {
+  width: clamp(84px, 17vw, 182px);
+  aspect-ratio: 2.3;
+  flex: none;
+  border-radius: var(--radius-card);
+  overflow: hidden;
+}
+.eld-thumbnail img,
+.eld-scene img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.eld-thumbnail img {
+  object-fit: cover;
+}
+.eld-empty {
+  padding: 36px 0;
+  color: var(--muted-foreground);
+}
+.eld-spread {
+  display: grid;
+  grid-template-columns: minmax(0, 0.93fr) minmax(0, 1fr);
+  gap: clamp(20px, 4vw, 58px);
+  align-items: center;
+  padding-block: clamp(20px, 3vw, 38px);
+}
+.eld-scene {
+  aspect-ratio: 1.16;
+  overflow: hidden;
+  border-radius: var(--radius-card);
+}
+.eld-scene img {
+  object-fit: contain;
+}
+.eld-placeholder {
+  width: 100%;
+  height: 100%;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  display: flex;
+  flex-flow: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+.eld-turns {
+  display: grid;
+  gap: clamp(14px, 2.6vw, 34px);
+}
+.eld-turns li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 12px;
+}
+.eld-role {
+  line-height: 1.6;
+  padding: 0 7px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  border-radius: 5px;
+}
+.eld-turn-line,
+.eld-cue {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+}
+.eld-turn-line strong {
+  font-size: clamp(18px, 2.15vw, 26px);
+  line-height: 1.35;
+}
+.eld-turns p,
+.eld-translation {
+  margin: 2px 0;
+  color: var(--muted-foreground);
+}
+.eld-card-actions {
+  margin-top: 30px;
+}
+.eld-manage {
+  border-block: 1px solid var(--border);
+  padding-block: 12px;
+}
+.eld-tasks {
+  display: grid;
+  margin-top: 12px;
+  gap: 4px;
+}
+.eld-tasks li {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.eld-source {
+  white-space: pre-wrap;
+}
+.eld-help {
+  margin-top: 10px;
+}
+.eld-edit {
+  max-width: 840px;
+}
+.eld-edit .el-fields {
+  display: grid;
+  gap: 18px;
+}
+.eld-edit textarea {
+  resize: vertical;
+}
+.eld-edit-turn {
+  display: grid;
+  grid-template-columns: minmax(65px, 0.35fr) 1.2fr 1fr;
+  gap: 10px;
+  padding: 12px 0;
+  margin: 0;
+  border: 0;
+  min-width: 0;
+}
+.eld-edit-turn legend {
+  font-weight: 600;
+}
+.eld-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted-foreground);
+}
+.eld-progress progress {
+  width: min(15vw, 120px);
+  height: 7px;
+  appearance: none;
+  overflow: hidden;
+  border: 0;
+  border-radius: 8px;
+  background: var(--muted);
+}
+.eld-progress progress::-webkit-progress-bar {
+  background: var(--muted);
+}
+.eld-progress progress::-webkit-progress-value {
+  background: var(--primary);
+}
+.eld-progress progress::-moz-progress-bar {
+  background: var(--primary);
+}
+.eld-practice .eld-spread {
+  padding-inline: clamp(0px, 2vw, 25px);
+}
+.eld-practice .eld-scene {
+  aspect-ratio: 1.42;
+}
+.eld-practice-copy h2,
+.eld-cue {
+  font-size: clamp(21px, 2.8vw, 34px);
+  line-height: 1.4;
+}
+.eld-cue {
+  margin: 0 0 5px;
+  font-weight: 600;
+}
+.eld-quiet {
+  color: var(--muted-foreground);
+  font-weight: 400;
+  font-size: var(--text-section, 16px);
+}
+.eld-reply {
+  margin-top: 14px;
+}
+.eld-hint {
+  margin-top: 16px;
+  padding-left: 10px;
+  border-left: 3px solid var(--primary);
+}
+.eld-hint span {
+  color: var(--muted-foreground);
+}
+.eld-practice-footer > .el-actions {
+  justify-content: center;
+}
+.eld-minor {
+  margin-top: 6px;
+  font-size: var(--text-meta, 13px);
+}
+.eld-assessment {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 0;
+  padding: 12px 0 0;
+  min-width: 0;
+}
+.eld-assessment legend {
+  font-weight: 600;
+  padding-right: 12px;
+}
+.eld-assessment div {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.eld-results {
+  margin-block: 16px;
+}
+.eld-results li {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+}
+.eld-results li span:last-child {
+  color: var(--muted-foreground);
+  flex: none;
+}
+@media (max-width: 650px) {
+  .eld-spread {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+  .eld-scene {
+    width: 100%;
+    aspect-ratio: 1.65;
+    max-height: 300px;
+  }
+  .eld-practice .eld-spread {
+    padding-inline: 0;
+  }
+  .eld-card-actions {
+    margin-top: 18px;
+  }
+  .eld-edit-turn {
+    grid-template-columns: 1fr;
+  }
+  .eld-assessment div {
+    gap: 4px;
+  }
+  .eld-assessment .el-secondary {
+    padding-inline: 6px;
+  }
+}
