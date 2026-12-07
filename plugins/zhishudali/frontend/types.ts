@@ -8,6 +8,7 @@ export type SessionStatus = {
   bindingRevision: number
   maskedAccount?: string | null
   expiresAt?: string
+  wechatUnbound?: boolean
 }
 
 export type Captcha = { challengeId: string; image: string; openid?: string }

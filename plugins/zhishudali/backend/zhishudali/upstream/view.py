@@ -7,7 +7,7 @@ from .catalog import (
     library_codes, map_book, map_categories, map_holdings, map_libraries, paginated_rows,
     row_for_holding, search_query,
 )
-from .client import _profile_matches
+from .client import _same_reader
 from .errors import LibraryError, expired, invalid, malformed, unconfirmed
 from .members import (
     added_cart_id, address_payload, address_records, cart_entries, cart_key, cart_memberships, cart_records, cart_selection,
@@ -144,18 +144,18 @@ def _complete_rows(raw):
 
 
 class LibraryView:
-    """Request-scoped adapter. Pass the raw profile returned by client.reader."""
+    """Request-scoped adapter for the reader associated with this session."""
 
     def __init__(self, client, token, reader, *, reference_key=None):
         identity = client._session(token)
-        if not _profile_matches(reader, identity):
+        if not _same_reader(reader, identity) or (identity.openid and identity.openid != reader.get("openId")):
             raise expired()
         self.client = client
         self.token = token
         self.reference_key = reference_key or token
         self.readerId = identity.reader_id
         self.readerNo = identity.reader_no
-        self._openid = identity.openid
+        self._openid = reader.get("openId")
         self._reader_type = reader.get("readerType")
 
     def read(self, path, body):

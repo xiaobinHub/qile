@@ -38,7 +38,6 @@ _REJECTIONS = {
     "queryOrders": "图书馆未能读取订单列表，请稍后重试。",
     "queryTrace": "图书馆未能读取物流轨迹，请稍后重试。",
     "login": "登录未成功，请核对证号、密码和验证码。",
-    "insertOrQuery": "登录身份核验未完成，请稍后重试。",
     "queryHoldings": "图书馆未能读取馆藏册次。",
     "getUserInfo": "图书馆未能读取读者状态。",
     "addToCollect": "图书馆拒绝此次加入收藏。",
@@ -185,18 +184,25 @@ def _response_data(status, raw, operation, read):
         code = int(code)
     if type(code) is float and code.is_integer() and abs(code) <= 999_999_999:
         code = int(code)
-    if type(code) is int and code == 401:
-        raise expired()
     success = value.get("success")
+    if operation in ("login", "insertOrQuery") and type(code) is int and code != 1 and success is False:
+        reasons = (value.get(key) for key in ("message", "msg"))
+        reason = " ".join(text[:500] for text in reasons if isinstance(text, str))
+        if re.search(r"请(?:先)?(?:在[^，。]{0,16}小程序(?:内|中)?)?(?:重新|完成)?(?:微信授权|微信绑定|绑定微信)", reason):
+            raise LibraryError("LOGIN_WECHAT_AUTH_REQUIRED", "图书馆要求微信授权，请在官方小程序完成后重新登录。")
+        if operation == "insertOrQuery" and re.search(r"openid.{0,32}(?:不匹配|不一致|与读者证无关)", reason, re.IGNORECASE):
+            raise LibraryError("LOGIN_OPENID_MISMATCH", "图书馆提示读者证与 OpenID 不匹配，请核对后重试。")
+        if operation == "login":
+            if "验证码" in reason:
+                raise LibraryError("LOGIN_CAPTCHA_REJECTED", "验证码不正确或已失效，请重新输入。")
+            if re.search("密码|证号|用户名|账号|读者不存在", reason):
+                raise LibraryError("LOGIN_CREDENTIALS_REJECTED", "证号或密码不正确，请核对后重试。")
+    if type(code) is int and code == 401:
+        if operation == "login":
+            raise LibraryError("LOGIN_REJECTED", _REJECTIONS[operation])
+        raise expired()
     if type(code) is not int or type(success) is not bool:
         raise malformed()
-    if operation == "login" and not success:
-        reasons = [value.get(key) for key in ("message", "msg")]
-        reason = " ".join(text[:500] for text in reasons if isinstance(text, str))
-        if "验证码" in reason:
-            raise LibraryError("LOGIN_CAPTCHA_REJECTED", "验证码不正确或已失效，请重新输入。")
-        if re.search("密码|证号|用户名|账号|读者不存在", reason):
-            raise LibraryError("LOGIN_CREDENTIALS_REJECTED", "证号或密码不正确，请核对后重试。")
     if (
         operation == "queryBiblios"
         and code == 0
@@ -220,6 +226,8 @@ def _response_data(status, raw, operation, read):
         raise LibraryError("CART_ADD_REJECTED", "图书馆拒绝此次加入借书车，请核对馆藏和账号状态。")
     if operation == "login":
         raise LibraryError("LOGIN_REJECTED", _REJECTIONS[operation])
+    if operation == "insertOrQuery":
+        raise LibraryError("LOGIN_EXCHANGE_REJECTED", "图书馆拒绝签发正式登录凭据，请核对登录信息后重试。")
     raise LibraryError("UPSTREAM_REJECTED", _REJECTIONS.get(operation, "图书馆未能完成此次操作。"))
 
 

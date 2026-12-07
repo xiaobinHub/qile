@@ -34,10 +34,12 @@
       "enum": ["page", "service"]
     },
     "platformApi": {
-      "$ref": "#/$defs/protocol"
+      "$ref": "#/$defs/protocol",
+      "properties": { "minMinor": { "maximum": 7 } }
     },
     "frontendApi": {
-      "$ref": "#/$defs/protocol"
+      "$ref": "#/$defs/protocol",
+      "properties": { "minMinor": { "maximum": 1 } }
     },
     "frontend": {
       "type": ["object", "null"]
@@ -134,7 +136,8 @@
           "const": 1
         },
         "minMinor": {
-          "enum": [0, 1]
+          "type": "integer",
+          "minimum": 0
         }
       }
     }

@@ -1141,19 +1141,21 @@
   text-align: center;
 }
 .zsd-account-state {
-  display: flex;
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
   align-items: center;
-  gap: 10px;
-  min-width: 0;
+  gap: 12px;
 }
 .zsd-account-state > svg {
-  flex: none;
-  width: 30px;
-  height: 30px;
+  justify-self: center;
+  width: 28px;
+  height: 28px;
   color: var(--brand-ink);
 }
-.zsd-account-state > [data-slot="badge"] {
-  margin-inline-start: auto;
+.zsd-account-identity {
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
 }
 .zsd-captcha {
   --zsd-captcha-height: 44px;
@@ -1647,6 +1649,9 @@
   flex: none;
   padding: 8px 16px;
   border-top: 1px solid var(--border);
+}
+.zsd-dialog.zsd-account-dialog[data-slot] {
+  width: min(416px, var(--zsd-dialog-width));
 }
 .zsd-action-summary {
   margin-inline-end: auto;

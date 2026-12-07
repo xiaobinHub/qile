@@ -215,12 +215,13 @@ function AppScope({ context }: { context: PluginContext }) {
     setChecking(false)
     setStatusError("")
     setAccount(undefined)
-    if (context.isActive() && !context.signal.aborted) {
-      context.notify(next.status === "connected" ? "图书馆账号已连接。" : "图书馆账号已断开。")
+    if (next.status === "connected" && context.isActive() && !context.signal.aborted) {
+      context.notify("已登录图书馆账号。")
     }
   }
 
   const ready = active && !checking && !statusError
+  const accountTail = /^\*{4}([A-Za-z0-9]{4})$/.exec(session?.maskedAccount ?? "")?.[1]
   const accountProps = session && {
     active: ready,
     api,
@@ -254,12 +255,14 @@ function AppScope({ context }: { context: PluginContext }) {
                   ))}
                 </TabsList>
                 <Button
-                  variant="outline"
+                  variant="ghost"
+                  size={accountTail ? "default" : "icon"}
+                  aria-label={accountTail ? `图书馆账号，尾号 ${accountTail}` : "图书馆账号"}
                   aria-haspopup="dialog"
                   onClick={(event) => setAccount(event.currentTarget)}
                 >
-                  <CircleUserRound data-icon="inline-start" />
-                  图书馆账号
+                  <CircleUserRound aria-hidden="true" className="size-5" data-icon="inline-start" />
+                  {accountTail && <span className="tabular-nums">{accountTail}</span>}
                 </Button>
               </div>
               {statusError && (

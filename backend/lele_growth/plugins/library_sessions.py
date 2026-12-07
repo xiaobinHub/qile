@@ -5,7 +5,6 @@ import hmac
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from hashlib import sha256
 
 from lele_growth.child_service import require
 from . import credential_vault, private_store
@@ -19,7 +18,7 @@ CHALLENGE = 'library-login-challenge'
 REFRESH = 'library-refresh'
 OPENID = re.compile(r'[A-Za-z0-9_-]{10,80}')
 RESERVED_COLLECTIONS = frozenset({BINDING, SESSIONS, CHALLENGE, REFRESH})
-JOB_ACTIONS = frozenset({'library.get', 'library.refresh.begin', 'library.refresh.finish', 'library.refresh.fail', 'library.invalidate'})
+JOB_ACTIONS = frozenset({'library.get', 'library.refresh.begin', 'library.invalidate'})
 ACTIONS = JOB_ACTIONS | {'library.challenge', 'library.login.begin', 'library.login.finish', 'library.login.fail',
                          'library.disconnect', 'library.verify-binding'}
 
@@ -86,28 +85,34 @@ WHERE id=%s AND child_id=%s AND plugin_id=%s AND provider=%s""",
     key_id = session.get('referenceKeyId')
     key = vault.keys.get(key_id) or vault.keys[vault.active_key_id()]
     reference_scope = f'book-reference:{PLUGIN_ID}:{scope["child_id"]}:{credential_id}'.encode()
+    reader = {'readerId': binding.get('readerId'), 'openid': binding.get('openid')}
+    if session.get('readerType'):
+        reader['readerType'] = session['readerType']
     data.update(status='connected', credentialId=credential_id, credentialRevision=cred['revision'],
-                expiresAt=cred['expires_at'].isoformat(), readerNo=session['readerNo'], binding=binding,
+                expiresAt=cred['expires_at'].isoformat(), readerNo=session['readerNo'], binding=reader,
                 receiptOwner=session['receiptOwner'],
                 referenceKey=hmac.digest(key, reference_scope, 'sha256').hex(),
                 token=credential_vault.token(cur, scope, credential_id, vault))
+    if session.get('wechatUnbound'):
+        data['wechatUnbound'] = True
     return data
 
 
-def _verify_login(payload, binding, *, reader_no=None, receipt_owner=None):
+def _login_credential(payload):
     token, masked = payload.get('token'), payload.get('maskedAccount')
-    require(payload.get('readerId') == binding.get('readerId') and isinstance(token, str)
+    reader_id = payload.get('readerId')
+    require(isinstance(reader_id, str) and re.fullmatch(r'[1-9][0-9]{0,11}', reader_id) and isinstance(token, str)
             and re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', token)
             and len(token) <= 32768 and isinstance(masked, str) and re.fullmatch(r'\*{4}[A-Za-z0-9]{0,4}', masked),
             400, '图书馆返回的登录身份不正确。', 'UPSTREAM_FORMAT')
     number = payload.get('readerNo')
     owner = payload.get('receiptOwner')
-    require(isinstance(number, str) and re.fullmatch(r'[1-9]\d{0,11}', number)
-            and (reader_no is None or reader_no == number) and isinstance(owner, str) and re.fullmatch('[a-f0-9]{64}', owner)
-            and (receipt_owner is None or owner == receipt_owner), 400, '读者身份已改变。', 'BINDING_CHANGED')
+    require(isinstance(number, str) and re.fullmatch(r'[1-9][0-9]{0,11}', number)
+            and isinstance(owner, str) and re.fullmatch('[a-f0-9]{64}', owner),
+            400, '图书馆返回的登录身份不正确。', 'UPSTREAM_FORMAT')
     try:
         expiry = datetime.fromisoformat(payload['expiresAt'])
-        require(expiry.tzinfo is not None and datetime.now(timezone.utc) < expiry <= datetime.now(timezone.utc) + timedelta(days=2),
+        require(expiry.tzinfo is not None and datetime.now(timezone.utc) < expiry,
                 400, '图书馆会话有效期不正确。', 'UPSTREAM_FORMAT')
     except (KeyError, TypeError, ValueError):
         require(False, 400, '图书馆会话有效期不正确。', 'UPSTREAM_FORMAT')
@@ -152,8 +157,9 @@ def _manage(cur, scope, context, action, payload, vault, owner, saved, binding_r
                      state='ready', issuedAt=now.timestamp())
         _put(cur, scope, CHALLENGE, state, challenge, expires_at=now + timedelta(minutes=2))
         response = {'challengeId': state['challengeId']}
-        if binding:
-            response['openid'] = binding['openid']
+        prefill = binding.get('openid') or binding.get('prefillOpenid')
+        if prefill:
+            response['openid'] = prefill
         return response
     require(state.get('challengeId') == payload.get('challengeId') and state.get('bindingRevision') == revision
             and state.get('actorId') == context['actorId'], 409, '验证码已过期，请刷新。', 'CAPTCHA_EXPIRED')
@@ -164,26 +170,23 @@ def _manage(cur, scope, context, action, payload, vault, owner, saved, binding_r
         openid = (supplied or '').strip()
         require(openid, 400, '请输入此读者证绑定的 OpenID。', 'LOGIN_OPENID_REQUIRED')
         require(OPENID.fullmatch(openid), 400, 'OpenID 格式不正确，请核对后重试。', 'LOGIN_OPENID_INVALID')
-        if openid != binding.get('openid'):
-            state['openidDigest'] = sha256(openid.encode('ascii')).hexdigest()
         encoded = _password(payload.get('password'))
         _put(cur, scope, CHALLENGE, state | {'state': 'dispatching'}, challenge, expires_at=now + timedelta(seconds=50))
-        return {'binding': binding, 'encodedPassword': encoded, 'openid': openid}
+        return {'binding': binding if binding.get('openid') else {}, 'encodedPassword': encoded, 'openid': openid}
     require(state.get('state') == 'dispatching', 409, '登录状态已改变。', 'BINDING_CHANGED')
-    openid_digest = state.pop('openidDigest', '')
+    state.pop('openidDigest', None)
     if action == 'library.login.fail':
         _put(cur, scope, CHALLENGE, state | {'state': 'used'}, challenge, expires_at=now + timedelta(seconds=10))
         return {}
     require(action == 'library.login.finish', 400, '图书馆登录动作不正确。', 'VALIDATION_ERROR')
-    if openid_digest:
-        verified = {'readerId': payload.get('readerId'), 'openid': payload.get('verifiedOpenid')}
-        validate_binding(verified)
-        require(not binding or verified['readerId'] == binding['readerId'], 409,
-                '此证号与当前绑定的读者证不一致。', 'BINDING_CHANGED')
-        require(hmac.compare_digest(openid_digest, sha256(verified['openid'].encode('ascii')).hexdigest()),
-                409, 'OpenID 核验结果已改变，请重新登录。', 'BINDING_CHANGED')
-        binding = verified
-    token, expiry, reader_no, masked, receipt_owner = _verify_login(payload, binding)
+    token, expiry, reader_no, masked, receipt_owner = _login_credential(payload)
+    openid = payload.get('openid', payload.get('verifiedOpenid', binding.get('openid')))
+    require(openid is None or (isinstance(openid, str) and OPENID.fullmatch(openid)),
+            400, '图书馆返回的 OpenID 格式异常。', 'UPSTREAM_FORMAT')
+    next_binding = {'readerId': payload['readerId'], 'openid': openid}
+    prefill = payload.get('prefillOpenid')
+    if openid is None and isinstance(prefill, str) and OPENID.fullmatch(prefill):
+        next_binding['prefillOpenid'] = prefill
     credential_id = uuid.uuid4().hex
     key, nonce, ciphertext = vault.encrypt(provider=PROVIDER, plugin_id=PLUGIN_ID, child_id=scope['child_id'],
                                           credential_id=credential_id, token=token)
@@ -191,55 +194,29 @@ def _manage(cur, scope, context, action, payload, vault, owner, saved, binding_r
     cur.execute("""INSERT INTO lele.plugin_credentials(id,child_id,plugin_id,provider,key_id,nonce,ciphertext,expires_at,masked_account,state)
 VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'active')""",
                 (credential_id, scope['child_id'], PLUGIN_ID, PROVIDER, key, nonce, ciphertext, expiry, masked))
-    if openid_digest:
-        _put(cur, scope, BINDING, binding, binding_record)
-    record = _put(cur, scope, SESSIONS, dict(credentialId=credential_id, userid=binding['readerId'], readerNo=reader_no,
-                bindingRevision=revision + 1, maskedAccount=masked, receiptOwner=receipt_owner, referenceKeyId=key), saved)
+    if next_binding != binding:
+        _put(cur, scope, BINDING, next_binding, binding_record)
+    session = dict(credentialId=credential_id, userid=next_binding['readerId'], readerNo=reader_no,
+                   bindingRevision=revision + 1, maskedAccount=masked, receiptOwner=receipt_owner, referenceKeyId=key)
+    reader_type = payload.get('readerType')
+    if isinstance(reader_type, str) and 0 < len(reader_type) <= 80:
+        session['readerType'] = reader_type
+    if openid is None and payload.get('wechatUnbound') is True:
+        session['wechatUnbound'] = True
+    record = _put(cur, scope, SESSIONS, session, saved)
     _put(cur, scope, CHALLENGE, state | {'state': 'used'}, challenge, expires_at=now + timedelta(seconds=10))
-    return current(cur, scope, vault, owner, record, binding)
+    return current(cur, scope, vault, owner, record, next_binding)
 
 
-def _refresh(cur, scope, action, payload, vault, session):
-    now = datetime.now(timezone.utc)
+def _invalidate(cur, scope, payload, session):
     stamp = {name: session.get(name) for name in ('credentialId', 'credentialRevision', 'bindingRevision')}
     require(session['status'] == 'connected' and all(value == payload.get(name) for name, value in stamp.items()),
             409, '图书馆账号状态已改变。', 'BINDING_CHANGED')
-    old = _record(cur, scope, REFRESH)
-    if action == 'library.refresh.begin':
-        if all(_data(old).get(name) == value for name, value in stamp.items()):
-            return {'acquired': False, 'pending': _data(old).get('state') == 'pending'}
-        expiry = datetime.fromisoformat(session['expiresAt'])
-        if not payload.get('force') and expiry > now + timedelta(minutes=10):
-            return {'acquired': False}
-        attempt_id = uuid.uuid4().hex
-        _put(cur, scope, REFRESH, stamp | {'attemptId': attempt_id, 'state': 'pending', 'force': payload.get('force') is True},
-             old, expires_at=now + timedelta(seconds=45))
-        return {'acquired': True, 'attemptId': attempt_id}
-    if action == 'library.invalidate':
-        cur.execute("""UPDATE lele.plugin_credentials SET state='revoked',updated_at=now()
+    cur.execute("""UPDATE lele.plugin_credentials SET state='revoked',updated_at=now()
 WHERE id=%s AND child_id=%s AND plugin_id=%s AND provider=%s AND revision=%s""",
-                    (stamp['credentialId'], scope['child_id'], PLUGIN_ID, PROVIDER, stamp['credentialRevision']))
-        return {}
-    attempt = _data(old)
-    require(attempt.get('state') == 'pending' and attempt.get('attemptId') == payload.get('attemptId')
-            and all(attempt.get(name) == value for name, value in stamp.items()),
-            409, '图书馆续期请求已失效。', 'BINDING_CHANGED')
-    if action == 'library.refresh.fail':
-        _put(cur, scope, REFRESH, attempt | {'state': 'cooldown'}, old, expires_at=now + timedelta(seconds=20))
-        return {}
-    token, expires, _, _, _ = _verify_login(payload, session['binding'], reader_no=session['readerNo'],
-                                           receipt_owner=session['receiptOwner'])
-    previous_expiry = datetime.fromisoformat(session['expiresAt'])
-    replaced = attempt.get('force') and expires == previous_expiry and token != session['token']
-    require(expires > previous_expiry or replaced, 409, '图书馆会话未延长。', 'RENEWAL_UNCHANGED')
-    credential_id = stamp['credentialId']
-    key, nonce, ciphertext = vault.encrypt(provider=PROVIDER, plugin_id=PLUGIN_ID, child_id=scope['child_id'],
-                                          credential_id=credential_id, token=token)
-    cur.execute("""UPDATE lele.plugin_credentials SET key_id=%s,nonce=%s,ciphertext=%s,expires_at=%s,
-revision=revision+1,updated_at=now() WHERE id=%s AND child_id=%s AND plugin_id=%s AND provider=%s AND revision=%s""",
-                (key, nonce, ciphertext, expires, credential_id, scope['child_id'], PLUGIN_ID, PROVIDER, stamp['credentialRevision']))
+                (stamp['credentialId'], scope['child_id'], PLUGIN_ID, PROVIDER, stamp['credentialRevision']))
     require(cur.rowcount == 1, 409, '图书馆账号状态已改变。', 'BINDING_CHANGED')
-    return session | {'token': token, 'expiresAt': expires.isoformat(), 'credentialRevision': stamp['credentialRevision'] + 1}
+    return {}
 
 
 def handle(cur, scope, context, action, payload, vault):
@@ -258,12 +235,11 @@ WHERE m.child_id=%s AND m.user_id=%s AND u.status='active'""", (scope['child_id'
         data = {}
     elif action in ('library.challenge', 'library.login.begin', 'library.login.finish', 'library.login.fail', 'library.disconnect'):
         data = _manage(cur, scope, context, action, payload, vault, owner, saved, binding_record)
+    elif action == 'library.refresh.begin':
+        # Installed predecessors can continue using their current Token during the update.
+        data = {'acquired': False}
     else:
         data = current(cur, scope, vault, owner, saved, _data(binding_record))
-        if action == 'library.get' and data['status'] == 'connected':
-            refresh = _data(_record(cur, scope, REFRESH))
-            data['renewalPending'] = refresh.get('state') == 'pending' and all(
-                data[field] == refresh.get(field) for field in ('credentialId', 'credentialRevision', 'bindingRevision'))
-        elif action != 'library.get':
-            data = _refresh(cur, scope, action, payload, vault, data)
+        if action == 'library.invalidate':
+            data = _invalidate(cur, scope, payload, data)
     return {'ok': True, 'data': data}

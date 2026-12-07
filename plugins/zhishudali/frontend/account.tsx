@@ -1,17 +1,10 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react"
-import { CircleUserRound, RefreshCw } from "lucide-react"
-import { Badge } from "@shared/components/ui/badge"
+import { LogOut, RefreshCw, UserRound } from "lucide-react"
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@shared/components/ui/field"
 import { Input } from "@shared/components/ui/input"
 import { errorText, RequestError, type LibraryApi } from "./api"
 import type { Captcha, SessionStatus } from "./types"
 import { Button, imageSource, Notice, Overlay, Retry } from "./ui"
-
-const sessionLabels = {
-  unbound: "未连接",
-  connected: "已连接",
-  reconnect_required: "待重新连接",
-}
 
 export function LibraryAccount(
   props: {
@@ -26,7 +19,6 @@ export function LibraryAccount(
   const { active, api, refreshStatus, session, statusError, onUpdate } = props
   const { bindingRevision, canManageConnection } = session
   const loginPage = props.display === "page"
-  const [confirmingDisconnect, setConfirmingDisconnect] = useState(false)
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
   const [openid, setOpenid] = useState("")
@@ -39,7 +31,6 @@ export function LibraryAccount(
   const openidEdited = useRef(false)
   const id = useId()
   const enteredOpenid = openid.trim()
-  const disconnect = !loginPage && confirmingDisconnect && canManageConnection
   const image = imageSource(challenge?.image)
   const canSubmit =
     canManageConnection && challenge && image && username.trim() && password && code.trim() && enteredOpenid
@@ -81,25 +72,24 @@ export function LibraryAccount(
 
   async function changeConnection(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault()
-    if (!active || !canManageConnection || lock.current) return
-    if (!disconnect && (!loginPage || !canSubmit)) return
+    if (!active || !canManageConnection || lock.current || (loginPage && !canSubmit)) return
     lock.current = true
-    setBusy(disconnect ? "disconnect" : "login")
+    setBusy(loginPage ? "login" : "disconnect")
     setError("")
     setPassword("")
     try {
       const next = await api.post<SessionStatus>(
-        disconnect ? "auth/disconnect" : "auth/login",
-        disconnect
-          ? { bindingRevision }
-          : {
+        loginPage ? "auth/login" : "auth/disconnect",
+        loginPage
+          ? {
               bindingRevision,
               challengeId: challenge?.challengeId,
               username: username.trim(),
               password,
               code: code.trim(),
               openid: enteredOpenid,
-            },
+            }
+          : { bindingRevision },
       )
       setOpenid("")
       onUpdate(next)
@@ -249,52 +239,33 @@ export function LibraryAccount(
   return (
     <Overlay
       title="图书馆账号"
+      className="zsd-account-dialog"
       onClose={props.onClose}
       returnFocus={props.returnFocus}
       busy={busy === "disconnect"}
       actions={
-        disconnect ? (
-          <>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setConfirmingDisconnect(false)
-                setError("")
-              }}
-              disabled={Boolean(busy)}
-            >
-              取消
-            </Button>
-            <Button
-              variant="destructive"
-              onClick={() => void changeConnection()}
-              disabled={!active || !!busy}
-            >
-              {busy ? "正在断开…" : "确认断开"}
-            </Button>
-          </>
-        ) : canManageConnection && session.status !== "unbound" ? (
-          <Button variant="outline" disabled={!active} onClick={() => setConfirmingDisconnect(true)}>
-            断开连接
+        canManageConnection && session.status !== "unbound" ? (
+          <Button
+            variant="outline"
+            disabled={!active || Boolean(busy)}
+            onClick={() => void changeConnection()}
+          >
+            <LogOut aria-hidden="true" data-icon="inline-start" />
+            {busy === "disconnect" ? "正在退出…" : "退出登录"}
           </Button>
         ) : undefined
       }
     >
       {statusNotice}
       <div className="zsd-account-state">
-        <CircleUserRound aria-hidden="true" />
-        <div>
+        <UserRound aria-hidden="true" />
+        <div className="zsd-account-identity">
           <h3>佛山图书馆读者证</h3>
-          {session.maskedAccount && <p className="zsd-muted">{session.maskedAccount}</p>}
+          {session.maskedAccount && <p className="zsd-muted tabular-nums">{session.maskedAccount}</p>}
         </div>
-        <Badge variant={session.status === "connected" ? "secondary" : "outline"}>
-          {sessionLabels[session.status]}
-        </Badge>
       </div>
       {connectionNotice}
-      {disconnect && (
-        <Notice>断开后，需由儿童负责人重新登录才能继续使用图书馆服务。</Notice>
-      )}
+      {session.wechatUnbound && <Notice>图书馆显示该读者证的微信绑定已解除。</Notice>}
       {errorNotice}
     </Overlay>
   )

@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'plugins/zhishudali/backend'), str(ROOT / 'packages/plugin-sdk-python/src')]
 from lele_plugin_sdk.bridge import BridgeError
 from zhishudali import handle
-from zhishudali.auth import renew, stamp
+from zhishudali.auth import stamp
 from zhishudali.journal import Journal, digest
 from zhishudali.upstream import LibraryError
 from zhishudali.upstream.values import COVER_HOSTS, safe_cover
@@ -55,7 +55,7 @@ class Library:
         self._http = SimpleNamespace(budget=lambda _: nullcontext())
         self.cover_hosts = COVER_HOSTS
         self.orders, self.removals = [], []
-        self.renewals = 0
+        self.submitted_openid = None
         self.offline = self.submit_unknown = self.cleanup_fails = False
         self.cart_memberships = [
             {'readerId': reader_id, 'libraryCode': LIB_A, 'libraryName': '预借书库', 'list': [membership(101, 701), membership(103, 703)]},
@@ -71,20 +71,11 @@ class Library:
                 'expiresAt': (datetime.now(timezone.utc) + timedelta(minutes=55)).isoformat(),
                 'receiptOwner': legacy_digest([self.reader_id, '501', self.card])}
 
-    def login(self, binding, username, password, code, *, openid=None):
+    def login(self, username, password, code, *, openid):
         assert username == self.card and password != 'test-password' and code == 'ABCDE'
-        if binding:
-            assert binding['readerId'] == self.reader_id
-        if (openid or binding.get('openid')) != self.binding['openid']:
-            raise LibraryError('LOGIN_OPENID_UNVERIFIED', '图书馆未能核验 OpenID。')
-        identity = self.identity()
-        if openid is not None:
-            identity['verifiedOpenid'] = openid
-        return identity
-
-    def renew(self, binding, token):
-        self.renewals += 1
-        return self.identity(token='renewed.jwt.signed')
+        if openid != (self.submitted_openid or self.binding['openid']):
+            raise LibraryError('LOGIN_OPENID_MISMATCH', '图书馆提示读者证与 OpenID 不匹配。')
+        return self.identity() | {'openid': self.binding['openid']}
 
     def reader(self, binding, token):
         if self.offline:
@@ -93,15 +84,12 @@ class Library:
         return {'id': self.reader_id, 'readerNo': '501', 'cardNo': self.card, 'openId': self.binding['openid']}
 
     def _session(self, token):
-        assert token in ('fixture.jwt.signed', 'renewed.jwt.signed')
+        assert token == 'fixture.jwt.signed'
         return SimpleNamespace(reader_id=self.reader_id, reader_no='501', card_no=self.card, openid=self.binding['openid'])
 
     def favorites(self, token, reader_id):
         assert reader_id == self.reader_id
         return []
-
-    def catalog_reader(self, binding, token):
-        return self.reader(binding, token)
 
     def member_info(self, token, openid):
         return {'recno': 501, 'cardNo': self.card, 'status': 'n'}
@@ -310,7 +298,7 @@ class LibraryRuntimeTests(DatabaseFixture):
             self.call('private.get', {'collection': 'library-binding', 'recordId': 'current'})
         self.assertEqual(self.request('auth/disconnect', {'bindingRevision': active['bindingRevision']})['status'], 'unbound')
 
-    def test_first_login_saves_verified_binding_and_reuses_it_on_reconnect(self):
+    def test_first_login_saves_the_official_binding_and_reuses_it_on_reconnect(self):
         self.remove_fixture_binding()
         self.assertFalse(self.request('auth/status')['configured'])
         request = self.login_request()
@@ -345,28 +333,42 @@ class LibraryRuntimeTests(DatabaseFixture):
         self.assertEqual(connected['status'], 'connected')
         self.assertEqual(upstream.call_args.kwargs['openid'], openid)
 
-    def test_unverified_first_login_preserves_unbound_state_and_consumes_challenge(self):
+    def test_rejected_first_login_preserves_unbound_state_and_consumes_challenge(self):
         self.remove_fixture_binding()
         request = self.login_request() | {'openid': 'wrong-fixture-openid'}
         with self.assertRaises(LibraryError) as caught:
             self.request('auth/login', request)
-        self.assertEqual(caught.exception.code, 'LOGIN_OPENID_UNVERIFIED')
+        self.assertEqual(caught.exception.code, 'LOGIN_OPENID_MISMATCH')
         self.assertFalse(self.request('auth/status')['configured'])
         self.assertEqual(self.sql("SELECT state FROM lele.plugin_credentials WHERE child_id=%s", (self.child_id,)), [])
         with self.assertRaises(BridgeError) as caught:
             self.request('auth/login', request | {'openid': self.client.binding['openid']})
         self.assertEqual(caught.exception.code, 'CAPTCHA_EXPIRED')
 
-    def test_owner_can_replace_openid_after_verification_and_get_the_updated_prefill(self):
+    def test_owner_can_edit_prefill_and_save_the_openid_returned_by_the_library(self):
+        self.login()
         request = self.login_request()
         updated_openid = 'updated-fixture-openid'
+        self.client.submitted_openid = 'fixture-form-openid'
         self.client.binding = self.client.binding | {'openid': updated_openid}
-        connected = self.request('auth/login', request | {'openid': updated_openid})
+        connected = self.request('auth/login', request | {'openid': self.client.submitted_openid})
         self.assertEqual(connected['status'], 'connected')
         self.assertEqual(self.call('library.get', {})['binding'], self.client.binding)
         self.assertNotIn(updated_openid, json.dumps(connected))
         captcha = self.request('auth/captcha', {'bindingRevision': connected['bindingRevision']})
         self.assertEqual(captcha['openid'], updated_openid)
+
+    def test_form_openid_is_only_prefill_if_the_library_does_not_return_one(self):
+        self.client.binding = self.client.binding | {'openid': None}
+        self.client.submitted_openid = 'fixture-prefill-openid'
+        request = self.login_request() | {'openid': self.client.submitted_openid}
+        connected = self.request('auth/login', request)
+        self.assertEqual(connected['status'], 'connected')
+        self.assertNotIn('wechatUnbound', connected)
+        self.assertEqual(self.call('library.get', {})['binding'], self.client.binding)
+        self.assertEqual(len(self.request('member/cart')['items']), 3)
+        captcha = self.request('auth/captcha', {'bindingRevision': connected['bindingRevision']})
+        self.assertEqual(captcha['openid'], self.client.submitted_openid)
 
     def test_rejected_openid_edit_preserves_the_existing_session(self):
         _, active = self.login()
@@ -374,7 +376,7 @@ class LibraryRuntimeTests(DatabaseFixture):
         request = self.login_request() | {'openid': 'wrong-fixture-openid'}
         with self.assertRaises(LibraryError) as caught:
             self.request('auth/login', request)
-        self.assertEqual(caught.exception.code, 'LOGIN_OPENID_UNVERIFIED')
+        self.assertEqual(caught.exception.code, 'LOGIN_OPENID_MISMATCH')
         self.assertEqual(self.request('auth/status'), active)
         self.assertEqual(self.call('library.get', {}), saved)
 
@@ -417,32 +419,31 @@ class LibraryRuntimeTests(DatabaseFixture):
         with self.assertRaises(BridgeError):
             self.request('auth/status')
 
-    def test_renewal_updates_only_the_current_credential_generation(self):
+    def test_reads_use_the_current_token_until_it_expires(self):
         self.login()
         self.sql("UPDATE lele.plugin_credentials SET expires_at=now()+interval '5 minutes' WHERE child_id=%s", (self.child_id,))
         before = self.call('library.get', {})
-        self.request('checkout/receipts')
-        self.assertEqual(self.client.renewals, 0)
-        self.request('checkout/context')
-        after = self.call('library.get', {})
-        self.assertEqual((self.client.renewals, after['credentialRevision']), (1, before['credentialRevision'] + 1))
-        self.assertEqual(after['referenceKey'], before['referenceKey'])
-        with self.assertRaises(BridgeError) as caught:
-            self.call('library.invalidate', stamp(before))
-        self.assertEqual(caught.exception.code, 'BINDING_CHANGED')
-        self.assertEqual(self.call('library.get', {})['token'], 'renewed.jwt.signed')
+        self.assertEqual(len(self.request('checkout/context')['cart']), 3)
+        self.assertEqual(self.call('library.get', {}), before)
+        self.assertEqual(self.call('library.refresh.begin', stamp(before)), {'acquired': False})
+        self.sql("UPDATE lele.plugin_credentials SET expires_at=now()-interval '1 second' WHERE child_id=%s", (self.child_id,))
+        with self.assertRaises(LibraryError) as caught:
+            self.request('member/cart')
+        self.assertEqual(caught.exception.code, 'RECONNECT_REQUIRED')
+        self.assertEqual(self.request('auth/status')['status'], 'reconnect_required')
 
-    def test_forced_renewal_can_replace_a_credential_with_equal_expiry(self):
+    def test_upstream_token_expiry_prompts_login_without_retrying_the_request(self):
         self.login()
-        previous = self.call('library.get', {})
-        self.client.renew = lambda *args: self.client.identity(token='renewed.jwt.signed') | {'expiresAt': previous['expiresAt']}
-        current = renew(self.call, self.client, previous, force=True)
-        self.assertEqual(current['expiresAt'], previous['expiresAt'])
-        self.assertEqual(current['token'], 'renewed.jwt.signed')
-        self.assertEqual(current['credentialRevision'], previous['credentialRevision'] + 1)
+        with patch.object(self.client, 'cart', side_effect=LibraryError('AUTH_EXPIRED', '模拟馆方会话失效。')) as cart:
+            with self.assertRaises(LibraryError) as caught:
+                self.request('member/cart')
+            cart.assert_called_once()
+        self.assertEqual(caught.exception.code, 'RECONNECT_REQUIRED')
+        self.assertEqual(self.request('auth/status')['status'], 'reconnect_required')
 
-    def test_only_the_live_renew_session_job_can_access_the_library_session(self):
+    def test_new_release_does_not_schedule_the_old_renewal_job(self):
         self.login()
+        self.assertEqual(self.data['tasks'], [])
         context = self.context_data
         identifier = str(uuid.uuid4())
         self.sql('''INSERT INTO lele.plugin_jobs(id,plugin_id,child_id,task_id,occurrence_key,due_at,status,
@@ -451,42 +452,26 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
                  (identifier, self.plugin_id, self.child_id, identifier, context['generation'], context['configRevision'],
                   context['releaseEpoch'], context['releaseId']))
         job = context | {'actorId': None, 'jobId': identifier, 'jobAttempt': 1}
-        self.assertEqual(self.bridge.handle(job, 'library.get', {})['data']['status'], 'connected')
-        with self.assertRaises(ApiError):
-            self.bridge.handle(job, 'operation.list', {})
-        self.sql("UPDATE lele.plugin_jobs SET cancel_requested=true WHERE id=%s", (identifier,))
         with self.assertRaises(ApiError):
             self.bridge.handle(job, 'library.get', {})
 
-    def test_a_concurrent_read_joins_the_renewal_and_uses_the_new_credential(self):
+    def test_a_late_expiry_does_not_revoke_a_new_login(self):
         self.login()
-        self.sql("UPDATE lele.plugin_credentials SET expires_at=now()+interval '5 minutes' WHERE child_id=%s", (self.child_id,))
-        started, release = threading.Event(), threading.Event()
-        original_reader = self.client.reader
+        original = self.call('library.get', {})
 
-        def renew(binding, token):
-            self.client.renewals += 1
-            started.set()
-            if not release.wait(timeout=5):
-                raise AssertionError('Fixture renewal did not release')
-            return self.client.identity(token='renewed.jwt.signed')
+        def switch_while_reading(*_):
+            self.client = Library('9101')
+            self.login()
+            raise LibraryError('AUTH_EXPIRED', '模拟旧会话的延迟响应。')
 
-        def reader(binding, token):
-            self.assertEqual(token, 'renewed.jwt.signed')
-            return original_reader(binding, token)
-
-        self.client.renew, self.client.reader = renew, reader
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            first = pool.submit(self.request, 'checkout/context')
-            self.assertTrue(started.wait(timeout=5))
-            second = pool.submit(self.request, 'checkout/context')
-            try:
-                self.assertTrue(self.call('library.get', {})['renewalPending'])
-            finally:
-                release.set()
-            self.assertEqual(len(first.result(timeout=5)['cart']), 3)
-            self.assertEqual(len(second.result(timeout=5)['cart']), 3)
-        self.assertEqual(self.client.renewals, 1)
+        with patch.object(self.client, 'cart', side_effect=switch_while_reading):
+            with self.assertRaises(BridgeError) as caught:
+                self.request('member/cart')
+        self.assertEqual(caught.exception.code, 'BINDING_CHANGED')
+        current = self.call('library.get', {})
+        self.assertEqual(current['status'], 'connected')
+        self.assertEqual(current['binding'], self.client.binding)
+        self.assertNotEqual(current['receiptOwner'], original['receiptOwner'])
 
     def test_quote_revalidates_address_and_only_returns_usable_zero_cost_coupons(self):
         self.login()

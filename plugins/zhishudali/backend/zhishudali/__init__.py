@@ -36,14 +36,6 @@ def health():
     return {'ok': True}
 
 
-def handle_job(context, task, payload):
-    if task != 'renew-session':
-        return {}
-    call = partial(BridgeClient().call, context)
-    auth.renew(call, CLIENT, call('library.get', {}))
-    return {}
-
-
 def handle_request(context, path, method, body):
     call = partial(BridgeClient().call, context)
     try:
@@ -84,7 +76,6 @@ def handle(call, client, path, method, body):
         raise LibraryError('VALIDATION_ERROR', '请提供原图书馆操作。')
 
     deadline = time.monotonic() + 34
-    receipt_route = path == 'checkout/receipts' or path.startswith(('checkout/status/', 'member/operations/'))
     session = call('library.get', {})
     if session['bindingRevision'] != int(revision):
         raise LibraryError('BINDING_CHANGED', '图书馆账号已改变，请重新确认操作。')
@@ -94,23 +85,14 @@ def handle(call, client, path, method, body):
         receipt = Checkout(client, session, None, Journal(call, session, deadline)).status(body['id'], before_submit=True)
         if receipt is not None:
             return _verify_binding(call, session, receipt)
-    if not receipt_route:
-        session = auth.connected(call, client, session, deadline)
     try:
-        return _verified_response(call, client, session, path, body, deadline)
+        result = _with_session(call, client, session, path, body, deadline)
     except LibraryError as error:
-        if not read or error.code != 'AUTH_EXPIRED':
+        if error.code != 'AUTH_EXPIRED':
             raise
-        latest = auth.renew(call, client, session, force=True, deadline=deadline)
-        if latest['status'] != 'connected':
-            raise LibraryError('RECONNECT_REQUIRED', '图书馆会话已失效，请重新连接。') from None
-        if latest['credentialRevision'] == session['credentialRevision']:
-            raise LibraryError('RENEWAL_PENDING', '图书馆续期暂未确认，请稍后重试。') from None
-        return _verified_response(call, client, latest, path, body, deadline)
-
-
-def _verified_response(call, client, session, path, body, deadline):
-    return _verify_binding(call, session, _with_session(call, client, session, path, body, deadline))
+        call('library.invalidate', auth.stamp(session))
+        raise LibraryError('RECONNECT_REQUIRED', '图书馆会话已失效，请重新登录。') from None
+    return _verify_binding(call, session, result)
 
 
 def _verify_binding(call, session, result):
@@ -133,8 +115,7 @@ def _with_session(call, client, session, path, body, deadline):
         return Checkout(client, session, None, journal).receipts()
     if path.startswith('checkout/status/'):
         return Checkout(client, session, None, journal).status(path.removeprefix('checkout/status/'))
-    read_identity = client.catalog_reader if path in CATALOG_ROUTES else client.reader
-    reader = read_identity(session['binding'], session['token'])
+    reader = client.reader(session['binding'], session['token'])
     if path.startswith('checkout/'):
         checkout = Checkout(client, session, reader, journal)
         if path == 'checkout/context':
