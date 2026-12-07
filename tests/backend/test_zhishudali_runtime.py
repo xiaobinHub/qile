@@ -183,7 +183,7 @@ class LibraryRuntimeTests(DatabaseFixture):
         return revision | {'challengeId': challenge['challengeId'], 'username': self.client.card, 'password': 'test-password', 'code': 'ABCDE'}
 
     def login(self):
-        request = self.login_request()
+        request = self.login_request() | {'openid': self.client.binding['openid']}
         return request, self.request('auth/login', request)
 
     def remove_fixture_binding(self):
@@ -331,6 +331,19 @@ class LibraryRuntimeTests(DatabaseFixture):
         self.request('auth/disconnect', {'bindingRevision': connected['bindingRevision']})
         _, reconnected = self.login()
         self.assertEqual(reconnected['status'], 'connected')
+
+    def test_saved_binding_requires_the_submitted_openid(self):
+        request = self.login_request()
+        openid = self.client.binding['openid']
+        with patch.object(self.client, 'login', wraps=self.client.login) as upstream:
+            for fields in ({}, {'openid': '   '}):
+                with self.assertRaises(BridgeError) as caught:
+                    self.request('auth/login', request | fields)
+                self.assertEqual(caught.exception.code, 'LOGIN_OPENID_REQUIRED')
+            upstream.assert_not_called()
+            connected = self.request('auth/login', request | {'openid': f' {openid} '})
+        self.assertEqual(connected['status'], 'connected')
+        self.assertEqual(upstream.call_args.kwargs['openid'], openid)
 
     def test_unverified_first_login_preserves_unbound_state_and_consumes_challenge(self):
         self.remove_fixture_binding()

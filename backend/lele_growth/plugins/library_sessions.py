@@ -162,15 +162,13 @@ def _manage(cur, scope, context, action, payload, vault, owner, saved, binding_r
         supplied = payload.get('openid')
         require(supplied is None or isinstance(supplied, str), 400, 'OpenID 格式不正确，请核对后重试。', 'LOGIN_OPENID_INVALID')
         openid = (supplied or '').strip()
-        require(openid or binding, 400, '请输入此读者证绑定的 OpenID。', 'LOGIN_OPENID_REQUIRED')
-        if openid:
-            require(OPENID.fullmatch(openid), 400, 'OpenID 格式不正确，请核对后重试。', 'LOGIN_OPENID_INVALID')
-        change_openid = bool(openid and openid != binding.get('openid'))
-        if change_openid:
+        require(openid, 400, '请输入此读者证绑定的 OpenID。', 'LOGIN_OPENID_REQUIRED')
+        require(OPENID.fullmatch(openid), 400, 'OpenID 格式不正确，请核对后重试。', 'LOGIN_OPENID_INVALID')
+        if openid != binding.get('openid'):
             state['openidDigest'] = sha256(openid.encode('ascii')).hexdigest()
         encoded = _password(payload.get('password'))
         _put(cur, scope, CHALLENGE, state | {'state': 'dispatching'}, challenge, expires_at=now + timedelta(seconds=50))
-        return {'binding': binding, 'encodedPassword': encoded, 'openid': openid if change_openid else None}
+        return {'binding': binding, 'encodedPassword': encoded, 'openid': openid}
     require(state.get('state') == 'dispatching', 409, '登录状态已改变。', 'BINDING_CHANGED')
     openid_digest = state.pop('openidDigest', '')
     if action == 'library.login.fail':

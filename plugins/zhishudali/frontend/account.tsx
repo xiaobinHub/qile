@@ -26,7 +26,7 @@ export function LibraryAccount(
   const { active, api, refreshStatus, session, statusError, onUpdate } = props
   const { bindingRevision, canManageConnection } = session
   const loginPage = props.display === "page"
-  const [mode, setMode] = useState<"status" | "login" | "disconnect">("status")
+  const [confirmingDisconnect, setConfirmingDisconnect] = useState(false)
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
   const [openid, setOpenid] = useState("")
@@ -38,14 +38,11 @@ export function LibraryAccount(
   const autoLoaded = useRef(false)
   const openidEdited = useRef(false)
   const id = useId()
-  const login = loginPage || mode === "login"
-  const requiresOpenid = !session.configured
   const enteredOpenid = openid.trim()
-  const disconnect = mode === "disconnect" && canManageConnection
+  const disconnect = !loginPage && confirmingDisconnect && canManageConnection
   const image = imageSource(challenge?.image)
   const canSubmit =
-    canManageConnection && challenge && image && username.trim() && password && code.trim()
-    && (!requiresOpenid || enteredOpenid)
+    canManageConnection && challenge && image && username.trim() && password && code.trim() && enteredOpenid
   const inputsDisabled = !active || !canManageConnection || busy === "login"
 
   const fetchCaptcha = useCallback(async () => {
@@ -77,15 +74,15 @@ export function LibraryAccount(
   }, [active, api, bindingRevision, canManageConnection, refreshStatus])
 
   useEffect(() => {
-    if (!active || !login || !canManageConnection || autoLoaded.current) return
+    if (!active || !loginPage || !canManageConnection || autoLoaded.current) return
     autoLoaded.current = true
     void fetchCaptcha()
-  }, [active, canManageConnection, fetchCaptcha, login])
+  }, [active, canManageConnection, fetchCaptcha, loginPage])
 
   async function changeConnection(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault()
     if (!active || !canManageConnection || lock.current) return
-    if (!disconnect && (!login || !canSubmit)) return
+    if (!disconnect && (!loginPage || !canSubmit)) return
     lock.current = true
     setBusy(disconnect ? "disconnect" : "login")
     setError("")
@@ -101,7 +98,7 @@ export function LibraryAccount(
               username: username.trim(),
               password,
               code: code.trim(),
-              ...(enteredOpenid ? { openid: enteredOpenid } : {}),
+              openid: enteredOpenid,
             },
       )
       setOpenid("")
@@ -121,23 +118,11 @@ export function LibraryAccount(
     }
   }
 
-  function backToStatus() {
-    setMode("status")
-    setError("")
-    setUsername("")
-    setPassword("")
-    setOpenid("")
-    setCode("")
-    setChallenge(undefined)
-    autoLoaded.current = false
-    openidEdited.current = false
-  }
-
   const connectionNotice = !canManageConnection ? (
     <Notice>请儿童负责人登录读者证。登录后，家人可共享使用。</Notice>
   ) : null
 
-  const form = login ? (
+  const form = loginPage ? (
     <form
       id={id}
       aria-label="佛山图书馆登录"
@@ -180,7 +165,7 @@ export function LibraryAccount(
           <Input
             id={id + "-openid"}
             aria-describedby={id + "-openid-help"}
-            required={requiresOpenid}
+            required
             maxLength={80}
             value={openid}
             autoComplete="off"
@@ -193,9 +178,7 @@ export function LibraryAccount(
             }}
           />
           <FieldDescription id={id + "-openid-help"}>
-            {requiresOpenid
-              ? "填写此读者证在佛山图书馆官方小程序绑定的 OpenID。"
-              : "可修改。留空时使用已保存的 OpenID。"}
+            填写此读者证在佛山图书馆官方小程序绑定的 OpenID。
           </FieldDescription>
         </Field>
         <Field>
@@ -240,17 +223,6 @@ export function LibraryAccount(
       </FieldGroup>
     </form>
   ) : null
-  const loginButton = (
-    <Button type="submit" form={id} disabled={!active || Boolean(busy) || !canSubmit}>
-      {busy === "login"
-        ? loginPage
-          ? "正在登录…"
-          : "正在连接…"
-        : loginPage
-          ? "登录"
-          : "连接图书馆账号"}
-    </Button>
-  )
   const statusNotice = statusError && <Retry message={statusError} onRetry={refreshStatus} />
   const errorNotice = error && <Notice error>{error}</Notice>
 
@@ -266,7 +238,9 @@ export function LibraryAccount(
           {connectionNotice}
           {form}
           {errorNotice}
-          {loginButton}
+          <Button type="submit" form={id} disabled={!active || Boolean(busy) || !canSubmit}>
+            {busy === "login" ? "正在登录…" : "登录"}
+          </Button>
         </div>
       </section>
     )
@@ -277,18 +251,18 @@ export function LibraryAccount(
       title="图书馆账号"
       onClose={props.onClose}
       returnFocus={props.returnFocus}
-      busy={busy === "login" || busy === "disconnect"}
+      busy={busy === "disconnect"}
       actions={
-        login ? (
+        disconnect ? (
           <>
-            <Button variant="outline" onClick={backToStatus} disabled={!!busy}>
-              返回账号状态
-            </Button>
-            {loginButton}
-          </>
-        ) : disconnect ? (
-          <>
-            <Button variant="outline" onClick={backToStatus} disabled={!!busy}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setConfirmingDisconnect(false)
+                setError("")
+              }}
+              disabled={Boolean(busy)}
+            >
               取消
             </Button>
             <Button
@@ -299,17 +273,10 @@ export function LibraryAccount(
               {busy ? "正在断开…" : "确认断开"}
             </Button>
           </>
-        ) : canManageConnection ? (
-          <>
-            {session.status !== "unbound" && (
-              <Button variant="outline" disabled={!active} onClick={() => setMode("disconnect")}>
-                断开连接
-              </Button>
-            )}
-            <Button disabled={!active} onClick={() => setMode("login")}>
-              {session.status === "unbound" ? "连接读者证" : "重新连接"}
-            </Button>
-          </>
+        ) : canManageConnection && session.status !== "unbound" ? (
+          <Button variant="outline" disabled={!active} onClick={() => setConfirmingDisconnect(true)}>
+            断开连接
+          </Button>
         ) : undefined
       }
     >
@@ -326,9 +293,8 @@ export function LibraryAccount(
       </div>
       {connectionNotice}
       {disconnect && (
-        <Notice>断开后，该儿童的家庭成员需要重新连接读者证才能使用图书馆服务。</Notice>
+        <Notice>断开后，需由儿童负责人重新登录才能继续使用图书馆服务。</Notice>
       )}
-      {form}
       {errorNotice}
     </Overlay>
   )

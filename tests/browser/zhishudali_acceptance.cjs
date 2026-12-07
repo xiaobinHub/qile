@@ -734,7 +734,7 @@ async function verifyFindPagination(page, mock, { retry = false } = {}) {
   )
 }
 
-async function loginPage(page, { openidRequired = false } = {}) {
+async function loginPage(page, { openidPrefilled = true } = {}) {
   await page.getByRole("heading", { name: "登录佛山图书馆", exact: true }).waitFor()
   const form = page.getByRole("form", { name: "佛山图书馆登录", exact: true })
   await form.getByRole("img", { name: "图书馆图片验证码" }).waitFor()
@@ -763,8 +763,8 @@ async function loginPage(page, { openidRequired = false } = {}) {
   assert.ok(await form.getByLabel("密码", { exact: true }).isEditable())
   const openid = form.getByLabel("OpenID", { exact: true })
   assert.ok(await openid.isEditable())
-  assert.equal(await openid.evaluate((input) => input.required), openidRequired)
-  assert.equal(await openid.inputValue(), openidRequired ? "" : fixtureOpenid)
+  assert.equal(await openid.evaluate((input) => input.required), true)
+  assert.equal(await openid.inputValue(), openidPrefilled ? fixtureOpenid : "")
   assert.equal(await page.getByRole("tab", { name: "找书", exact: true }).count(), 0)
   assert.equal(await page.getByRole("tab", { name: "全库搜索", exact: true }).count(), 0)
   assert.equal(await page.getByRole("tab", { name: "我的", exact: true }).count(), 0)
@@ -779,7 +779,7 @@ async function connectOnHomepage(page, form, { touch = false, openid } = {}) {
   await form.getByLabel("图片验证码", { exact: true }).fill("AB123")
   const login = page.getByRole("button", { name: "登录", exact: true })
   const openidInput = form.getByLabel("OpenID", { exact: true })
-  assert.equal(await login.isEnabled(), !(await openidInput.evaluate((input) => input.required)))
+  assert.equal(await login.isEnabled(), Boolean((await openidInput.inputValue()).trim()))
   if (openid !== undefined) {
     await openidInput.fill(openid)
   }
@@ -859,7 +859,7 @@ async function run() {
   await firstLogin.route("**/plugins/zhishudali/runtime/**", unconfigured.respond)
   await signIn(firstLogin, origin, fixture.childId)
   await firstLogin.locator('[data-view="plugin:zhishudali"]').click()
-  const firstLoginForm = await loginPage(firstLogin, { openidRequired: true })
+  const firstLoginForm = await loginPage(firstLogin, { openidPrefilled: false })
   assert.ok(unconfigured.seen.includes("auth/captcha"))
   await noOverflow(firstLogin)
   await connectOnHomepage(firstLogin, firstLoginForm, { openid: " " + fixtureOpenid + " " })
@@ -991,8 +991,9 @@ async function run() {
   await noOverflow(ipad)
   await screenshot(ipad, "ipad-login-landscape")
   await ipad.setViewportSize({ width: 1024, height: 768 })
-  await connectOnHomepage(ipad, ipadLogin, { touch: true, openid: "" })
-  assert.deepEqual(ipadMock.loginOpenids, [undefined])
+  await ipadLogin.getByLabel("OpenID", { exact: true }).fill("")
+  await connectOnHomepage(ipad, ipadLogin, { touch: true, openid: fixtureOpenid })
+  assert.deepEqual(ipadMock.loginOpenids, [fixtureOpenid])
   await verifyDirectCover(ipad, ipadMock)
   await verifyFindPagination(ipad, ipadMock)
   await verifyFindLayout(ipad)
@@ -1067,12 +1068,16 @@ async function run() {
   await ipad.getByRole("button", { name: "图书馆账号", exact: true }).tap()
   const account = ipad.getByRole("dialog", { name: "图书馆账号" })
   await account.getByText("已连接", { exact: true }).waitFor()
-  await account.getByRole("button", { name: "断开连接", exact: true }).tap()
+  assert.equal(await account.getByRole("button", { name: "重新连接", exact: true }).count(), 0)
+  const disconnect = account.getByRole("button", { name: "断开连接", exact: true })
+  await disconnect.tap()
+  await account.getByRole("button", { name: "取消", exact: true }).tap()
+  await disconnect.tap()
   await account.getByRole("button", { name: "确认断开", exact: true }).tap()
   const relogin = await loginPage(ipad)
   assert.equal(await relogin.getByLabel("读者证号").inputValue(), "")
   checks.push(
-    "iPad WebKit portrait and landscape login, touch login and return to login after disconnect",
+    "iPad WebKit touch login and account dialog with cancel and confirm for disconnect",
   )
 
   assert.ok(!mock.seen.includes("catalog/cover") && !ipadMock.seen.includes("catalog/cover"))
