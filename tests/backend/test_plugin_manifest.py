@@ -22,14 +22,14 @@ class PluginManifestTests(unittest.TestCase):
             self.assertEqual(value,validated); validated['capabilities'].clear()
             self.assertEqual(len(value['capabilities']),2)
 
-    def test_platform_15_supports_library_orders_and_older_plugins_without_changing_frontend_protocol(self):
-        value = {**manifest(), 'platformApi': {'major': 1, 'minMinor': 2}}
-        self.assertEqual(validate_manifest(value), value)
-        self.assertEqual(validate_manifest({**value, 'platformApi': {'major': 1, 'minMinor': 3}})['platformApi']['minMinor'], 3)
-        self.assertEqual(validate_manifest({**value, 'platformApi': {'major': 1, 'minMinor': 4}})['platformApi']['minMinor'], 4)
-        self.assertEqual(validate_manifest({**value, 'platformApi': {'major': 1, 'minMinor': 5}})['platformApi']['minMinor'], 5)
-        with self.assertRaises(ApiError):
-            validate_manifest({**value, 'platformApi': {'major': 1, 'minMinor': 6}})
+    def test_platform_16_supports_library_login_and_existing_plugins(self):
+        for minor in (2, 3, 4, 5, 6):
+            with self.subTest(minor=minor):
+                value = {**manifest(), 'platformApi': {'major': 1, 'minMinor': minor}}
+                self.assertEqual(validate_manifest(value), value)
+        with self.assertRaises(ApiError) as caught:
+            validate_manifest({**manifest(), 'platformApi': {'major': 1, 'minMinor': 7}})
+        self.assertEqual(caught.exception.kind, 'plugin_incompatible')
 
     def test_invalid_identity_version_api_capability_unknown_fields_and_entries(self):
         edits=[{'id':'../escape'},{'id':'Upper'},{'version':'01.0.0'},{'version':'1.0.0/dev'},

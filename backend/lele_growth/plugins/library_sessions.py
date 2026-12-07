@@ -5,6 +5,7 @@ import hmac
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 
 from lele_growth.child_service import require
 from . import credential_vault, private_store
@@ -16,6 +17,7 @@ BINDING = 'library-binding'
 SESSIONS = 'login-session'
 CHALLENGE = 'library-login-challenge'
 REFRESH = 'library-refresh'
+OPENID = re.compile(r'[A-Za-z0-9_-]{10,80}')
 RESERVED_COLLECTIONS = frozenset({BINDING, SESSIONS, CHALLENGE, REFRESH})
 JOB_ACTIONS = frozenset({'library.get', 'library.refresh.begin', 'library.refresh.finish', 'library.refresh.fail', 'library.invalidate'})
 ACTIONS = JOB_ACTIONS | {'library.challenge', 'library.login.begin', 'library.login.finish', 'library.login.fail',
@@ -48,7 +50,7 @@ def validate_binding(binding):
     require(isinstance(binding, dict) and set(binding) == {'readerId', 'openid'},
             400, '请提供已核实的读者 ID 和微信绑定。', 'VALIDATION_ERROR')
     require(isinstance(binding['readerId'], str) and re.fullmatch(r'[1-9][0-9]{0,11}', binding['readerId'])
-            and isinstance(binding['openid'], str) and re.fullmatch(r'[A-Za-z0-9_-]{10,80}', binding['openid']),
+            and isinstance(binding['openid'], str) and OPENID.fullmatch(binding['openid']),
             400, '读者 ID 或微信绑定格式不正确。', 'VALIDATION_ERROR')
 
 
@@ -128,8 +130,9 @@ def _password(value):
     return base64.b64encode(cipher.update(data) + cipher.finalize()).decode()
 
 
-def _manage(cur, scope, context, action, payload, vault, owner, saved, binding):
+def _manage(cur, scope, context, action, payload, vault, owner, saved, binding_record):
     require(owner, 403, '仅儿童负责人可管理图书馆账号。', 'OWNER_REQUIRED')
+    binding = _data(binding_record)
     now = datetime.now(timezone.utc)
     revision = _data(saved).get('bindingRevision', 0)
     require(type(payload.get('bindingRevision')) is int and payload['bindingRevision'] == revision,
@@ -148,20 +151,38 @@ def _manage(cur, scope, context, action, payload, vault, owner, saved, binding):
         state = dict(challengeId=uuid.uuid4().hex, actorId=context['actorId'], bindingRevision=revision,
                      state='ready', issuedAt=now.timestamp())
         _put(cur, scope, CHALLENGE, state, challenge, expires_at=now + timedelta(minutes=2))
-        return {'challengeId': state['challengeId']}
+        response = {'challengeId': state['challengeId']}
+        if binding:
+            response['openid'] = binding['openid']
+        return response
     require(state.get('challengeId') == payload.get('challengeId') and state.get('bindingRevision') == revision
             and state.get('actorId') == context['actorId'], 409, '验证码已过期，请刷新。', 'CAPTCHA_EXPIRED')
     if action == 'library.login.begin':
         require(state.get('state') == 'ready', 409, '请刷新验证码后重新登录。', 'CAPTCHA_EXPIRED')
-        require(bool(binding), 409, '当前缺少读者证的图书馆授权信息，暂时无法完成登录。', 'LOGIN_BINDING_REQUIRED')
+        supplied = payload.get('openid')
+        require(supplied is None or isinstance(supplied, str), 400, 'OpenID 格式不正确，请核对后重试。', 'LOGIN_OPENID_INVALID')
+        openid = (supplied or '').strip()
+        require(openid, 400, '请输入此读者证绑定的 OpenID。', 'LOGIN_OPENID_REQUIRED')
+        require(OPENID.fullmatch(openid), 400, 'OpenID 格式不正确，请核对后重试。', 'LOGIN_OPENID_INVALID')
+        if openid != binding.get('openid'):
+            state['openidDigest'] = sha256(openid.encode('ascii')).hexdigest()
         encoded = _password(payload.get('password'))
         _put(cur, scope, CHALLENGE, state | {'state': 'dispatching'}, challenge, expires_at=now + timedelta(seconds=50))
-        return {'binding': binding, 'encodedPassword': encoded}
+        return {'binding': binding, 'encodedPassword': encoded, 'openid': openid}
     require(state.get('state') == 'dispatching', 409, '登录状态已改变。', 'BINDING_CHANGED')
+    openid_digest = state.pop('openidDigest', '')
     if action == 'library.login.fail':
         _put(cur, scope, CHALLENGE, state | {'state': 'used'}, challenge, expires_at=now + timedelta(seconds=10))
         return {}
     require(action == 'library.login.finish', 400, '图书馆登录动作不正确。', 'VALIDATION_ERROR')
+    if openid_digest:
+        verified = {'readerId': payload.get('readerId'), 'openid': payload.get('verifiedOpenid')}
+        validate_binding(verified)
+        require(not binding or verified['readerId'] == binding['readerId'], 409,
+                '此证号与当前绑定的读者证不一致。', 'BINDING_CHANGED')
+        require(hmac.compare_digest(openid_digest, sha256(verified['openid'].encode('ascii')).hexdigest()),
+                409, 'OpenID 核验结果已改变，请重新登录。', 'BINDING_CHANGED')
+        binding = verified
     token, expiry, reader_no, masked, receipt_owner = _verify_login(payload, binding)
     credential_id = uuid.uuid4().hex
     key, nonce, ciphertext = vault.encrypt(provider=PROVIDER, plugin_id=PLUGIN_ID, child_id=scope['child_id'],
@@ -170,6 +191,8 @@ def _manage(cur, scope, context, action, payload, vault, owner, saved, binding):
     cur.execute("""INSERT INTO lele.plugin_credentials(id,child_id,plugin_id,provider,key_id,nonce,ciphertext,expires_at,masked_account,state)
 VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'active')""",
                 (credential_id, scope['child_id'], PLUGIN_ID, PROVIDER, key, nonce, ciphertext, expiry, masked))
+    if openid_digest:
+        _put(cur, scope, BINDING, binding, binding_record)
     record = _put(cur, scope, SESSIONS, dict(credentialId=credential_id, userid=binding['readerId'], readerNo=reader_no,
                 bindingRevision=revision + 1, maskedAccount=masked, receiptOwner=receipt_owner, referenceKeyId=key), saved)
     _put(cur, scope, CHALLENGE, state | {'state': 'used'}, challenge, expires_at=now + timedelta(seconds=10))
@@ -226,16 +249,17 @@ def handle(cur, scope, context, action, payload, vault):
 WHERE m.child_id=%s AND m.user_id=%s AND u.status='active'""", (scope['child_id'], actor))
         require(cur.fetchone(), 403, '无权访问该儿童的图书馆账号。', 'RESOURCE_FORBIDDEN')
     owner = actor is not None and actor == scope['owner_id']
-    saved, binding = _record(cur, scope, SESSIONS), _data(_record(cur, scope, BINDING))
+    saved = _record(cur, scope, SESSIONS)
+    binding_record = _record(cur, scope, BINDING)
     if action == 'library.verify-binding':
         require(_data(saved).get('bindingRevision') == payload.get('bindingRevision') and
                 _data(saved).get('credentialId') == payload.get('credentialId'),
                 409, '图书馆账号已改变，请刷新。', 'BINDING_CHANGED')
         data = {}
     elif action in ('library.challenge', 'library.login.begin', 'library.login.finish', 'library.login.fail', 'library.disconnect'):
-        data = _manage(cur, scope, context, action, payload, vault, owner, saved, binding)
+        data = _manage(cur, scope, context, action, payload, vault, owner, saved, binding_record)
     else:
-        data = current(cur, scope, vault, owner, saved, binding)
+        data = current(cur, scope, vault, owner, saved, _data(binding_record))
         if action == 'library.get' and data['status'] == 'connected':
             refresh = _data(_record(cur, scope, REFRESH))
             data['renewalPending'] = refresh.get('state') == 'pending' and all(

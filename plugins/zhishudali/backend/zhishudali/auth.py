@@ -33,9 +33,10 @@ def handle(call, client, path, body):
     if not isinstance(username, str) or not 1 <= len(username.strip()) <= 50 or not isinstance(code, str) or not 1 <= len(code.strip()) <= 12:
         raise LibraryError('VALIDATION_ERROR', '请输入读者证号、密码和图片验证码。')
     request['challengeId'] = challenge_id
-    login = call('library.login.begin', {**request, 'password': body.get('password')})
+    login = call('library.login.begin', {**request, 'password': body.get('password'), 'openid': body.get('openid')})
     try:
-        identity = client.login(login['binding'], username.strip(), login['encodedPassword'], code.strip())
+        identity = client.login(login['binding'], username.strip(), login['encodedPassword'], code.strip(),
+                                openid=login['openid'])
         return public(call('library.login.finish', {**request, **identity}))
     except (LibraryError, BridgeError):
         try:

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react"
 import { CircleUserRound, RefreshCw } from "lucide-react"
 import { Badge } from "@shared/components/ui/badge"
-import { Field, FieldGroup, FieldLabel } from "@shared/components/ui/field"
+import { Field, FieldDescription, FieldGroup, FieldLabel } from "@shared/components/ui/field"
 import { Input } from "@shared/components/ui/input"
 import { errorText, RequestError, type LibraryApi } from "./api"
 import type { Captcha, SessionStatus } from "./types"
@@ -26,21 +26,23 @@ export function LibraryAccount(
   const { active, api, refreshStatus, session, statusError, onUpdate } = props
   const { bindingRevision, canManageConnection } = session
   const loginPage = props.display === "page"
-  const [mode, setMode] = useState<"status" | "login" | "disconnect">("status")
+  const [confirmingDisconnect, setConfirmingDisconnect] = useState(false)
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
+  const [openid, setOpenid] = useState("")
   const [code, setCode] = useState("")
   const [challenge, setChallenge] = useState<Captcha>()
   const [error, setError] = useState("")
   const [busy, setBusy] = useState<"captcha" | "login" | "disconnect">()
   const lock = useRef(false)
   const autoLoaded = useRef(false)
+  const openidEdited = useRef(false)
   const id = useId()
-  const login = loginPage || mode === "login"
-  const disconnect = mode === "disconnect" && canManageConnection
+  const enteredOpenid = openid.trim()
+  const disconnect = !loginPage && confirmingDisconnect && canManageConnection
   const image = imageSource(challenge?.image)
   const canSubmit =
-    canManageConnection && challenge && image && username.trim() && password && code.trim()
+    canManageConnection && challenge && image && username.trim() && password && code.trim() && enteredOpenid
   const inputsDisabled = !active || !canManageConnection || busy === "login"
 
   const fetchCaptcha = useCallback(async () => {
@@ -51,7 +53,8 @@ export function LibraryAccount(
     setCode("")
     setError("")
     try {
-      const next = await api.post<Captcha>("auth/captcha", { bindingRevision })
+      const { openid: savedOpenid, ...next } = await api.post<Captcha>("auth/captcha", { bindingRevision })
+      if (!openidEdited.current && savedOpenid) setOpenid(savedOpenid)
       if (!imageSource(next.image)) {
         setError("验证码图片无法显示，请刷新验证码。")
         return
@@ -71,15 +74,15 @@ export function LibraryAccount(
   }, [active, api, bindingRevision, canManageConnection, refreshStatus])
 
   useEffect(() => {
-    if (!active || !login || !canManageConnection || autoLoaded.current) return
+    if (!active || !loginPage || !canManageConnection || autoLoaded.current) return
     autoLoaded.current = true
     void fetchCaptcha()
-  }, [active, canManageConnection, fetchCaptcha, login])
+  }, [active, canManageConnection, fetchCaptcha, loginPage])
 
   async function changeConnection(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault()
     if (!active || !canManageConnection || lock.current) return
-    if (!disconnect && (!login || !canSubmit)) return
+    if (!disconnect && (!loginPage || !canSubmit)) return
     lock.current = true
     setBusy(disconnect ? "disconnect" : "login")
     setError("")
@@ -95,8 +98,10 @@ export function LibraryAccount(
               username: username.trim(),
               password,
               code: code.trim(),
+              openid: enteredOpenid,
             },
       )
+      setOpenid("")
       onUpdate(next)
     } catch (cause) {
       setError(errorText(cause))
@@ -113,21 +118,11 @@ export function LibraryAccount(
     }
   }
 
-  function backToStatus() {
-    setMode("status")
-    setError("")
-    setUsername("")
-    setPassword("")
-    setCode("")
-    setChallenge(undefined)
-    autoLoaded.current = false
-  }
-
   const connectionNotice = !canManageConnection ? (
     <Notice>请儿童负责人登录读者证。登录后，家人可共享使用。</Notice>
   ) : null
 
-  const form = login ? (
+  const form = loginPage ? (
     <form
       id={id}
       aria-label="佛山图书馆登录"
@@ -164,6 +159,27 @@ export function LibraryAccount(
             disabled={inputsDisabled}
             onChange={(event) => setPassword(event.target.value)}
           />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={id + "-openid"}>OpenID</FieldLabel>
+          <Input
+            id={id + "-openid"}
+            aria-describedby={id + "-openid-help"}
+            required
+            maxLength={80}
+            value={openid}
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            disabled={inputsDisabled}
+            onChange={(event) => {
+              openidEdited.current = true
+              setOpenid(event.target.value)
+            }}
+          />
+          <FieldDescription id={id + "-openid-help"}>
+            填写此读者证在佛山图书馆官方小程序绑定的 OpenID。
+          </FieldDescription>
         </Field>
         <Field>
           <FieldLabel htmlFor={id + "-captcha"}>图片验证码</FieldLabel>
@@ -207,17 +223,6 @@ export function LibraryAccount(
       </FieldGroup>
     </form>
   ) : null
-  const loginButton = (
-    <Button type="submit" form={id} disabled={!active || Boolean(busy) || !canSubmit}>
-      {busy === "login"
-        ? loginPage
-          ? "正在登录…"
-          : "正在连接…"
-        : loginPage
-          ? "登录"
-          : "连接图书馆账号"}
-    </Button>
-  )
   const statusNotice = statusError && <Retry message={statusError} onRetry={refreshStatus} />
   const errorNotice = error && <Notice error>{error}</Notice>
 
@@ -233,7 +238,9 @@ export function LibraryAccount(
           {connectionNotice}
           {form}
           {errorNotice}
-          {loginButton}
+          <Button type="submit" form={id} disabled={!active || Boolean(busy) || !canSubmit}>
+            {busy === "login" ? "正在登录…" : "登录"}
+          </Button>
         </div>
       </section>
     )
@@ -244,18 +251,18 @@ export function LibraryAccount(
       title="图书馆账号"
       onClose={props.onClose}
       returnFocus={props.returnFocus}
-      busy={busy === "login" || busy === "disconnect"}
+      busy={busy === "disconnect"}
       actions={
-        login ? (
+        disconnect ? (
           <>
-            <Button variant="outline" onClick={backToStatus} disabled={!!busy}>
-              返回账号状态
-            </Button>
-            {loginButton}
-          </>
-        ) : disconnect ? (
-          <>
-            <Button variant="outline" onClick={backToStatus} disabled={!!busy}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setConfirmingDisconnect(false)
+                setError("")
+              }}
+              disabled={Boolean(busy)}
+            >
               取消
             </Button>
             <Button
@@ -266,17 +273,10 @@ export function LibraryAccount(
               {busy ? "正在断开…" : "确认断开"}
             </Button>
           </>
-        ) : canManageConnection ? (
-          <>
-            {session.status !== "unbound" && (
-              <Button variant="outline" disabled={!active} onClick={() => setMode("disconnect")}>
-                断开连接
-              </Button>
-            )}
-            <Button disabled={!active} onClick={() => setMode("login")}>
-              {session.status === "unbound" ? "连接读者证" : "重新连接"}
-            </Button>
-          </>
+        ) : canManageConnection && session.status !== "unbound" ? (
+          <Button variant="outline" disabled={!active} onClick={() => setConfirmingDisconnect(true)}>
+            断开连接
+          </Button>
         ) : undefined
       }
     >
@@ -293,9 +293,8 @@ export function LibraryAccount(
       </div>
       {connectionNotice}
       {disconnect && (
-        <Notice>断开后，该儿童的家庭成员需要重新连接读者证才能使用图书馆服务。</Notice>
+        <Notice>断开后，需由儿童负责人重新登录才能继续使用图书馆服务。</Notice>
       )}
-      {form}
       {errorNotice}
     </Overlay>
   )

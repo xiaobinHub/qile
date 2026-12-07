@@ -10,7 +10,7 @@ export type SessionStatus = {
   expiresAt?: string
 }
 
-export type Captcha = { challengeId: string; image: string }
+export type Captcha = { challengeId: string; image: string; openid?: string }
 export type Category = { id: string; code: string; name: string; children: Category[] }
 export type Library = { code: string; name: string; available?: boolean }
 export type Sort = "new" | "hot"

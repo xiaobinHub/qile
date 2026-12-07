@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from concurrent.futures import Future
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -56,6 +56,10 @@ def _binding(binding, *, login=False):
 
 def _login_session_invalid():
     return LibraryError("LOGIN_SESSION_INVALID", "图书馆未返回可验证的登录凭据，请刷新验证码后重试。")
+
+
+def _login_openid_unverified():
+    return LibraryError("LOGIN_OPENID_UNVERIFIED", "OpenID 与此读者证在小程序中的绑定不一致，请核对后重试。")
 
 
 def _profile_matches(row, identity):
@@ -149,8 +153,11 @@ class LibraryClient:
             raise expired()
         return identity
 
-    def _verified_profile(self, token, identity):
-        rows = self._request(token, "/reader/queryByOpenid/" + identity.openid)
+    def _verified_profile(self, token, identity, *, before_exchange=False):
+        path = "/reader/queryByOpenid/" + identity.openid
+        # The initial login token can lack an OpenID claim. Use it only for this
+        # read-only check and require the returned record to match the reader.
+        rows = self._http.request(path, token=token) if before_exchange else self._request(token, path)
         if not isinstance(rows, list):
             raise malformed("图书馆返回的读者身份信息格式异常。")
         matches = [
@@ -160,6 +167,8 @@ class LibraryClient:
             and row.get("openId") == identity.openid
         ]
         if len(matches) != 1 or not _profile_matches(matches[0], identity):
+            if before_exchange:
+                raise _login_openid_unverified()
             self._discard_catalog(token)
             raise expired()
         return matches[0]
@@ -191,8 +200,12 @@ class LibraryClient:
             raise error
         return f"data:image/{kind};base64,{base64.b64encode(content).decode('ascii')}"
 
-    def login(self, binding, username, encoded_password, code):
-        reader_id, openid = _binding(binding, login=True)
+    def login(self, binding, username, encoded_password, code, *, openid=None):
+        reader_id, saved_openid = _binding(binding, login=True) if binding else (None, None)
+        openid = saved_openid if openid is None else openid
+        if not isinstance(openid, str) or not OPENID.fullmatch(openid):
+            raise LibraryError("LOGIN_OPENID_INVALID", "请输入此读者证绑定的 OpenID。")
+        verify_new_openid = openid != saved_openid
         if not (_text(username, 50) and _text(encoded_password, 2048) and _text(code, 12)):
             raise LibraryError("LOGIN_INPUT_INVALID", "请检查证号、密码和验证码。")
         username = username.strip()
@@ -213,7 +226,11 @@ class LibraryClient:
             initial = self._identity(initial_token)
         except LibraryError:
             raise _login_session_invalid() from None
-        if initial.reader_id != reader_id or initial.openid not in (None, openid):
+        if reader_id is not None and initial.reader_id != reader_id:
+            raise LibraryError("LOGIN_BINDING_REQUIRED", "此证号与当前绑定的读者证不一致。")
+        if initial.openid not in (None, openid):
+            if verify_new_openid:
+                raise _login_openid_unverified()
             raise LibraryError("LOGIN_BINDING_REQUIRED", "此账号与已有的官方微信绑定不一致。")
         if (
             identifier(profile.get("recno"), READER_ID) != initial.reader_no
@@ -225,6 +242,15 @@ class LibraryClient:
                        for key, limit in (("rdrName", 160), ("status", 40), ("rdrCirType", 80)))
         ):
             raise _login_session_invalid()
+        if verify_new_openid and initial.openid is None:
+            try:
+                self._verified_profile(initial_token, replace(initial, openid=openid), before_exchange=True)
+            except LibraryError as error:
+                if error.code in ("AUTH_EXPIRED", "UPSTREAM_ACCESS_DENIED", "UPSTREAM_REJECTED"):
+                    raise LibraryError(
+                        "LOGIN_OPENID_CHECK_UNAVAILABLE", "图书馆暂时无法核验 OpenID，请稍后重试。",
+                    ) from None
+                raise
         payload = {
             "allowBorrowNum": profile["loanNum"], "alreadyBorrowNum": profile["totalLoanNum"],
             "openId": openid, "phone": "", "readerName": profile["rdrName"], "readerNo": initial.reader_no,
@@ -245,7 +271,7 @@ class LibraryClient:
         except LibraryError:
             raise _login_session_invalid() from None
         if (
-            identity.account() != (reader_id, initial.reader_no, initial.card_no, openid)
+            identity.account() != (initial.reader_id, initial.reader_no, initial.card_no, openid)
             or not _profile_matches(finished.get("reader"), identity)
         ):
             raise _login_session_invalid()
@@ -256,7 +282,10 @@ class LibraryClient:
                 raise _login_session_invalid() from None
             raise
         self._remember_catalog_reader(token, profile)
-        return _session_result(token, identity)
+        session = _session_result(token, identity)
+        if verify_new_openid:
+            session["verifiedOpenid"] = identity.openid
+        return session
 
     def renew(self, binding, token):
         current = self._bound_identity(binding, token)
