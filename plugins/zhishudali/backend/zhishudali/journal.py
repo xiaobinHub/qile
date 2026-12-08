@@ -42,11 +42,12 @@ class Journal:
         return self.call('operation.close-member', {'operationId': operation_id(identifier), 'path': path,
                                                     **stamp(self.session)})['operation']
 
-    def begin(self, identifier, kind, canonical, keys, *, baseline=None):
+    def begin(self, identifier, kind, canonical, keys, *, baseline=None, return_review=None):
         if time.monotonic() >= self.deadline:
             raise LibraryError('REQUEST_TIMEOUT', '本次请求已超时，请重新核对。')
         return self.call('operation.begin', {'operationId': identifier, 'kind': kind, 'canonicalRequest': canonical,
-                                             'resourceKeys': keys, 'baseline': baseline or {}, **stamp(self.session)})
+                                             'resourceKeys': keys, 'baseline': baseline or {}, **stamp(self.session),
+                                             **({'returnReview': return_review} if return_review is not None else {})})
 
     def update(self, operation, action, **fields):
         data = self.call(action, {'operationId': operation['operationId'], 'canonicalRequest': operation['canonicalRequest'],

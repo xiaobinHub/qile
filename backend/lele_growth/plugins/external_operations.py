@@ -7,7 +7,7 @@ import re
 import uuid
 from psycopg.types.json import Jsonb
 from lele_growth.child_service import require
-from . import library_orders, library_sessions, private_store
+from . import library_orders, library_returns, library_sessions, private_store
 from .policy import row_dict, rows_dict
 
 TERMINAL = {'succeeded', 'failed', 'cancelled'}
@@ -49,6 +49,7 @@ AND result->'pendingResourceKeys' IS DISTINCT FROM '[]'::jsonb
 AND (result->'pendingResourceKeys' IS NOT NULL OR state<>'partially_succeeded'
      OR result #>> '{failed,uncertain}' IS DISTINCT FROM 'false')
 AND (cardinality(%s::text[])=0 OR NOT (baseline ? 'targets')
+     OR sanitized_request->>'path' IN ('member/loans/renew','member/loans/return')
      OR COALESCE(result->'pendingResourceKeys', resource_keys) ?| %s)"""
 
 
@@ -77,22 +78,25 @@ def _legacy_member_key(row):
     return library_orders.resource_key('volume', volume)
 
 
-def _pending_members(cur, current, fingerprint, paths, keys, *, owner=None):
+def _pending_members(cur, current, fingerprint, paths, keys, *, owner=None, loan_barcodes=()):
     values = sorted(keys)
     params = [current['plugin_id'], fingerprint, paths, values, values]
-    query = ('SELECT * ' if owner is not None else 'SELECT sanitized_request, baseline, result ') + _PENDING_MEMBERS
+    query = ('SELECT * ' if owner is not None else 'SELECT sanitized_request, baseline, result, resource_keys ') + _PENDING_MEMBERS
     if owner is not None:
         query += " AND child_id=%s AND baseline->>'receiptOwner'=%s ORDER BY updated_at DESC"
         params.extend((current['child_id'], owner))
     cur.execute(query, params)
     for record in cur:
         row = row_dict(cur, record)
+        if (keys and row['sanitized_request'].get('path') in library_returns.LOAN_PATHS
+                and not library_returns.pending_matches(row, keys, loan_barcodes)):
+            continue
         legacy_key = _legacy_member_key(row)
         if not keys or legacy_key is None or legacy_key in keys:
             yield row
 
 
-def _list_member_conflicts(cur, current, fingerprint, owner, groups):
+def _list_member_conflicts(cur, current, fingerprint, owner, groups, loan_barcodes):
     require(isinstance(groups, dict) and bool(groups) and groups.keys() <= {'cart', 'favorites', 'addresses', 'coupons', 'loans'},
             400, '请提供要核对的操作目标。', 'VALIDATION_ERROR')
     paths, keys = [], []
@@ -100,11 +104,13 @@ def _list_member_conflicts(cur, current, fingerprint, owner, groups):
         _library_keys(targets)
         paths.append(f'member/{group}/%')
         keys.extend(targets)
-    rows = _pending_members(cur, current, fingerprint, paths, set(keys), owner=owner)
+    if loan_barcodes:
+        _library_keys(loan_barcodes)
+    rows = _pending_members(cur, current, fingerprint, paths, set(keys), owner=owner, loan_barcodes=set(loan_barcodes or []))
     return {'ok': True, 'data': {'operations': [public(row, True) for row in islice(rows, 50)]}}
 
 
-def _library_blocker(cur, current, fingerprint, kind, keys, canonical, address_id=None):
+def _library_blocker(cur, current, fingerprint, kind, keys, canonical, address_id=None, *, baseline=None, return_review=None):
     _library_keys(keys)
     cur.execute('SELECT 1 FROM lele.plugin_external_leases WHERE plugin_id=%s AND remote_fingerprint=%s AND lease_until>clock_timestamp()',
                 (current['plugin_id'], fingerprint))
@@ -112,6 +118,7 @@ def _library_blocker(cur, current, fingerprint, kind, keys, canonical, address_i
         return {'code': 'OPERATION_IN_PROGRESS', 'message': '该读者证正在处理另一项操作，请稍候。'}
     if kind == 'library-cleanup':
         return
+    loan_barcodes = set()
     if kind == 'library-order':
         paths = ['member/cart/%', 'member/addresses/%']
         targets = set(keys)
@@ -123,16 +130,15 @@ def _library_blocker(cur, current, fingerprint, kind, keys, canonical, address_i
                 400, '图书馆操作类型不正确。', 'VALIDATION_ERROR')
         paths = [path.rsplit('/', 1)[0] + '/%']
         targets = {key for key in keys if not key.startswith('member:')}
-    if next(_pending_members(cur, current, fingerprint, paths, targets), None):
+        if path in library_returns.LOAN_PATHS:
+            loans = (baseline or {}).get('targets') or []
+            loan_barcodes = {library_orders.resource_key('loan-copy', item['barcode'])
+                             for item in loans if isinstance(item, dict) and isinstance(item.get('barcode'), str)}
+            targets = library_returns.cycle_keys(targets, loans)
+    if next(_pending_members(cur, current, fingerprint, paths, targets, loan_barcodes=loan_barcodes), None):
         return {'code': 'MEMBER_TARGET_PENDING', 'message': '所选项目还有一项操作待核对，可先处理其他项目。'}
-    if kind == 'library-member' and path == 'member/loans/return':
-        copies = sorted(key for key in targets if key.startswith('return-copy:'))
-        require(copies, 400, '缺少还书预约的借阅记录。', 'VALIDATION_ERROR')
-        cur.execute("""SELECT 1 FROM lele.plugin_external_operations WHERE plugin_id=%s AND remote_fingerprint=%s
-AND kind='library-member' AND state='succeeded' AND sanitized_request->>'path'='member/loans/return'
-AND resource_keys ?| %s LIMIT 1""", (current['plugin_id'], fingerprint, copies))
-        if cur.fetchone():
-            return {'code': 'RETURN_ALREADY_BOOKED', 'message': '所选图书已有预约记录，请查看「我的订单 → 还回单」。'}
+    if kind == 'library-member' and path == library_returns.RETURN:
+        return library_returns.booked(cur, current, fingerprint, targets, return_review, baseline)
     return None
 
 
@@ -322,7 +328,8 @@ def handle(cur, current, context, action, payload):
         return {'ok': True, 'data': {'operation': receipt, 'conflictKeys': conflicts}}
     if action == 'operation.list':
         if is_library and payload.get('kind') == 'library-member':
-            return _list_member_conflicts(cur, current, fingerprint, receipt_owner, payload.get('resourceKeysByGroup'))
+            return _list_member_conflicts(cur, current, fingerprint, receipt_owner, payload.get('resourceKeysByGroup'),
+                                          payload.get('loanBarcodeKeys'))
         if is_library:
             cur.execute('''SELECT * FROM lele.plugin_external_operations WHERE child_id=%s AND plugin_id=%s
 AND remote_fingerprint=%s AND baseline->>'receiptOwner'=%s AND kind='library-order'
@@ -383,6 +390,8 @@ ORDER BY updated_at DESC LIMIT 50''', (current['child_id'], current['plugin_id']
                     409, '图书馆账号状态已改变。', 'BINDING_CHANGED')
             require(old['state'] == 'prepared', 409, '操作已经发送，请核对结果。', 'RESULT_UNCERTAIN')
             require(_lease_is_active(cur, current['plugin_id'], fingerprint, operation_id), 409, '操作已超时，请核对结果。', 'RESULT_UNCERTAIN')
+            if is_library and old['sanitized_request'].get('path') == library_returns.RETURN:
+                library_returns.verify_dispatch(cur, current, fingerprint, old, payload.get('returnOrders'))
             if is_library and old['kind'] == 'library-order':
                 require(library_orders.quote(cur, current, operation_id, binding['bindingRevision']),
                         409, '确认信息已过期，请重新核对订单。', 'ORDER_QUOTE_EXPIRED')
@@ -438,8 +447,13 @@ ORDER BY updated_at DESC LIMIT 50''', (current['child_id'], current['plugin_id']
                     result=rejection, baseline=baseline)
                 return {'ok': True, 'data': {'mayExecute': False, 'operation': public(closed, True), 'rejection': rejection}}
         else:
-            rejection = _library_blocker(cur, current, fingerprint, kind, keys, payload['canonicalRequest'])
+            require(not {'officialReturnOrder', 'cancelledReturnIds'}.intersection(baseline),
+                    400, '还回单关联须通过核对。', 'VALIDATION_ERROR')
+            rejection = _library_blocker(cur, current, fingerprint, kind, keys, payload['canonicalRequest'],
+                                         baseline=baseline, return_review=payload.get('returnReview'))
             if rejection:
+                if rejection['code'] == 'RETURN_ALREADY_BOOKED' and 'returnReview' in payload:
+                    return {'ok': True, 'data': {'mayExecute': False, 'rejection': rejection}}
                 require(False, 409, rejection['message'], rejection['code'])
         baseline = baseline | {'receiptOwner': receipt_owner}
     else:

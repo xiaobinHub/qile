@@ -26,6 +26,10 @@ def loan_key(loan):
     return {key: loan[key] for key in _LOAN_KEY}
 
 
+def valid_loan_date(value):
+    return isinstance(value, str) and _date(value) == value
+
+
 def renew_targets(body):
     fields(body, ("items",), ("items",))
     return loan_targets(body["items"], MAX_RENEW_BATCH, "续借")
@@ -38,7 +42,7 @@ def loan_targets(items, limit, action):
     for item in items:
         fields(item, _LOAN_KEY, _LOAN_KEY)
         barcode = input_id(item["barcode"], LOAN_BARCODE)
-        if (barcode in barcodes or any(not value or _date(value) != value for value in (item["loanDate"], item["dueDate"]))
+        if (barcode in barcodes or not all(valid_loan_date(item[key]) for key in ("loanDate", "dueDate"))
                 or type(item["renewCount"]) is not int or count(item["renewCount"]) is None):
             raise invalid("借阅记录重复或已失效，请刷新后重新选择。")
         barcodes.add(barcode)

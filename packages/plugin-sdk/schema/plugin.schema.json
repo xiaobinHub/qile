@@ -35,7 +35,7 @@
     },
     "platformApi": {
       "$ref": "#/$defs/protocol",
-      "properties": { "minMinor": { "maximum": 12 } }
+      "properties": { "minMinor": { "maximum": 13 } }
     },
     "frontendApi": {
       "$ref": "#/$defs/protocol",

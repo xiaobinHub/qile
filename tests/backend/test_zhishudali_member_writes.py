@@ -8,10 +8,11 @@ from unittest.mock import patch
 import uuid
 
 from tests.backend.test_zhishudali_upstream import (
-    A, ADDRESS, B, BINDING, BOOK, COUPON_BASE, LOAN, READER, FakeLibrary, PRIVATE, TEXT_VOLUME, TOKEN, envelope, jwt, selection,
+    A, ADDRESS, B, BINDING, BOOK, COUPON_BASE, LOAN, READER, FakeLibrary, PRIVATE, TEXT_VOLUME, TOKEN, envelope, jwt, page, selection,
 )
 from lele_plugin_sdk.bridge import BridgeError
 from zhishudali import handle
+from zhishudali.return_booking import matching_orders
 from zhishudali.journal import digest
 from zhishudali.upstream import LibraryError
 from zhishudali.upstream.loans import loan_key
@@ -31,7 +32,7 @@ class MemoryBridge:
 
     @staticmethod
     def public(row, *, get=False):
-        keys = ('operationId', 'kind', 'state', 'stage', 'stageVersion', 'bindingRevision', 'result', 'canonicalRequest', 'baseline')
+        keys = ('operationId', 'kind', 'state', 'stage', 'stageVersion', 'bindingRevision', 'result', 'canonicalRequest', 'baseline', 'createdAt')
         result = {key: deepcopy(row[key]) for key in keys if key in row}
         if get and row['state'] in ('prepared', 'dispatching'):
             result['leaseActive'] = row['leaseActive']
@@ -53,6 +54,7 @@ class MemoryBridge:
             execute = row is None
             if execute:
                 row = self.rows[identifier] = {**deepcopy(payload), 'state': 'prepared', 'stageVersion': 1,
+                                                'createdAt': '2030-01-02T16:30:00+00:00',
                                                 'stage': 'validate', 'result': {}, 'leaseActive': True}
                 row['baseline']['receiptOwner'] = self.session['receiptOwner']
             elif row['canonicalRequest'] != payload['canonicalRequest']:
@@ -191,7 +193,8 @@ class MemberWriteTests(unittest.TestCase):
         response = self.write('loans/renew', items=items)
         self.assertEqual([item['state'] for item in response['items']], ['succeeded', 'uncertain', 'not_submitted'])
         self.assertEqual(response['pendingTargets'], items[1:2])
-        self.assertEqual(self.bridge.rows[self.id]['result']['pendingResourceKeys'], ['loan-copy:' + digest(items[1]['barcode'])])
+        self.assertEqual(self.bridge.rows[self.id]['result']['pendingResourceKeys'],
+                         ['loan-cycle:' + digest([items[1]['barcode'], items[1]['loanDate']])])
         conflicts = self.request('member/operations/conflicts', {'loans': [{'barcode': item['barcode']} for item in items]})
         self.assertEqual(conflicts['items'][0]['pendingTargets'], items[1:2])
         self.fake.loans[1].update(loandate=20300103, renewnum=1)
@@ -303,6 +306,59 @@ class MemberWriteTests(unittest.TestCase):
         self.assertEqual(status['pendingTargets'], body['items'])
         self.assertIn('还回单', status['message'])
         self.pending('loans/return', **body)
+        self.assertEqual(self.fake.count('/order/insert/123'), 1)
+
+    def test_return_order_lookup_checks_all_relevant_pages_and_rejects_incomplete_history(self):
+        targets = [{'barcode': 'FS-1', 'loanDate': '2029-12-01'}]
+        since = '2030-01-02 08:00:00'
+        def order(n, barcode):
+            return {'recno': n, 'rdrrecno': '456', 'type': '2', 'status': '2', 'couponrecno': 88, 'libid': A,
+                    'createtime': since, 'list': [{'orderrecno': n, 'orderdetailsrecno': 1, 'bibrecno': 101, 'barcode': barcode}]}
+
+        view = self.fake.view()
+        rows = [order(n, 'OTHER') for n in range(1, 11)] + [order(11, 'FS-1')]
+        def history(call):
+            n = call.body['pageNum']
+            return envelope(page(rows[(n-1)*10:n*10], n, 10, total=11, pages=2, more=n == 1))
+        self.fake.overrides['/order/queryOrders'] = history
+        self.assertEqual([item['id'] for item in matching_orders(view, targets, since)], ['11'])
+        for last in (rows[0], order(11, ''), order(11, 'FS-1') | {'rdrrecno': 789}):
+            rows[-1] = last
+            with self.assertRaises(LibraryError):
+                matching_orders(view, targets, since)
+        rows.pop()
+        with self.assertRaises(LibraryError):
+            matching_orders(view, targets, since)
+
+    def test_rebooking_rechecks_cancelled_and_competing_pickups_before_any_insert(self):
+        body = self._return_fixture()
+        def bridge(action, payload):
+            response = self.bridge(action, payload)
+            if action == 'operation.begin':
+                response['operation']['baseline']['cancelledReturnIds'] = ['77']
+            return response
+
+        def order(id_, status, stamp):
+            return {'recno': id_, 'rdrrecno': 456, 'type': '2', 'status': status, 'createtime': stamp, 'libid': A,
+                    'list': [{'orderrecno': id_, 'orderdetailsrecno': n + 1, 'bibrecno': 101, 'barcode': target['barcode']}
+                             for n, target in enumerate(body['items'])]}
+        cancelled = order(77, '2', '2030-01-02 15:00:00')
+        # Another client placed this order one second before the replacement receipt's creation.
+        competitor = order(78, '8', '2030-01-03 00:29:59')
+        def write():
+            return handle(bridge, self.client, 'binding/3/member/loans/return', 'POST', {**body, 'operationId': str(uuid.uuid4())})
+        for rows in ([], [competitor, cancelled], None):
+            def read(_):
+                if rows is None:
+                    raise TimeoutError
+                return envelope(page(rows, 1, 10))
+            self.fake.overrides['/order/queryOrders'] = read
+            with self.assertRaises(LibraryError) as blocked:
+                write()
+            self.assertEqual(blocked.exception.code, 'RETURN_ALREADY_BOOKED')
+            self.assertEqual(self.fake.count('/order/insert/123'), 0)
+        self.fake.overrides['/order/queryOrders'] = lambda _: envelope(page([cancelled], 1, 10))
+        self.assertEqual(write(), {'ok': True})
         self.assertEqual(self.fake.count('/order/insert/123'), 1)
 
     def test_original_cart_row_readded_reused_and_incomplete_lists(self):

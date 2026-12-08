@@ -720,6 +720,29 @@ try {
   })
   assert.equal(await stale.locator("vite-error-overlay, nextjs-portal").count(), 0)
 
+  // An older tab stored only the barcode. Recover the original loan date from its receipt.
+  const oldReturnId = "aac462dc-2d0a-47a6-8a2c-225efbe0e667"
+  const returnPath = "member/loans/return"
+  const oldLoan = { barcode: loans[0].barcode, loanDate: loans[0].loanDate }
+  results.set(oldReturnId, { operationId: oldReturnId, path: returnPath, state: "uncertain", pendingTargets: [oldLoan] })
+  await stale.evaluate(([key, entry]) => sessionStorage.setItem(key, JSON.stringify([entry])),
+    [storageKey, { id: oldReturnId, path: returnPath, targets: [{ barcode: oldLoan.barcode }] }])
+  await stale.reload()
+  await stale.getByRole("tab", { name: "我的", exact: true }).click()
+  await staleButton("当前借阅").click()
+  const originalCopy = loanList.getByRole("checkbox", { name: /测试绘本/ })
+  await originalCopy.waitFor()
+  await stale.waitForFunction((key) => !!JSON.parse(sessionStorage.getItem(key) ?? "[]")[0]?.targets?.[0]?.loanDate, storageKey)
+  assert.ok(await originalCopy.isDisabled())
+  loans[0].loanDate = "2030-04-01"
+  loans[0].dueDate = "2030-05-01"
+  await stale.reload()
+  await stale.getByRole("tab", { name: "我的", exact: true }).click()
+  await staleButton("当前借阅").click()
+  await originalCopy.check()
+  assert.ok(await staleButton("续借").isEnabled())
+  assert.ok(await staleButton("预约还书").isEnabled())
+
   assert.deepEqual(unexpected, [])
   assert.deepEqual(errors, [])
   assert.equal(await page.locator("vite-error-overlay, nextjs-portal").count(), 0)

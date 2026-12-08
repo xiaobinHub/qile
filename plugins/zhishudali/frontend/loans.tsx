@@ -3,7 +3,7 @@ import { Badge } from "@shared/components/ui/badge"
 import { useResource, type createApi } from "./api"
 import { BookListSkeleton } from "./catalog"
 import { displayVolume } from "./library-model"
-import { loanReturnPath, memberWriteError, type MemberOperations } from "./member-operations"
+import { loanReturnPath, memberWriteError, sameLoan, type MemberOperations } from "./member-operations"
 import type { Loan, LoanKey, LoanList, LoanRenewal, LoanRenewResult } from "./types"
 import { Button, CheckRow, Cover, PersonalEmptyState, Retry, useScrollPosition } from "./ui"
 
@@ -62,9 +62,7 @@ export function LoansPane({
   const pending = operations.pending.filter(
     (entry) => entry.path === renewPath || entry.path === loanReturnPath,
   )
-  const locked = new Set(
-    pending.flatMap((entry) => entry.targets?.map((target) => target.barcode) ?? []),
-  )
+  const locked = pending.flatMap((entry) => entry.targets ?? [])
   const hasUnknownTargets = pending.some((entry) => entry.targets === undefined)
   const incomplete = new Set<string>()
   const selectable = new Map<string, LoanKey>()
@@ -75,7 +73,7 @@ export function LoansPane({
       incomplete.add(loan.barcode)
       continue
     }
-    if (!hasUnknownTargets && !locked.has(key.barcode)) selectable.set(key.barcode, key)
+    if (!hasUnknownTargets && !locked.some((target) => sameLoan(target, key))) selectable.set(key.barcode, key)
   }
   const chosen = selection.filter((previous) => {
     const current = selectable.get(previous.barcode)
@@ -161,7 +159,7 @@ export function LoansPane({
               const volume = displayVolume(loan.volume)
               const key = selectable.get(barcode)
               const checked = selected.has(barcode)
-              const outcome = outcomes.get(barcode)
+              const outcome = requested.get(barcode)?.loanDate === loan.loanDate ? outcomes.get(barcode) : undefined
               const message = outcome
                 ? resultLabel(outcome)
                 : incomplete.has(barcode) && "借阅信息不完整，暂时无法续借。"

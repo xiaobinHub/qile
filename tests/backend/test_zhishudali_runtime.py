@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'plugins/zhishudali/backend'), str(ROOT / 'packages/plugin-sdk-python/src')]
 from lele_plugin_sdk.bridge import BridgeError
 from zhishudali import handle
+from zhishudali import return_booking
 from zhishudali.auth import stamp
 from zhishudali.journal import Journal, digest
 from zhishudali.member_writes import _resource_keys
@@ -781,6 +782,161 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
             self.assertEqual(pending.exception.code, 'MEMBER_TARGET_PENDING')
         lookup = self.request('member/operations/conflicts', {'loans': [{'barcode': loan['barcode']}]})
         self.assertEqual(lookup['items'][0]['operationId'], new_operation['operationId'])
+        later = future_loan | {'loanDate': '2030-06-01'}
+        for legacy in (False, True):
+            if legacy:
+                # Version 1.0.83 recorded the same pending barcode for all loan dates.
+                old_keys = ['loan-copy:' + digest(loan['barcode']), 'return-copy:' + digest([loan['barcode'], future_loan['loanDate']])]
+                self.sql("""UPDATE lele.plugin_external_operations SET resource_keys=%s,
+result=jsonb_set(result,'{pendingResourceKeys}',%s) WHERE operation_id=%s""",
+                         (Jsonb(old_keys), Jsonb(old_keys), new_operation['operationId']))
+            for target, expected in ((future_loan, 1), (later, 0)):
+                lookup = {'loans': [{k: target[k] for k in ('barcode', 'loanDate')}]}
+                self.assertEqual(len(self.request('member/operations/conflicts', lookup)['items']), expected)
+            with self.assertRaises(BridgeError) as pending:
+                begin(RETURN_LOANS, future_loan)
+            self.assertEqual(pending.exception.code, 'MEMBER_TARGET_PENDING')
+            for path in (RETURN_LOANS, RENEW_LOANS):
+                admitted = begin(path, later)['operation']
+                journal.update(admitted, 'operation.finish', state='cancelled', result={})
+
+    def test_cancelled_return_is_linked_to_one_receipt_and_admits_one_replacement(self):
+        self.login()
+        journal = Journal(self.call, self.call('library.get', {}), float('inf'))
+        view = SimpleNamespace(client=self.client, readerNo='501', token=journal.session['token'])
+        targets = [dict(barcode=code, loanDate='2020-01-01', dueDate='2030-01-01', renewCount=0) for code in ('FS-1', 'FS-2')]
+        delivery = {'libraryCode': LIB_A, 'couponId': '31'}
+
+        def begin(items, identifier=None):
+            identifier = identifier or str(uuid.uuid4())
+            canonical = {'path': RETURN_LOANS, 'digest': digest([identifier, items])}
+            return return_booking.begin(view, journal, identifier, canonical, _resource_keys(RETURN_LOANS, items),
+                                        {'targets': items}, delivery)
+
+        first = begin(targets)['operation']
+        journal.guard(first)
+        journal.update(first, 'operation.finish', stage='complete', state='succeeded', result={'pendingResourceKeys': []})
+        stamp = datetime.fromisoformat(first['createdAt']).astimezone(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')
+
+        def order(id_, status):
+            return {'recno': id_, 'rdrrecno': '501', 'type': '2', 'status': status, 'libid': LIB_A, 'couponrecno': 31,
+                    'createtime': stamp, 'list': [{'orderrecno': id_, 'orderdetailsrecno': n + 1, 'bibrecno': 100 + n,
+                                                   'barcode': item['barcode']} for n, item in enumerate(targets)]}
+
+        history = []
+        def read_history(*_):
+            return {'pageNum': 1, 'pageSize': 10, 'pages': 1, 'total': len(history), 'hasNextPage': False, 'list': history}
+
+        self.client.order_history = read_history
+        subset = targets[:1]
+        history[:] = [order(77, '2')]
+        # With no pre-dispatch snapshot, this second also contains time before the receipt existed.
+        with self.assertRaises(LibraryError):
+            begin(subset)
+        self.sql("UPDATE lele.plugin_external_operations SET created_at=created_at-interval '1 second' WHERE operation_id=%s",
+                 (first['operationId'],))
+        first_second = datetime.fromisoformat(stamp) - timedelta(seconds=1)
+        boundary = order(78, '2') | {'createtime': first_second.strftime('%Y-%m-%d %H:%M:%S')}
+        for rows in ([], [order(77, '2'), boundary], [order(77, '2'), order(78, '2')], [order(77, '2') | {'couponrecno': 99}],
+                     [order(77, '2') | {'rdrrecno': '999'}], [order(77, '2') | {'list': order(77, '2')['list'][:1]}]):
+            history[:] = rows
+            with self.assertRaises(LibraryError) as ambiguous:
+                begin(subset)
+            self.assertEqual(ambiguous.exception.code, 'RETURN_ALREADY_BOOKED')
+            self.assertNotIn('officialReturnOrder', journal.get(first['operationId'])['baseline'])
+        history[:] = [order(77, '8')]
+        with self.assertRaises(LibraryError) as active:
+            begin(subset)
+        self.assertEqual(active.exception.code, 'RETURN_ALREADY_BOOKED')
+        self.assertEqual(journal.get(first['operationId'])['baseline']['officialReturnOrder'], {'id': '77', 'status': '8'})
+        history[0]['status'] = '2'
+        with patch.object(self.client, 'order_history', side_effect=TimeoutError), self.assertRaises(LibraryError):
+            begin(subset)
+        self.assertEqual(journal.get(first['operationId'])['baseline']['officialReturnOrder']['status'], '8')
+
+        barrier = threading.Barrier(2)
+        def concurrent_read(*args):
+            barrier.wait(timeout=10)
+            return read_history(*args)
+
+        with patch.object(self.client, 'order_history', side_effect=concurrent_read), ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(begin, subset) for _ in range(2)]
+            admitted, = [f.result()['operation'] for f in attempts if f.exception() is None]
+            self.assertEqual([f.exception().code for f in attempts if f.exception()], ['OPERATION_IN_PROGRESS'])
+        self.assertEqual(admitted['baseline']['cancelledReturnIds'], ['77'])
+        original = journal.get(first['operationId'])
+        self.assertEqual((original['state'], original['result'], original['baseline']['officialReturnOrder']),
+                         ('succeeded', {'pendingResourceKeys': []}, {'id': '77', 'status': '2'}))
+        self.assertFalse(begin(targets, first['operationId'])['mayExecute'])
+        verified = return_booking.matching_orders(view, subset, '2020-01-01 00:00:00')
+        admitted.update(journal.update(admitted, 'operation.mark-dispatch', stage='dispatch', returnOrders=verified))
+        journal.guard(admitted)
+        journal.update(admitted, 'operation.finish', stage='complete', state='succeeded', result={'pendingResourceKeys': []})
+        with self.assertRaises(LibraryError):
+            begin(subset)  # The old cancelled order cannot release the replacement.
+        remaining = begin(targets[1:])
+        self.assertTrue(remaining['mayExecute'])
+        self.assertEqual(remaining['operation']['baseline']['cancelledReturnIds'], ['77'])
+
+    def test_cancel_then_rebook_through_the_return_checkout(self):
+        self.login()
+        local_tz = timezone(timedelta(hours=8))
+        now = datetime.now(local_tz)
+        day = (now + timedelta(days=1)).date().isoformat()
+        barcode = 'RETURN-CHECKOUT'
+        loan = {'barcode': barcode, 'readerRecno': 501, 'bibrecno': 101, 'title': '测试借阅', 'volInfo': '1:1',
+                'loandate': int((now - timedelta(days=3)).strftime('%Y%m%d')), 'retudate': int(now.strftime('%Y%m%d')),
+                'renewnum': 0, 'status': 'c'}
+        self.client.loan_page = lambda *_: {'list': [loan], 'total': 1}
+        self.client.libraries = lambda _: [{'status': '1', 'libid': LIB_A, 'libname': '测试书库', 'pickcontacts': '管理员',
+                                            'pickcontactsphone': '075700000000', 'pickaddress': '测试馆址'}]
+        coupons = self.client.coupons_mine('fixture', '501')
+        self.client.coupons_mine = lambda *_, library_code: [row for row in coupons if row['libid'] == library_code]
+        self.client.pickup_options = lambda _, delivery: {
+            'sendContact': {'name': delivery['sender'], 'phone': delivery['sendPhone'], 'fullAddress': delivery['sendAddress']},
+            'receiverContact': {'name': '管理员', 'phone': '075700000000', 'fullAddress': '测试馆址'},
+            'pickupSliceTimes': [{'dateKey': day, 'pickupSliceTimes': [{'startTime': '09:00:00', 'endTime': '10:00:00'}]}],
+        }
+        orders = []
+        self.client.order_history = lambda *_: {'pageNum': 1, 'pageSize': 10, 'pages': 1, 'total': len(orders),
+                                                'hasNextPage': False, 'list': orders}
+        def inserted():
+            id_ = len(orders) + 1
+            orders.insert(0, {'recno': id_, 'type': '2', 'status': '8', 'libid': LIB_A, 'rdrrecno': 501, 'couponrecno': 31,
+                              'createtime': datetime.now(local_tz).strftime('%Y-%m-%d %H:%M:%S'),
+                              'list': [{'orderrecno': id_, 'orderdetailsrecno': 1, 'bibrecno': 101, 'barcode': barcode}]})
+        self.client.after_insert = inserted
+        items = [loan_key(self.request('member/loans')['items'][0])]
+        self.request('returns/context', {'items': items})
+        delivery = {'addressId': '11', 'libraryCode': LIB_A}
+        quote = self.request('returns/options', delivery)
+        body = {**delivery, 'items': items, 'couponId': '31', 'deliveryRevision': quote['deliveryRevision'],
+                'pickupStartTime': day + ' 09:00:00', 'pickupEndTime': day + ' 10:00:00'}
+        def submit():
+            return self.request(RETURN_LOANS, {**body, 'operationId': str(uuid.uuid4())})
+        self.assertEqual(submit(), {'ok': True})
+        with self.assertRaises(LibraryError) as pending:
+            submit()
+        self.assertEqual(pending.exception.code, 'RETURN_ALREADY_BOOKED')
+        orders[0]['status'] = '2'
+        history = self.client.order_history
+        reads = 0
+        def late_duplicate(*args):
+            nonlocal reads
+            reads += 1
+            snapshot = history(*args)
+            if reads == 2:
+                duplicate = orders[0] | {'recno': 99, 'list': [orders[0]['list'][0] | {'orderrecno': 99}]}
+                return snapshot | {'total': 2, 'list': [*orders, duplicate]}
+            return snapshot
+        with patch.object(self.client, 'order_history', side_effect=late_duplicate), self.assertRaises(LibraryError) as ambiguous:
+            submit()
+        self.assertEqual(ambiguous.exception.code, 'RETURN_ALREADY_BOOKED')
+        self.assertEqual(len(self.client.orders), 1)
+        self.assertEqual(submit(), {'ok': True})
+        with self.assertRaises(LibraryError):
+            submit()
+        self.assertEqual(len(self.client.orders), 2)
 
     def test_final_member_dispatch_check_refuses_without_locking_the_unsent_item(self):
         self.login()

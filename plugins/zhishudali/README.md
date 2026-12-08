@@ -4,7 +4,7 @@
 
 ## 本地构建与安装
 
-宿主运行服务需支持平台 API 1.12，以便校验还书预约回执并按需读取已记住的密码。家长端需支持前端协议 1.1。采用已有的插件 v3 表和插件凭据密钥。
+宿主运行服务需支持平台 API 1.13，以便按借阅日期核对回执，并在馆方确认取消后重新预约还书。家长端需支持前端协议 1.1。采用已有的插件 v3 表和插件凭据密钥。
 
 先更新家长端的图片来源白名单，再部署插件。封面使用图书馆返回的已校验 HTTPS 地址，浏览器从图源加载。馆方会话凭据保存在服务端，书目查询复用当前读者的有效会话。
 
@@ -33,6 +33,8 @@ node_modules/.bin/tsc --noEmit -p plugins/zhishudali/tsconfig.json
 
 在「我的 → 当前借阅」勾选图书，点击「预约还书」，选择寄件地址、收件书库和期望上门时间。使用对应书库的有效免邮券提交后，可在「我的订单 → 还回单」查看。需要支付运费时，请在佛山图书馆官方小程序预约。
 
+馆方取消原还回单后，可从当前借阅重新预约。提交时会核对原订单，只有能确认取消的预约才会放行。寄件地址失效时，需要重新选择地址和上门时段。
+
 ## 旧回执切换
 
 在同一读者证从旧端切换下单入口前，核对旧端待确认订单和待清理书车。可继续在旧端结清，或由管理员从旧端的订单状态目录预演导入当前读者的剩余回执。身份文件权限为 `0600`，字段为 `readerId`、`readerNo` 和 `cardNo`。先核对输出的导入数量和冲突，再加 `--apply`。重复执行已导入的回执保持原状态。
@@ -53,5 +55,8 @@ node_modules/.bin/tsc --noEmit -p plugins/zhishudali/tsconfig.json
 ```sh
 PYTHONPATH=backend .venv/bin/python -m unittest tests.backend.test_zhishudali_runtime tests.backend.test_zhishudali_member_writes tests.backend.test_zhishudali_upstream
 node tests/browser/zhishudali_member_operations.mjs
-node tests/browser/zhishudali_acceptance.cjs output/plugin-releases/zhishudali/1.0.68/zhishudali-1.0.68-dirty.tar.gz
+node --test tests/browser/zhishudali_return_address.mjs
+TOUCH_BROWSER=webkit node --test tests/browser/zhishudali_return_address.mjs
+plugin_package=$(.venv/bin/python scripts/package_plugin.py --plugin zhishudali --allow-dirty)
+node tests/browser/zhishudali_acceptance.cjs "$plugin_package"
 ```

@@ -26,6 +26,7 @@ type MemberTarget = {
   volume?: string
   id?: string
   barcode?: string
+  loanDate?: string
   setsDefault?: true
 }
 type MemberInput = MemberTarget & { items?: CartKey[] | LoanKey[]; input?: { isDefault?: boolean } }
@@ -98,7 +99,8 @@ function parseTargets(path: MemberWritePath, value: unknown): MemberTarget[] | u
         break
       case "loans":
         if (typeof item.barcode !== "string" || !item.barcode) return
-        targets.push({ barcode: item.barcode })
+        if (item.loanDate != null && (typeof item.loanDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(item.loanDate))) return
+        targets.push({ barcode: item.barcode, ...(item.loanDate ? { loanDate: item.loanDate } : {}) })
         break
       case "addresses":
         if (item.id !== undefined && (typeof item.id !== "string" || !item.id)) return
@@ -121,10 +123,15 @@ function writeTargets(path: MemberWritePath, body: MemberInput) {
   return parseTargets(path, [body])
 }
 
+export function sameLoan(a: MemberTarget, b: MemberTarget) {
+  // A barcode-only receipt from an earlier version stays locked until the host supplies its date.
+  return a.barcode === b.barcode && (!a.loanDate || !b.loanDate || a.loanDate === b.loanDate)
+}
+
 function overlaps(group: MemberGroup, a: MemberTarget, b: MemberTarget) {
   if (group === "cart") return a.recordId === b.recordId && a.volume === b.volume
   if (group === "favorites") return a.recordId === b.recordId
-  if (group === "loans") return a.barcode === b.barcode
+  if (group === "loans") return sameLoan(a, b)
   return a.id === b.id || !!(a.setsDefault && b.setsDefault)
 }
 

@@ -8,7 +8,8 @@ from .upstream import LibraryError, map_coupons
 from .upstream.catalog import fields, input_id
 from .upstream.errors import invalid, malformed
 from .upstream.loans import MAX_RETURN_BATCH, loan_key, loan_records, loan_targets
-from .upstream.values import LIBRARY_CODE, READER_ID, RECORD_ID, UNSAFE_TEXT, count, display, identifier, valid_volume
+from .upstream.orders import map_history
+from .upstream.values import LIBRARY_CODE, LOAN_BARCODE, READER_ID, RECORD_ID, UNSAFE_TEXT, count, display, identifier, valid_volume
 
 CONTEXT = 'returns/context'
 OPTIONS = 'returns/options'
@@ -191,7 +192,71 @@ def options(view, body):
         return available
 
 
-def submit(view, body, targets):
+def matching_orders(view, targets, since):
+    """Read all overlapping returns in the receipt window, including cancelled orders."""
+    error = malformed('馆方还回单暂时无法完整核对，请稍后再试。')
+    loans = {target['barcode']: target['loanDate'] for target in targets}
+    query = {'type': '2', 'status': 'all', 'page': 1, 'pageSize': 10}
+    matches, seen = [], set()
+    last_stamp, total = None, None
+    while True:
+        raw = view.client.order_history(view.token, view.readerNo, query)
+        history = map_history(raw, view.readerNo, query, view.client.cover_hosts)
+        page = history['pagination']
+        if total is None:
+            total = page['total']
+        more = query['page'] * query['pageSize'] < total
+        if (total != page['total'] or more != page['hasNextPage'] or
+                len(history['items']) != min(query['pageSize'], total - len(seen))):
+            raise error
+        for order, raw_order in zip(history['items'], raw['list'], strict=True):
+            stamp = order['createdAt']
+            if not _pickup_stamp(stamp) or (last_stamp and stamp > last_stamp) or order['id'] in seen:
+                raise error
+            last_stamp = stamp
+            seen.add(order['id'])
+            if stamp < since:
+                continue
+            barcodes = [identifier(book.get('barcode'), LOAN_BARCODE) for book in raw_order['list']]
+            if not barcodes or None in barcodes or len(set(barcodes)) != len(barcodes):
+                raise error
+            if any(code in loans and loans[code] <= stamp[:10] for code in barcodes):
+                matches.append({'id': order['id'], 'status': order['status'], 'createdAt': stamp,
+                                'copies': 'copies:' + digest(sorted(barcodes)), 'libraryCode': order['libraryCode'],
+                                'couponId': identifier(raw_order.get('couponrecno'), READER_ID) or ''})
+                if len(matches) > 200:
+                    raise error
+        if not more or (last_stamp and last_stamp < since):
+            return matches
+        query['page'] += 1
+
+
+def begin(view, journal, identifier, canonical, keys, baseline, body):
+    baseline = {**baseline, 'returnDelivery': {key: body[key] for key in ('libraryCode', 'couponId')}}
+
+    def admit(review):
+        return journal.begin(identifier, 'library-member', canonical, keys, baseline=baseline, return_review=review)
+
+    admitted = admit({})
+    rejection = admitted.get('rejection', {})
+    check = rejection.get('returnCheck')
+    if check:
+        try:
+            with view.client._http.budget(12):
+                orders = matching_orders(view, baseline['targets'], check['since'])
+        except (LibraryError, OSError) as error:
+            if isinstance(error, LibraryError) and error.code == 'AUTH_EXPIRED':
+                raise
+            raise LibraryError('RETURN_ALREADY_BOOKED', '暂时无法核对原预约，请查看还回单后再试。') from None
+        admitted = admit({'version': check['version'], 'orders': orders})
+        rejection = admitted.get('rejection', {})
+    if rejection:
+        raise LibraryError(rejection['code'], rejection['message'])
+    return admitted
+
+
+def submit(view, body, progress):
+    targets = progress.targets
     start, end = (body[key] for key in ('pickupStartTime', 'pickupEndTime'))
     with view.client._http.budget(30):
         _, books = _selected(view, targets)
@@ -206,5 +271,26 @@ def submit(view, body, targets):
             raise LibraryError('RETURN_COUPON_UNAVAILABLE', '所选免邮券已不可用，请重新核对。')
         payload = {**delivery, 'cardNo': view.cardNo, 'coupon': '1', 'couponrecno': int(body['couponId']),
                    'pickupStartTime': start, 'pickupEndTime': end, 'type': '2', 'list': books}
+        # A previous order can have the same copies, coupon and second as this one.
+        cancelled = set(progress.operation['baseline'].get('cancelledReturnIds', []))
+        since = (min(item['loanDate'] for item in targets) + ' 00:00:00' if cancelled else
+                 datetime.fromisoformat(progress.operation['createdAt']).astimezone(_CHINA).strftime('%Y-%m-%d %H:%M:%S'))
+        try:
+            with view.client._http.budget(5):
+                previous = matching_orders(view, targets, since)
+        except (LibraryError, OSError) as error:
+            if isinstance(error, LibraryError) and error.code == 'AUTH_EXPIRED':
+                raise
+            if cancelled:
+                raise LibraryError('RETURN_ALREADY_BOOKED', '暂时无法核对原预约，请查看还回单后再试。') from None
+            progress.result['previousReturnIds'] = None
+        else:
+            if (not cancelled.issubset(order['id'] for order in previous if order['status'] == '2')
+                    or any(order['status'] not in ('2', '10') for order in previous)):
+                raise LibraryError('RETURN_ALREADY_BOOKED', '所选图书已有预约记录，请查看「我的订单 → 还回单」。')
+            progress.result['previousReturnIds'] = [order['id'] for order in previous]
+            if cancelled:
+                progress.return_orders = previous
+        progress.result['returnDispatchTime'] = datetime.fromtimestamp(view.client.now(), _CHINA).strftime('%Y-%m-%d %H:%M:%S')
         view.client.insert_order(view.token, view.readerId, [payload])
     return {'ok': True}

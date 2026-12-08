@@ -6,7 +6,7 @@ from . import return_booking
 from .journal import digest, operation_id
 from .upstream import LibraryError
 from .upstream.catalog import fields, input_id
-from .upstream.loans import MAX_RENEW_BATCH, RENEW_LOANS, RETURN_LOANS, loan_key
+from .upstream.loans import MAX_RENEW_BATCH, RENEW_LOANS, RETURN_LOANS, loan_key, valid_loan_date
 from .upstream.members import added_cart_id, membership_id, original_rows_absent
 from .upstream.values import LOAN_BARCODE, MAX_CART_BATCH, READER_ID
 from .upstream.view import address_values, member_targets, verified_address_id
@@ -29,9 +29,13 @@ def _resource_keys(path, targets):
         elif path == COUPON_CLAIM:
             keys.append('coupon-id:' + digest(target['id']))
         elif path in (RENEW_LOANS, RETURN_LOANS):
-            keys.append('loan-copy:' + digest(target['barcode']))
-            if path == RETURN_LOANS:
-                keys.append('return-copy:' + digest([target['barcode'], target['loanDate']]))
+            if target.get('loanDate'):
+                cycle = digest([target['barcode'], target['loanDate']])
+                keys.append('loan-cycle:' + cycle)
+                if path == RETURN_LOANS:
+                    keys.append('return-copy:' + cycle)
+            else:  # Older clients only sent a barcode for conflict discovery.
+                keys.append('loan-copy:' + digest(target['barcode']))
         else:
             keys.append('address-id:' + digest(target['id']) if 'id' in target else 'address-new:' + digest('new'))
             if target.get('setsDefault'):
@@ -169,6 +173,7 @@ class MemberProgress:
         self.journal, self.operation, self.targets = journal, operation, targets
         self.path = operation['canonicalRequest']['path']
         self.result = {}
+        self.return_orders = None
         if self.path == CART_ADD:
             self.result['batch'] = [{'state': 'notSubmitted'} for _ in targets]
         if self.path == RENEW_LOANS:
@@ -182,9 +187,12 @@ class MemberProgress:
     def guard(self):
         first = self.operation['state'] == 'prepared'
         try:
-            self._save('operation.mark-dispatch' if first else 'operation.stage', 'dispatch')
+            proof = {'returnOrders': self.return_orders} if first and self.return_orders is not None else {}
+            self._save('operation.mark-dispatch' if first else 'operation.stage', 'dispatch', **proof)
             self.journal.guard(self.operation)
-        except (BridgeError, LibraryError, OSError):
+        except (BridgeError, LibraryError, OSError) as error:
+            if isinstance(error, BridgeError) and error.code == 'RETURN_ALREADY_BOOKED':
+                raise LibraryError(error.code, str(error)) from None
             # The transport has not been called for this item, even if mark-dispatch succeeded.
             raise LibraryError('OPERATION_STOPPED', '本次提交未发送，请重新核对后再试。') from None
 
@@ -248,8 +256,11 @@ def write(client, view, journal, path, body):
     targets = return_booking.submit_targets(fields) if path == RETURN_LOANS else member_targets(path, fields)
     canonical = {'path': path, 'digest': digest([identifier, fields])}
     stored_targets = [{key: value for key, value in target.items() if key != 'rowRef'} for target in targets]
-    admitted = journal.begin(identifier, 'library-member', canonical, _resource_keys(path, targets),
-                             baseline={'targets': stored_targets})
+    keys, baseline = _resource_keys(path, targets), {'targets': stored_targets}
+    if path == RETURN_LOANS:
+        admitted = return_booking.begin(view, journal, identifier, canonical, keys, baseline, fields)
+    else:
+        admitted = journal.begin(identifier, 'library-member', canonical, keys, baseline=baseline)
     operation = admitted['operation']
     if not admitted['mayExecute']:
         return _replay(view, operation)
@@ -257,7 +268,7 @@ def write(client, view, journal, path, body):
     client.before_write = progress.guard
     try:
         if path == RETURN_LOANS:
-            response = return_booking.submit(view, fields, targets)
+            response = return_booking.submit(view, fields, progress)
         elif path == RENEW_LOANS:
             response = _renew_loans(client, view, progress)
         else:
@@ -451,8 +462,10 @@ def conflicts(journal, body):
                 if 'setsDefault' in target and type(target['setsDefault']) is not bool:
                     raise LibraryError('VALIDATION_ERROR', '地址目标格式不正确。')
             elif group == 'loans':
-                fields(target, ('barcode',), ('barcode',))
+                fields(target, ('barcode', 'loanDate'), ('barcode',))
                 input_id(target['barcode'], LOAN_BARCODE)
+                if 'loanDate' in target and not valid_loan_date(target['loanDate']):
+                    raise LibraryError('VALIDATION_ERROR', '借阅日期格式不正确。')
             else:
                 member_targets(path, target)
         requested[group] = set(_resource_keys(path, targets))
@@ -463,6 +476,8 @@ def conflicts(journal, body):
     owner = journal.session['receiptOwner']
     items = []
     lookup = {'kind': 'library-member', 'resourceKeysByGroup': {group: sorted(keys) for group, keys in requested.items()}}
+    if 'loans' in body:
+        lookup['loanBarcodeKeys'] = sorted({'loan-copy:' + digest(item['barcode']) for item in body['loans']})
     for operation in journal.call('operation.list', lookup)['operations']:
         baseline = operation['baseline']
         if operation['kind'] != 'library-member' or baseline.get('receiptOwner') != owner:
@@ -473,8 +488,14 @@ def conflicts(journal, body):
             continue
         summary = _status(operation)
         pending = summary.get('pendingTargets')
-        if pending is not None and requested[group].isdisjoint(_resource_keys(path, pending)):
-            continue
+        if pending is not None:
+            if group == 'loans':
+                if not any(a['barcode'] == b['barcode'] and (
+                        not a.get('loanDate') or not b.get('loanDate') or a['loanDate'] == b['loanDate']
+                ) for a in body[group] for b in pending):
+                    continue
+            elif requested[group].isdisjoint(_resource_keys(path, pending)):
+                continue
         items.append({key: summary[key] for key in ('operationId', 'path', 'state', 'message', 'uncertain', 'pendingTargets')
                       if key in summary})
     return {'items': items}

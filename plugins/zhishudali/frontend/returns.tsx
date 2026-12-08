@@ -15,6 +15,7 @@ const inspectOrderCodes = new Set([
 ])
 
 type Picker = { field: "address" | "library"; value: string; anchor: HTMLElement }
+type SenderSelection = { mode: "initial"; id?: string } | { mode: "selected"; id: string } | null
 type DeliveryChoice = { options: ReturnOptions; date?: string; slot?: string; couponId?: string }
 type SubmissionIssue = { message: string; action?: "orders" | "reselect" }
 
@@ -47,29 +48,43 @@ export function ReturnPage({
   const heading = useRef<HTMLHeadingElement>(null)
   const sending = useRef(false)
   const [submitting, setSubmitting] = useState(false)
-  const [addressId, setAddressId] = useState<string>()
+  const [sender, setSender] = useState<SenderSelection>({ mode: "initial" })
   const [libraryCode, setLibraryCode] = useState<string>()
   const [choice, setChoice] = useState<DeliveryChoice>()
   const [picker, setPicker] = useState<Picker>()
-  const [addingAddress, setAddingAddress] = useState<HTMLElement>()
+  const [addingAddress, setAddingAddress] = useState<{ anchor: HTMLElement; revision: number }>()
   const [issue, setIssue] = useState<SubmissionIssue>()
   const mustReselect = issue?.action === "reselect"
   const viewOrders = issue?.action === "orders"
 
-  const loadContext = useCallback(() => api.post<ReturnContext>("returns/context", { items }), [api, items])
+  // Apply the save's member revision together with its confirmed ID (or manual reselection).
+  const memberRevision = addingAddress?.revision ?? operations.revision
+  const loadContext = useCallback(
+    () => api.post<ReturnContext>("returns/context", { items }),
+    [api, items, active, memberRevision],
+  )
   const context = useResource(loadContext, active)
   const { addresses = [], libraries = [], items: books = [] } = context.data ?? {}
-  const address = addresses.find((item) => item.id === addressId) ??
-    addresses.find((item) => item.isDefault) ?? addresses[0]
+  const listedSender = addresses.find((item) => item.id === sender?.id)
+  const address = sender?.mode === "initial" && (!sender.id || listedSender)
+    ? addresses.find((item) => item.isDefault) ?? addresses[0]
+    : listedSender
+  const addressAction = address ? "更改寄件地址" : "选择寄件地址"
+  const pickerAddressExists = picker?.field === "address" && addresses.some((item) => item.id === picker.value)
   const library = libraries.find((item) => item.code === (libraryCode ?? preferredLibrary)) ?? libraries[0]
-  const contextReady = active && !!context.data && !context.loading && !context.error
+  // A failed resource keeps its previous data, even when its error message is empty.
+  const contextReady = active && !!context.data && !context.loading && context.error === undefined
   const selectedAddressId = contextReady ? address?.id : undefined
   const selectedLibraryCode = contextReady ? library?.code : undefined
   const loadOptions = useCallback(async () => {
-    const result = await api.post<ReturnOptions>("returns/options", {
-      addressId: selectedAddressId,
-      libraryCode: selectedLibraryCode,
-    })
+    const request = { addressId: selectedAddressId, libraryCode: selectedLibraryCode }
+    let result: ReturnOptions
+    try {
+      result = await api.post<ReturnOptions>("returns/options", request)
+    } catch (cause) {
+      if (cause instanceof RequestError && cause.code === "RETURN_ADDRESS_INVALID") return { request, invalidSender: cause }
+      throw cause
+    }
     if (
       result.address?.id !== selectedAddressId ||
       result.library?.code !== selectedLibraryCode ||
@@ -77,11 +92,16 @@ export function ReturnPage({
     ) {
       throw new RequestError("配送选项与当前选择不一致，请重新获取。", "INVALID_RESPONSE")
     }
-    return result
+    return { request, options: result }
   }, [api, selectedAddressId, selectedLibraryCode])
   const hasDelivery = !!selectedAddressId && !!selectedLibraryCode && !mustReselect
   const delivery = useResource(loadOptions, hasDelivery)
-  const options = hasDelivery && !delivery.loading && !delivery.error ? delivery.data : undefined
+  const snapshot = delivery.data
+  const currentDelivery = hasDelivery && !delivery.loading && delivery.error === undefined &&
+    snapshot?.request.addressId === selectedAddressId && snapshot?.request.libraryCode === selectedLibraryCode
+    ? snapshot : undefined
+  const options = currentDelivery?.options
+  const invalidSender = currentDelivery?.invalidSender
   const previewAddress = options?.address ?? address
   const previewLibrary = options?.library ?? library
   const selected = choice?.options === options ? choice : undefined
@@ -92,6 +112,7 @@ export function ReturnPage({
   const coupon = coupons.find((item) => item.id === selected?.couponId) ?? coupons[0]
   const busy = submitting || operations.busy
   const canEdit = contextReady && !busy && !issue?.action
+  const canConfirmPicker = canEdit && (picker?.field !== "address" || pickerAddressExists)
   const canAddAddress = canEdit && operations.canWrite("member/addresses/save", {})
   const body: LoanReturnInput | undefined = options && slot && coupon ? {
     items,
@@ -104,6 +125,28 @@ export function ReturnPage({
   } : undefined
   const canSubmit = canEdit && !picker && !addingAddress && !!body && operations.canWrite(loanReturnPath, body)
 
+  useLayoutEffect(() => {
+    if (context.error !== undefined || delivery.error !== undefined) setChoice(undefined)
+    if (!contextReady) return
+    if (invalidSender || (sender?.id && !address)) {
+      setSender(null)
+      setChoice(undefined)
+      if (invalidSender) {
+        setIssue((previous) => previous?.action ? previous : { message: invalidSender.message.trim() || "请重新选择寄件地址。" })
+        context.refresh()
+      }
+    } else if (sender?.mode === "initial" && address && address.id !== sender.id) {
+      // Remember the displayed default so its removal cannot silently select another sender.
+      setSender({ mode: "initial", id: address.id })
+    }
+    if (
+      picker?.field === "address" && picker.value &&
+      (!pickerAddressExists || (invalidSender && picker.value === address?.id))
+    ) {
+      setPicker({ ...picker, value: "" })
+    }
+  }, [contextReady, context.error, context.refresh, delivery.error, sender, address, invalidSender, picker, pickerAddressExists])
+
   useLayoutEffect(() => heading.current?.focus({ preventScroll: true }), [])
   useEffect(() => () => {
     if (document.activeElement === document.body && returnFocus.getClientRects().length)
@@ -111,18 +154,35 @@ export function ReturnPage({
   }, [returnFocus])
 
   function updateChoice(change: Partial<Omit<DeliveryChoice, "options">>) {
-    if (options) setChoice({ ...selected, ...change, options })
+    if (!options) return
+    if (sender?.mode === "initial") setSender({ mode: "selected", id: options.address.id })
+    setChoice({ ...selected, ...change, options })
   }
 
-  function applyPicker(picker: Picker) {
+  function applyPicker() {
+    if (!picker || !canConfirmPicker) return
     const isAddress = picker.field === "address"
-    if (picker.value !== (isAddress ? address?.id : library?.code)) {
-      if (isAddress) setAddressId(picker.value)
-      else setLibraryCode(picker.value)
+    const changed = picker.value !== (isAddress ? address?.id : library?.code)
+    if (isAddress) setSender({ mode: "selected", id: picker.value })
+    else if (changed) setLibraryCode(picker.value)
+    if (changed) {
       setChoice(undefined)
       setIssue(undefined)
     }
     setPicker(undefined)
+  }
+
+  function openAddressEditor(anchor: HTMLElement) {
+    setAddingAddress({ anchor, revision: operations.revision })
+  }
+
+  function finishAddressSave(savedId?: string) {
+    setSender(savedId ? { mode: "selected", id: savedId } : null)
+    setChoice(undefined)
+    setIssue(undefined)
+    setPicker(undefined)
+    setAddingAddress(undefined)
+    context.refresh()
   }
 
   async function submit() {
@@ -155,6 +215,7 @@ export function ReturnPage({
         return
       }
       setIssue({ message: `${message} 请核对最新配送选项并重新选择上门时段。` })
+      if (code === "RETURN_ADDRESS_INVALID") setSender(null)
       setChoice(undefined)
       if (code === "RETURN_ADDRESS_INVALID" || code === "RETURN_LIBRARY_INVALID") context.refresh()
       else delivery.refresh()
@@ -197,7 +258,9 @@ export function ReturnPage({
             </Notice>
           )}
           {context.loading && <Loading label="正在读取还书确认信息…" />}
-          {context.error && !mustReselect && <Retry message={context.error} onRetry={context.refresh} />}
+          {context.error !== undefined && !mustReselect && (
+            <Retry message={context.error.trim() || "还书确认信息加载失败。"} onRetry={context.refresh} />
+          )}
           {context.data && (
             <div className="zsd-return-layout">
               <div className="zsd-checkout-main">
@@ -206,20 +269,20 @@ export function ReturnPage({
                     <h3>寄件地址</h3>
                     <Button
                       variant="outline"
-                      className={address ? "zsd-return-change" : undefined}
-                      disabled={address ? !canEdit : !canAddAddress}
-                      onClick={(event) => address
-                        ? setPicker({ field: "address", value: address.id, anchor: event.currentTarget })
-                        : setAddingAddress(event.currentTarget)
+                      className={addresses.length ? "zsd-return-change" : undefined}
+                      disabled={addresses.length ? !canEdit : !canAddAddress}
+                      onClick={(event) => addresses.length
+                        ? setPicker({ field: "address", value: address?.id ?? "", anchor: event.currentTarget })
+                        : openAddressEditor(event.currentTarget)
                       }
                     >
-                      {address ? "更改寄件地址" : "新增地址"}
+                      {addresses.length ? addressAction : "新增地址"}
                     </Button>
                   </div>
                   {previewAddress ? (
                     <AddressSummary address={previewAddress} />
                   ) : (
-                    <p className="zsd-muted">请新增寄件地址。</p>
+                    <p className="zsd-muted">{addresses.length ? "请选择寄件地址和上门时段。" : "请新增寄件地址。"}</p>
                   )}
                 </section>
                 <section className="zsd-box zsd-return-card" aria-label="收件书库">
@@ -250,7 +313,9 @@ export function ReturnPage({
                 <section className="zsd-box zsd-return-card" aria-label="期望上门时间">
                   <h3>期望上门时间</h3>
                   {delivery.loading && <Loading label="正在核对配送选项…" />}
-                  {delivery.error && <Retry message={delivery.error} onRetry={context.refresh} />}
+                  {hasDelivery && delivery.error !== undefined && (
+                    <Retry message={delivery.error.trim() || "配送选项加载失败。"} onRetry={context.refresh} />
+                  )}
                   {options ? days.length ? (
                     <div className="zsd-form-columns">
                       <label className="zsd-return-field">
@@ -339,17 +404,17 @@ export function ReturnPage({
       </section>
       {picker && (
         <Overlay
-          title={picker.field === "address" ? "更改寄件地址" : "更改收件书库"}
+          title={picker.field === "address" ? addressAction : "更改收件书库"}
           returnFocus={picker.anchor}
           onClose={() => setPicker(undefined)}
           actions={(
             <>
               {picker.field === "address" && (
-                <Button variant="outline" disabled={!canAddAddress} onClick={(event) => setAddingAddress(event.currentTarget)}>
+                <Button variant="outline" disabled={!canAddAddress} onClick={(event) => openAddressEditor(event.currentTarget)}>
                   新增地址
                 </Button>
               )}
-              <Button disabled={!canEdit} onClick={() => applyPicker(picker)}>确定</Button>
+              <Button disabled={!canConfirmPicker} onClick={applyPicker}>确定</Button>
             </>
           )}
         >
@@ -357,9 +422,11 @@ export function ReturnPage({
             <label className="zsd-return-field">
               <span>寄件地址</span>
               <NativeSelect
-                value={picker.value}
+                value={pickerAddressExists ? picker.value : ""}
+                disabled={!canEdit}
                 onChange={(event) => setPicker({ ...picker, value: event.target.value })}
               >
+                <option value="" disabled>请选择寄件地址</option>
                 {addresses.map((item) => (
                   <option key={item.id} value={item.id}>
                     {item.name} · {[item.city, item.area, item.town, item.detail].filter(Boolean).join(" ")}
@@ -391,16 +458,16 @@ export function ReturnPage({
           api={api}
           operations={operations}
           addresses={addresses}
-          returnFocus={addingAddress}
-          onClose={() => setAddingAddress(undefined)}
-          onSaved={(newId) => {
-            setAddressId(newId)
-            setChoice(undefined)
-            setIssue(undefined)
-            setPicker(undefined)
-            setAddingAddress(undefined)
-            context.refresh()
+          returnFocus={addingAddress.anchor}
+          onClose={() => {
+            // A pending create can finish after its editor has closed.
+            const pendingCreate = operations.pending.some(({ path, targets }) =>
+              path === "member/addresses/save" && (!targets || targets.some((target) => !target.id)),
+            )
+            if (pendingCreate) finishAddressSave()
+            else setAddingAddress(undefined)
           }}
+          onSaved={finishAddressSave}
           notify={notify}
         />
       )}
