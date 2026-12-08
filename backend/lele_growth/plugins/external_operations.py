@@ -106,7 +106,10 @@ def _list_member_conflicts(cur, current, fingerprint, owner, groups, loan_barcod
         keys.extend(targets)
     if loan_barcodes:
         _library_keys(loan_barcodes)
-    rows = _pending_members(cur, current, fingerprint, paths, set(keys), owner=owner, loan_barcodes=set(loan_barcodes or []))
+    # Worker 1.0.83 sends just the undated lookup keys, without the separate barcode list.
+    barcodes = {key for key in groups.get('loans', ()) if key.startswith('loan-copy:')}
+    barcodes.update(loan_barcodes or ())
+    rows = _pending_members(cur, current, fingerprint, paths, set(keys), owner=owner, loan_barcodes=barcodes)
     return {'ok': True, 'data': {'operations': [public(row, True) for row in islice(rows, 50)]}}
 
 

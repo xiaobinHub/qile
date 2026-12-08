@@ -51,6 +51,7 @@ type WriteOutcome = Partial<LoanRenewResult> & {
 
 const pendingMessage = "暂未确认操作结果。"
 const checkingMessage = "正在查询原操作结果…"
+const legacyLookupErrors = new Set(["INVALID_QUERY", "VALIDATION_ERROR", "ACTION_UNAVAILABLE"])
 const ambiguousCodes = new Set([
   "ACTION_UNCONFIRMED",
   "REQUEST_TIMEOUT",
@@ -67,7 +68,13 @@ function category(path: MemberWritePath): MemberGroup {
   return path.split("/")[1] as MemberGroup
 }
 
-function parseTargets(path: MemberWritePath, value: unknown): MemberTarget[] | undefined {
+function validLoanDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const date = new Date(value)
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
+}
+
+function parseTargets(path: MemberWritePath, value: unknown, source: "receipt" | "input" = "receipt"): MemberTarget[] | undefined {
   if (!Array.isArray(value)) return
   const targets: MemberTarget[] = []
   for (const item of value) {
@@ -97,11 +104,14 @@ function parseTargets(path: MemberWritePath, value: unknown): MemberTarget[] | u
         if (typeof item.id !== "string" || !item.id) return
         targets.push({ id: item.id })
         break
-      case "loans":
-        if (typeof item.barcode !== "string" || !item.barcode) return
-        if (item.loanDate != null && (typeof item.loanDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(item.loanDate))) return
-        targets.push({ barcode: item.barcode, ...(item.loanDate ? { loanDate: item.loanDate } : {}) })
+      case "loans": {
+        const { barcode, loanDate } = item
+        if (typeof barcode !== "string" || !/^[A-Za-z0-9-]{1,80}$/.test(barcode)) return
+        const dated = validLoanDate(loanDate)
+        if (source === "input" && loanDate != null && !dated) return
+        targets.push(dated ? { barcode, loanDate } : { barcode })
         break
+      }
       case "addresses":
         if (item.id !== undefined && (typeof item.id !== "string" || !item.id)) return
         if (!item.id && path !== "member/addresses/save") return
@@ -115,7 +125,7 @@ function parseTargets(path: MemberWritePath, value: unknown): MemberTarget[] | u
 }
 
 function writeTargets(path: MemberWritePath, body: MemberInput) {
-  if (path === "member/cart/add" || category(path) === "loans") return parseTargets(path, body.items)
+  if (path === "member/cart/add" || category(path) === "loans") return parseTargets(path, body.items, "input")
   if (category(path) === "addresses")
     return parseTargets(path, [
       { id: body.id, setsDefault: path.endsWith("/default") || body.input?.isDefault },
@@ -135,16 +145,29 @@ function overlaps(group: MemberGroup, a: MemberTarget, b: MemberTarget) {
   return a.id === b.id || !!(a.setsDefault && b.setsDefault)
 }
 
+function matchesPending(group: MemberGroup, pending: MemberTarget[] | undefined, requested?: MemberTarget[]) {
+  if (!requested?.length) return false
+  return pending === undefined || pending.some((target) => requested.some((other) => overlaps(group, target, other)))
+}
+
 function conflicts(entries: Pending[], group: MemberGroup, targets: MemberTarget[]) {
-  return (
-    targets.length > 0 &&
-    entries.some(
-      (entry) =>
-        category(entry.path) === group &&
-        (entry.targets === undefined ||
-          entry.targets.some((target) => targets.some((other) => overlaps(group, target, other)))),
-    )
-  )
+  return entries.some((entry) => category(entry.path) === group && matchesPending(group, entry.targets, targets))
+}
+
+async function loadConflicts(api: LibraryApi, targets: ConflictTargets) {
+  const read = (body: ConflictTargets) => api.post<{ items: MemberStatus[] }>("member/operations/conflicts", body)
+  try {
+    return await read(targets)
+  } catch (error) {
+    const loans = targets.loans
+    if (
+      !loans?.some((loan) => loan.loanDate) ||
+      !(error instanceof RequestError) || error.transport || error.dispatchState ||
+      !legacyLookupErrors.has(error.code)
+    ) throw error
+    // 1.0.83 accepts only the barcode. Keep the original dates for matching its pending receipts.
+    return read({ ...targets, loans: loans.map(({ barcode }) => ({ barcode })) })
+  }
 }
 
 function readOperation(id: unknown, path: unknown, targets: unknown): Operation | undefined {
@@ -238,16 +261,17 @@ export function useMemberOperations(
       ])
     report("正在查找此项目的原操作…", true)
     try {
-      const { items } = await api.post<{ items: MemberStatus[] }>(
-        "member/operations/conflicts",
-        targets,
-      )
+      const { items } = await loadConflicts(api, targets)
       api.requireCurrent()
       if (!Array.isArray(items)) throw new RequestError("会员回执格式不正确。", "INVALID_RESPONSE")
       const merged = new Map(current.current.map((entry) => [entry.id, entry]))
+      let found = false
       for (const item of items) {
         const entry = readOperation(item.operationId, item.path, item.pendingTargets)
         if (!entry) throw new RequestError("会员回执格式不正确。", "INVALID_RESPONSE")
+        const group = category(entry.path)
+        if (!matchesPending(group, entry.targets, targets[group])) continue
+        found = true
         const previous = merged.get(entry.id)
         if (previous) {
           if (previous.path !== entry.path) throw new RequestError("回执与原操作不一致。", "OPERATION_CONFLICT")
@@ -259,7 +283,7 @@ export function useMemberOperations(
             message: item.message || pendingMessage,
           })
       }
-      if (items.length) {
+      if (found) {
         save([...merged.values()])
         dismissLookup(key)
       } else report("当前儿童和读者证下没有可核对的原操作。", false)

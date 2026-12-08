@@ -37,7 +37,7 @@ from zhishudali import handle
 from zhishudali import return_booking
 from zhishudali.auth import stamp
 from zhishudali.journal import Journal, digest
-from zhishudali.member_writes import _resource_keys
+from zhishudali.member_writes import MemberProgress, _resource_keys
 from zhishudali.upstream import LibraryError
 from zhishudali.upstream.loans import RENEW_LOANS, RETURN_LOANS, loan_key
 from zhishudali.upstream.values import COVER_HOSTS, safe_cover
@@ -747,6 +747,56 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
             self.assertEqual([item['state'] for item in self.request(path, body)['items']], ['succeeded', 'not_submitted'])
             self.assertEqual(writes, [first['barcode'], second['barcode']])
 
+    def test_loan_fence_storage_and_lookup_across_worker_versions_at_batch_limits(self):
+        self.login()
+        journal = Journal(self.call, self.call('library.get', {}), float('inf'))
+
+        def begin(path, items):
+            identifier = str(uuid.uuid4())
+            return journal.begin(identifier, 'library-member', {'path': path, 'digest': digest([identifier, items])},
+                                 _resource_keys(path, items), baseline={'targets': items})['operation']
+
+        for path, count in ((RENEW_LOANS, 40), (RETURN_LOANS, 20)):
+            with self.subTest(path=path):
+                items = [dict(barcode=f'B{count}-{n}', loanDate='2030-01-01', dueDate='2030-02-01', renewCount=0)
+                         for n in range(count)]
+                operation = begin(path, items)
+                progress = MemberProgress(journal, operation, items)
+                if path == RENEW_LOANS:
+                    progress.result['renewals'][0] = {'state': 'succeeded'}
+                    progress.result['renewals'][1] = {'state': 'uncertain'}
+                progress.guard()
+                progress.finish('uncertain')
+                pending = items[1:2] if path == RENEW_LOANS else items
+                copies = ['loan-copy:' + digest(item['barcode']) for item in items]
+                stored, = self.sql("""SELECT resource_keys,result->'pendingResourceKeys'
+FROM lele.plugin_external_operations WHERE operation_id=%s""", (operation['operationId'],))
+                self.assertEqual(len(stored[0]), 40)
+                self.assertTrue(set(copies).issubset(stored[0]))
+                self.assertEqual(stored[1], copies[1:2] if path == RENEW_LOANS else stored[0])
+
+                # Exactly the operation.list envelope emitted by the 1.0.83 worker.
+                def old_lookup(keys):
+                    return self.call('operation.list', {'kind': 'library-member', 'resourceKeysByGroup': {'loans': keys}})['operations']
+
+                self.assertEqual([r['operationId'] for r in old_lookup(copies)], [operation['operationId']])
+                if path == RENEW_LOANS:
+                    self.assertEqual(old_lookup([copies[0], *copies[2:]]), [])
+                lookup = [{'barcode': item['barcode'], 'loanDate': item['loanDate']} for item in items]
+                results = self.request('member/operations/conflicts', {'loans': lookup})['items']
+                self.assertEqual([r['pendingTargets'] for r in results], [pending])
+                other_cycle = [item | {'loanDate': '2030-03-01'} for item in items]
+                self.assertEqual(self.request('member/operations/conflicts', {
+                    'loans': [item | {'loanDate': '2030-03-01'} for item in lookup]})['items'], [])
+                with self.assertRaises(BridgeError) as blocked:
+                    begin(RENEW_LOANS, pending[:1])
+                self.assertEqual(blocked.exception.code, 'MEMBER_TARGET_PENDING')
+                admitted = begin(path, other_cycle)
+                journal.update(admitted, 'operation.finish', state='cancelled', result={})
+                if path == RENEW_LOANS:
+                    admitted = begin(RENEW_LOANS, [items[0], *items[2:]])
+                    journal.update(admitted, 'operation.finish', state='cancelled', result={})
+
     def test_return_admission_blocks_parallel_replays_and_later_resubmission_of_the_same_loan(self):
         self.login()
         journal = Journal(self.call, self.call('library.get', {}), float('inf'))
@@ -783,10 +833,11 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
         lookup = self.request('member/operations/conflicts', {'loans': [{'barcode': loan['barcode']}]})
         self.assertEqual(lookup['items'][0]['operationId'], new_operation['operationId'])
         later = future_loan | {'loanDate': '2030-06-01'}
-        for legacy in (False, True):
-            if legacy:
-                # Version 1.0.83 recorded the same pending barcode for all loan dates.
-                old_keys = ['loan-copy:' + digest(loan['barcode']), 'return-copy:' + digest([loan['barcode'], future_loan['loanDate']])]
+        for cycle_only in (False, True):
+            if cycle_only:
+                # Also accept receipts written by the initial 1.13 implementation.
+                cycle = digest([loan['barcode'], future_loan['loanDate']])
+                old_keys = ['loan-cycle:' + cycle, 'return-copy:' + cycle]
                 self.sql("""UPDATE lele.plugin_external_operations SET resource_keys=%s,
 result=jsonb_set(result,'{pendingResourceKeys}',%s) WHERE operation_id=%s""",
                          (Jsonb(old_keys), Jsonb(old_keys), new_operation['operationId']))

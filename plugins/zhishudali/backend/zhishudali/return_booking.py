@@ -264,9 +264,9 @@ def submit(view, body, progress):
         if body['deliveryRevision'] != available['deliveryRevision']:
             raise LibraryError('RETURN_DELIVERY_CHANGED', '寄件或收件信息已变化，请重新核对后提交。')
         selected_slot = {'startTime': start, 'endTime': end}
-        now = datetime.fromtimestamp(view.client.now(), timezone.utc)
-        if _pickup_stamp(start) <= now or not any(selected_slot in day['slots'] for day in available['days']):
-            raise LibraryError('RETURN_SLOT_UNAVAILABLE', '所选上门时段已不可用，请重新选择。')
+        slot_unavailable = LibraryError('RETURN_SLOT_UNAVAILABLE', '所选上门时段已不可用，请重新选择。')
+        if not any(selected_slot in day['slots'] for day in available['days']):
+            raise slot_unavailable
         if not any(coupon['id'] == body['couponId'] for coupon in available['coupons']):
             raise LibraryError('RETURN_COUPON_UNAVAILABLE', '所选免邮券已不可用，请重新核对。')
         payload = {**delivery, 'cardNo': view.cardNo, 'coupon': '1', 'couponrecno': int(body['couponId']),
@@ -291,6 +291,20 @@ def submit(view, body, progress):
             progress.result['previousReturnIds'] = [order['id'] for order in previous]
             if cancelled:
                 progress.return_orders = previous
-        progress.result['returnDispatchTime'] = datetime.fromtimestamp(view.client.now(), _CHINA).strftime('%Y-%m-%d %H:%M:%S')
+        start_at = _pickup_stamp(start)
+
+        def check_pickup_time():
+            now = datetime.fromtimestamp(view.client.now(), _CHINA)
+            if now >= start_at:
+                raise slot_unavailable
+            return now
+
+        def guard_pickup():
+            progress.result['returnDispatchTime'] = check_pickup_time().strftime('%Y-%m-%d %H:%M:%S')
+            progress.guard()
+            # The host's dispatch check can itself wait on another operation.
+            check_pickup_time()
+
+        view.client.before_write = guard_pickup
         view.client.insert_order(view.token, view.readerId, [payload])
     return {'ok': True}

@@ -42,6 +42,18 @@ class Journal:
         return self.call('operation.close-member', {'operationId': operation_id(identifier), 'path': path,
                                                     **stamp(self.session)})['operation']
 
+    def member_conflicts(self, receipt_keys, loans):
+        groups = {group: sorted(keys) for group, keys in receipt_keys.items()}
+        lookup = {'kind': 'library-member', 'resourceKeysByGroup': groups}
+        if loans:
+            # Barcode aliases can match undated receipts. Only an undated query is a wildcard.
+            lookup['loanBarcodeKeys'] = groups['loans']
+            groups['loans'] = sorted({
+                'loan-cycle:' + digest([item['barcode'], item['loanDate']]) if 'loanDate' in item
+                else 'loan-copy:' + digest(item['barcode']) for item in loans
+            })
+        return self.call('operation.list', lookup)['operations']
+
     def begin(self, identifier, kind, canonical, keys, *, baseline=None, return_review=None):
         if time.monotonic() >= self.deadline:
             raise LibraryError('REQUEST_TIMEOUT', '本次请求已超时，请重新核对。')

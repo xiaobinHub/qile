@@ -193,10 +193,16 @@ class MemberWriteTests(unittest.TestCase):
         response = self.write('loans/renew', items=items)
         self.assertEqual([item['state'] for item in response['items']], ['succeeded', 'uncertain', 'not_submitted'])
         self.assertEqual(response['pendingTargets'], items[1:2])
-        self.assertEqual(self.bridge.rows[self.id]['result']['pendingResourceKeys'],
-                         ['loan-cycle:' + digest([items[1]['barcode'], items[1]['loanDate']])])
+        copies = ['loan-copy:' + digest(item['barcode']) for item in items]
+        self.assertEqual(self.bridge.rows[self.id]['resourceKeys'], copies)
+        self.assertEqual(self.bridge.rows[self.id]['result']['pendingResourceKeys'], copies[1:2])
         conflicts = self.request('member/operations/conflicts', {'loans': [{'barcode': item['barcode']} for item in items]})
         self.assertEqual(conflicts['items'][0]['pendingTargets'], items[1:2])
+        lookup = {'loans': [{k: item[k] for k in ('barcode', 'loanDate')} for item in items]}
+        self.assertEqual(self.request('member/operations/conflicts', lookup), conflicts)
+        self.assertEqual(self.bridge.lists[-1]['resourceKeysByGroup']['loans'],
+                         sorted('loan-cycle:' + digest([item['barcode'], item['loanDate']]) for item in items))
+        self.assertEqual(self.bridge.lists[-1]['loanBarcodeKeys'], sorted(copies))
         self.fake.loans[1].update(loandate=20300103, renewnum=1)
         self.assertTrue(self.status()['uncertain'])
         self.fake.loans[1]['loandate'] = LOAN['loandate']
@@ -206,10 +212,10 @@ class MemberWriteTests(unittest.TestCase):
         self.assertEqual(status['pendingTargets'], [])
         self.assertEqual(self.fake.count('/reader/renew'), 2)
 
-    def _return_fixture(self):
+    def _return_fixture(self, count=2):
         self.client = self.fake.client(cover_hosts=COVER_HOSTS)
         self.fake.loans = [{**LOAN, 'barcode': f'FS-TEST-{num}', 'bibrecno': 101, 'volInfo': f'2:{num}',
-                            'publish': BOOK['publish'], 'isbn': BOOK['isbn']} for num in (1, 2)]
+                            'publish': BOOK['publish'], 'isbn': BOOK['isbn']} for num in range(1, count + 1)]
         self.receiver = {'name': '样例书库管理员', 'phone': '075700000000', 'mobile': None,
                          'fullAddress': '样例图书馆', 'warehouseCode': None}
         library = {'libid': A, 'libname': '测试智能立库', 'status': '1', 'pickcontacts': self.receiver['name'],
@@ -234,6 +240,23 @@ class MemberWriteTests(unittest.TestCase):
         return {'items': items, 'addressId': address_id, 'libraryCode': A, 'couponId': '88',
                 'pickupStartTime': '2030-01-03 09:00:00', 'pickupEndTime': '2030-01-03 10:00:00',
                 'deliveryRevision': options['deliveryRevision']}
+
+    def test_full_renew_and_return_batches_fit_the_40_key_bridge_limit(self):
+        self.fake.loans = [{**LOAN, 'barcode': f'FS-R{n:02}'} for n in range(40)]
+        items = list(map(loan_key, self.request('member/loans')['items']))
+        self.fake.overrides['/reader/renew'] = lambda _: envelope(None)
+        renewed = self.write('loans/renew', items=items)
+        self.assertEqual([row['state'] for row in renewed['items']], ['succeeded'] * 40)
+        self.assertEqual(self.fake.count('/reader/renew'), 40)
+        self.assertEqual(self.bridge.rows[self.id]['resourceKeys'], ['loan-copy:' + digest(i['barcode']) for i in items])
+        self.id = str(uuid.uuid4())
+        body = self._return_fixture(count=20)
+        self.assertEqual(self.write('loans/return', **body), {'ok': True})
+        self.assertEqual([i['barcode'] for i in self.fake.calls[-1].body[0]['list']], [i['barcode'] for i in body['items']])
+        keys = [key for i in body['items'] for key in (
+            'loan-copy:' + digest(i['barcode']), 'return-copy:' + digest([i['barcode'], i['loanDate']]))]
+        self.assertEqual(len(keys), 40)
+        self.assertEqual(self.bridge.rows[self.id]['resourceKeys'], keys)
 
     def test_returns_preview_and_submit_selected_copies_using_the_captured_contract(self):
         body = self._return_fixture()
@@ -300,6 +323,9 @@ class MemberWriteTests(unittest.TestCase):
 
         self.fake.overrides['/order/insert/123'] = timeout
         self.pending('loans/return', **body)
+        keys = [key for i in body['items'] for key in (
+            'loan-copy:' + digest(i['barcode']), 'return-copy:' + digest([i['barcode'], i['loanDate']]))]
+        self.assertEqual(self.bridge.rows[self.id]['result']['pendingResourceKeys'], keys)
         self.fake.loans.clear()
         status = self.status()
         self.assertTrue(status['uncertain'])
@@ -307,6 +333,35 @@ class MemberWriteTests(unittest.TestCase):
         self.assertIn('还回单', status['message'])
         self.pending('loans/return', **body)
         self.assertEqual(self.fake.count('/order/insert/123'), 1)
+
+    def test_pickup_starting_during_history_or_dispatch_check_is_never_sent(self):
+        body = self._return_fixture()
+        self.slots.append({'startTime': '00:31:00', 'endTime': '01:00:00'})
+        body.update(pickupStartTime='2030-01-03 00:31:00', pickupEndTime='2030-01-03 01:00:00')
+        start = datetime.fromisoformat('2030-01-03T00:31:00+08:00').timestamp()
+        for delay in ('history', 'dispatch'):
+            with self.subTest(delay=delay):
+                self.client.now = lambda: start - 1
+                identifier = str(uuid.uuid4())
+
+                def history(_):
+                    if delay == 'history':
+                        self.client.now = lambda: start
+                    return envelope(page([], 1, 10))
+
+                def bridge(action, payload):
+                    result = self.bridge(action, payload)
+                    if delay == 'dispatch' and action == 'operation.check-dispatch':
+                        self.client.now = lambda: start
+                    return result
+
+                self.fake.overrides['/order/queryOrders'] = history
+                with self.assertRaises(LibraryError) as error:
+                    handle(bridge, self.client, 'binding/3/member/loans/return', 'POST',
+                           {**body, 'operationId': identifier})
+                self.assertEqual(error.exception.code, 'RETURN_SLOT_UNAVAILABLE')
+                self.assertEqual(self.bridge.rows[identifier]['state'], 'failed')
+                self.assertEqual(self.fake.count('/order/insert/123'), 0)
 
     def test_return_order_lookup_checks_all_relevant_pages_and_rejects_incomplete_history(self):
         targets = [{'barcode': 'FS-1', 'loanDate': '2029-12-01'}]

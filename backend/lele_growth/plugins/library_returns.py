@@ -15,12 +15,15 @@ _BLOCKED = {'code': 'RETURN_ALREADY_BOOKED', 'message': '所选图书已有预�
 
 
 def cycle_keys(keys, targets):
-    """An older worker can still submit barcode-only keys with a dated baseline."""
-    if any(key.startswith('loan-copy:') for key in keys) and targets and all(
-            isinstance(item, dict) and item.get('barcode') and item.get('loanDate') for item in targets):
-        return {key for key in keys if not key.startswith('loan-copy:')} | {
-            resource_key('loan-cycle', [item['barcode'], item['loanDate']]) for item in targets}
-    return keys
+    """Scope only the barcode keys present in this set to their own recorded loan dates."""
+    scoped = set(keys)
+    for item in targets or ():
+        if isinstance(item, dict) and item.get('barcode') and item.get('loanDate'):
+            barcode = resource_key('loan-copy', item['barcode'])
+            if barcode in keys:
+                scoped.discard(barcode)
+                scoped.add(resource_key('loan-cycle', [item['barcode'], item['loanDate']]))
+    return scoped
 
 
 def pending_matches(row, keys, barcode_keys):
@@ -31,7 +34,7 @@ def pending_matches(row, keys, barcode_keys):
     if not targets:
         barcodes = {key for key in stored if key.startswith('loan-copy:')}
         return not barcodes or not barcodes.isdisjoint(barcode_keys)
-    # Decode the older barcode-only pending subset using this receipt's own baseline.
+    # Each pending key must match the same baseline item as the requested barcode or cycle.
     for item in targets:
         if not isinstance(item, dict) or not item.get('barcode'):
             return True

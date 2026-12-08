@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { chromium } from "playwright"
+import { chromium, expect } from "playwright/test"
 import { build } from "vite"
 import { pluginViteConfig } from "../../scripts/plugin_vite_config.mjs"
 
@@ -64,6 +64,7 @@ const lookups = []
 const submissions = []
 const unexpected = []
 let pauseCheck, resumeCheck
+let loanLookup
 let discoverable = [],
   failLookup = false
 
@@ -105,6 +106,7 @@ function libraryApi(path, { body = {} } = {}) {
       return ok({ items: loans, maxRenewBatch: 40, maxReturnBatch: 20 })
     case "member/loans/renew":
       renewalWrites.push(body.items)
+      if (loanLookup) return fail("MEMBER_TARGET_PENDING", "此借阅有待核对的原操作。")
       return new Promise((resolve) => {
         finishRenewal = () => {
           Object.assign(loans[0], { dueDate: "2030-02-18", renewCount: 1, status: "renewed" })
@@ -168,6 +170,7 @@ function libraryApi(path, { body = {} } = {}) {
       return fail("MEMBER_TARGET_PENDING", "此册有会员操作待核对。")
     case "member/operations/conflicts":
       lookups.push(body)
+      if (loanLookup && body.loans) return loanLookup(body)
       if (failLookup) return fail("SERVICE_UNAVAILABLE", "原回执列表暂不可用。")
       return ok({ items: discoverable })
     case "member/cart/remove":
@@ -743,11 +746,81 @@ try {
   assert.ok(await staleButton("续借").isEnabled())
   assert.ok(await staleButton("预约还书").isEnabled())
 
+  // Keep this page mounted while its conflict endpoint switches between worker contracts.
+  const [currentLoan, secondLoan] = loans.map(({ barcode, loanDate }) => ({ barcode, loanDate }))
+  const dated = { loans: [currentLoan, secondLoan] }
+  const barcodeOnly = { loans: dated.loans.map(({ barcode }) => ({ barcode })) }
+  const match = (pendingTargets) => ({ operationId: randomUUID(), path: returnPath, state: "uncertain", pendingTargets })
+  const previousDates = match([
+    { barcode: currentLoan.barcode, loanDate: secondLoan.loanDate },
+    { barcode: secondLoan.barcode, loanDate: currentLoan.loanDate },
+  ])
+  const otherCopy = { barcode: loans[2].barcode, loanDate: secondLoan.loanDate }
+  const unrelated = [previousDates, match([otherCopy]), match([{ barcode: otherCopy.barcode }]), match([])]
+  const emptyLookup = "当前儿童和读者证下没有可核对的原操作。"
+  const retryLookup = staleButton("重新查找原操作")
+  const storedLoans = () => stale.evaluate((key) => JSON.parse(sessionStorage.getItem(key) ?? "[]"), storageKey)
+  const beforeRenewal = renewalWrites.length
+  const beforeReturns = returnWrites.length
+  await loanList.getByRole("checkbox", { name: /测试故事集/ }).check()
+  async function lookupWith(handler, trigger, expectedBodies, message) {
+    loanLookup = handler
+    const before = lookups.length
+    await trigger.click()
+    await expect.poll(() => lookups.slice(before)).toEqual(expectedBodies)
+    await expect(stale.getByText(message, { exact: true })).toBeVisible()
+    assert.deepEqual(lookups.slice(before), expectedBodies)
+  }
+  await lookupWith(() => ok({ items: [] }), staleButton("续借"), [dated], emptyLookup)
+  for (const code of ["SERVICE_UNAVAILABLE", "REQUEST_TIMEOUT", "ACCESS_DENIED"]) {
+    await lookupWith(() => fail(code, code), retryLookup, [dated], code)
+  }
+  await lookupWith(() => { throw Error("transport failed") }, retryLookup, [dated], "请求未能完成，请检查连接后再试。")
+  const legacyQuery = (code, result) => (body) =>
+    body.loans.some((target) => Object.hasOwn(target, "loanDate")) ? fail(code, "查询或提交参数不正确。") : result
+  for (const code of ["VALIDATION_ERROR", "ACTION_UNAVAILABLE"]) {
+    await lookupWith(legacyQuery(code, ok({ items: unrelated })), retryLookup, [dated, barcodeOnly], emptyLookup)
+    assert.deepEqual((await storedLoans()).map(({ id }) => id), [oldReturnId])
+  }
+  await lookupWith(legacyQuery("INVALID_QUERY", fail("INVALID_QUERY", "旧格式也被拒绝。")),
+    retryLookup, [dated, barcodeOnly], "旧格式也被拒绝。")
+
+  const partial = { ...match([currentLoan]), path: "member/loans/renew", state: "partially_succeeded",
+    uncertain: true, items: [{ ...secondLoan, state: "succeeded" }, { ...currentLoan, state: "uncertain" }] }
+  const undated = match([{ barcode: currentLoan.barcode }])
+  const invalidDate = match([{ ...currentLoan, loanDate: "2030-02-31" }])
+  loanLookup = legacyQuery("INVALID_QUERY", ok({ items: [...unrelated, partial, undated, invalidDate] }))
+  const finalLookup = lookups.length
+  await retryLookup.click()
+  await expect.poll(storedLoans).toEqual([
+    { id: oldReturnId, path: returnPath, targets: [oldLoan] },
+    { id: partial.operationId, path: partial.path, targets: [currentLoan] },
+    { id: undated.operationId, path: returnPath, targets: [{ barcode: currentLoan.barcode }] },
+    { id: invalidDate.operationId, path: returnPath, targets: [{ barcode: currentLoan.barcode }] },
+  ])
+  assert.deepEqual(lookups.slice(finalLookup), [dated, barcodeOnly])
+  await expect(originalCopy).toBeDisabled()
+  const secondCopy = loanList.getByRole("checkbox", { name: /测试故事集/ })
+  await expect(secondCopy).toBeEnabled()
+  await expect(loanList.getByRole("checkbox", { name: /测试自然图鉴/ })).toBeEnabled()
+
+  // A receipt with unknown pending targets still fences its category.
+  const unknown = match(undefined)
+  const noBarcode = match([{ loanDate: secondLoan.loanDate }])
+  loanLookup = legacyQuery("INVALID_QUERY", ok({ items: [unknown, noBarcode] }))
+  await staleButton("续借").click()
+  await expect.poll(async () => (await storedLoans()).slice(-2)).toEqual([
+    { id: unknown.operationId, path: returnPath }, { id: noBarcode.operationId, path: returnPath },
+  ])
+  await expect(secondCopy).toBeDisabled()
+  assert.equal(renewalWrites.length, beforeRenewal + 2)
+  assert.equal(returnWrites.length, beforeReturns)
+
   assert.deepEqual(unexpected, [])
   assert.deepEqual(errors, [])
   assert.equal(await page.locator("vite-error-overlay, nextjs-portal").count(), 0)
   console.log(
-    "PASS member targets, checkout, reload, cart row replacement, renewal, and desktop/mobile return booking; 0 replays",
+    "PASS member targets, checkout, reload, cart row replacement, loan conflict rollback, renewal, and desktop/mobile return booking; 0 replays",
   )
 } finally {
   await browser.close()

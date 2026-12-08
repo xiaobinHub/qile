@@ -29,13 +29,10 @@ def _resource_keys(path, targets):
         elif path == COUPON_CLAIM:
             keys.append('coupon-id:' + digest(target['id']))
         elif path in (RENEW_LOANS, RETURN_LOANS):
-            if target.get('loanDate'):
-                cycle = digest([target['barcode'], target['loanDate']])
-                keys.append('loan-cycle:' + cycle)
-                if path == RETURN_LOANS:
-                    keys.append('return-copy:' + cycle)
-            else:  # Older clients only sent a barcode for conflict discovery.
-                keys.append('loan-copy:' + digest(target['barcode']))
+            # Both the full receipt and its pending subset must remain readable by host 1.12.
+            keys.append('loan-copy:' + digest(target['barcode']))
+            if path == RETURN_LOANS:
+                keys.append('return-copy:' + digest([target['barcode'], target['loanDate']]))
         else:
             keys.append('address-id:' + digest(target['id']) if 'id' in target else 'address-new:' + digest('new'))
             if target.get('setsDefault'):
@@ -475,10 +472,7 @@ def conflicts(journal, body):
     # The host binds this list to the current child, account fingerprint and receipt owner.
     owner = journal.session['receiptOwner']
     items = []
-    lookup = {'kind': 'library-member', 'resourceKeysByGroup': {group: sorted(keys) for group, keys in requested.items()}}
-    if 'loans' in body:
-        lookup['loanBarcodeKeys'] = sorted({'loan-copy:' + digest(item['barcode']) for item in body['loans']})
-    for operation in journal.call('operation.list', lookup)['operations']:
+    for operation in journal.member_conflicts(requested, body.get('loans')):
         baseline = operation['baseline']
         if operation['kind'] != 'library-member' or baseline.get('receiptOwner') != owner:
             continue
