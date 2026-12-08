@@ -7,25 +7,29 @@ from functools import partial
 
 from lele_plugin_sdk.bridge import BridgeClient, BridgeError
 
-from . import auth, member_writes
+from . import auth, member_writes, return_booking
 from .checkout import Checkout
 from .journal import Journal
 from .upstream import LibraryClient, LibraryError, LibraryView
+from .upstream.loans import RENEW_LOANS, RETURN_LOANS
 from .upstream.values import COVER_HOSTS
 
-AUTH_ROUTES = {'auth/status': 'GET', 'auth/captcha': 'POST', 'auth/login': 'POST', 'auth/disconnect': 'POST'}
+AUTH_ROUTES = {'auth/status': 'GET', 'auth/captcha': 'POST', 'auth/login': 'POST',
+               'auth/disconnect': 'POST', 'auth/forget-login': 'POST', 'auth/reveal-password': 'POST'}
 CATALOG_ROUTES = {
     'catalog/categories': 'GET', 'catalog/libraries': 'GET', 'catalog/find': 'POST', 'catalog/search': 'POST',
     'catalog/detail': 'POST',
 }
 MEMBER_CONFLICTS = 'member/operations/conflicts'
 READ_ROUTES = CATALOG_ROUTES | {
-    'member/favorites': 'GET', 'member/cart': 'GET', 'member/state': 'GET',
+    'member/favorites': 'GET', 'member/cart': 'GET', 'member/loans': 'GET', 'member/state': 'GET',
     'member/addresses': 'GET', 'member/coupons': 'GET', 'orders/history': 'POST', 'orders/logistics': 'POST',
     'checkout/context': 'GET', 'checkout/receipts': 'GET', MEMBER_CONFLICTS: 'POST',
+    return_booking.CONTEXT: 'POST', return_booking.OPTIONS: 'POST',
 }
 MEMBER_WRITES = {'member/favorites/add', 'member/favorites/remove', 'member/cart/add', 'member/cart/remove',
-                 'member/addresses/save', 'member/addresses/default', 'member/addresses/remove'}
+                 'member/addresses/save', 'member/addresses/default', 'member/addresses/remove', member_writes.COUPON_CLAIM,
+                 RENEW_LOANS, RETURN_LOANS}
 MEMBER_CLOSE = 'member/operations/close-if-unstarted'
 CHECKOUT_WRITES = {'checkout/prepare', 'checkout/submit', 'checkout/cleanup'}
 LOGGER = logging.getLogger(__name__)
@@ -126,6 +130,10 @@ def _with_session(call, client, session, path, body, deadline):
             return checkout.submit(body.get('id'))
         return checkout.cleanup(body.get('id'))
     view = LibraryView(client, session['token'], reader, reference_key=session['referenceKey'])
+    if path == return_booking.CONTEXT:
+        return return_booking.context(view, body)
+    if path == return_booking.OPTIONS:
+        return return_booking.options(view, body)
     if path in MEMBER_WRITES:
         return member_writes.write(client, view, journal, path, body)
     return view.read(path, body)

@@ -8,12 +8,14 @@ from unittest.mock import patch
 import uuid
 
 from tests.backend.test_zhishudali_upstream import (
-    A, ADDRESS, B, BINDING, BOOK, FakeLibrary, PRIVATE, TEXT_VOLUME, TOKEN, envelope, jwt, selection,
+    A, ADDRESS, B, BINDING, BOOK, COUPON_BASE, LOAN, READER, FakeLibrary, PRIVATE, TEXT_VOLUME, TOKEN, envelope, jwt, selection,
 )
 from lele_plugin_sdk.bridge import BridgeError
 from zhishudali import handle
 from zhishudali.journal import digest
 from zhishudali.upstream import LibraryError
+from zhishudali.upstream.loans import loan_key
+from zhishudali.upstream.values import COVER_HOSTS
 
 
 class MemoryBridge:
@@ -113,6 +115,195 @@ class MemberWriteTests(unittest.TestCase):
         with self.assertRaises(LibraryError) as problem:
             self.write(path, **body)
         self.assertEqual((problem.exception.code, problem.exception.operation_id), ('ACTION_UNCONFIRMED', self.id))
+
+    def test_current_loans_follow_pagination_and_require_the_bound_reader(self):
+        self.client = self.fake.client(cover_hosts=COVER_HOSTS)
+        self.fake.loans = [{**LOAN, 'barcode': f'FS{number:04}'} for number in range(12)]
+        self.fake.loans[0]['retudate'] = 20300102  # Already Jan 3 in Foshan.
+        self.fake.loans[-1]['renewnum'] = 1
+        data = self.request('member/loans')
+        self.assertEqual(len(data['items']), 12)
+        self.assertEqual([row['status'] for row in data['items']], ['overdue'] + ['on_loan'] * 10 + ['renewed'])
+        self.assertEqual(data['items'][-1]['cover'], LOAN['imageurl'])
+        self.assertEqual(data['items'][-1]['dueDate'], '2030-01-03')
+        self.assertNotIn(PRIVATE, json.dumps(data))
+        for number, call in enumerate(self.fake.calls, 1):
+            self.assertEqual((call.path, call.method, call.query), ('/reader/queryMyLoanBook', 'GET', {
+                'account': [READER['cardNo']], 'startPage': [str(number)], 'pageSize': ['10'],
+            }))
+        self.assertEqual(len(self.fake.calls), 2)
+        self.fake.loans[-1]['readerRecno'] = '999'
+        with self.assertRaisesRegex(LibraryError, '归属'):
+            self.request('member/loans')
+        self.fake.loans[-1] = dict(self.fake.loans[0])
+        with self.assertRaisesRegex(LibraryError, '重复'):
+            self.request('member/loans')
+        self.fake.loans = []
+        self.assertEqual(self.request('member/loans')['items'], [])
+
+    def test_renewal_posts_only_current_selected_copies_and_replays_mixed_result(self):
+        self.fake.loans = [{**LOAN, 'barcode': f'FS100{number}'} for number in range(4)]
+        self.fake.loans[1]['renewnum'] = 1
+        first, second, stale, missing = map(loan_key, self.request('member/loans')['items'])
+        self.fake.loans[2]['retudate'] = 20300104
+        self.fake.loans.pop()
+        with self.assertRaisesRegex(LibraryError, '重复'):
+            self.write('loans/renew', items=[first, first])
+        self.assertEqual(self.bridge.rows, {})
+        sent = []
+        original_transport = self.fake.transport
+
+        def renew(call):
+            barcode, = call.query['barcode']
+            if barcode == second['barcode']:
+                return envelope(None, code=0, success=False, message='超过最大可续借次数，不能续借')
+            self.fake.loans[0].update(retudate=20300202, renewnum=1)
+            return envelope(None)
+
+        def transport(request, timeout):
+            if '/reader/renew?' in request.full_url:
+                sent.append((request.get_method(), request.data))
+            return original_transport(request, timeout)
+
+        self.fake.overrides['/reader/renew'] = renew
+        self.client._http.transport = transport
+        items = [first, second, stale, missing]
+        response = self.write('loans/renew', items=items)
+        self.assertEqual([item['state'] for item in response['items']], ['succeeded', 'failed', 'failed', 'failed'])
+        self.assertIn('超过最大可续借次数', response['items'][1]['message'])
+        self.assertEqual(sent, [('POST', b'null'), ('POST', b'null')])
+        self.assertEqual(self.request('member/loans')['items'][0]['dueDate'], '2030-02-02')
+        self.assertEqual(self.status()['state'], 'partially_succeeded')
+        self.assertEqual(self.write('loans/renew', items=items), response)
+        self.assertEqual(self.fake.count('/reader/renew'), 2)
+        self.assertEqual(self.bridge.rows[self.id]['result']['pendingResourceKeys'], [])
+
+    def test_renewal_timeout_tracks_only_the_sent_copy_and_can_confirm_by_readback(self):
+        self.fake.loans = [{**LOAN, 'barcode': f'FS100{number}'} for number in range(3)]
+        items = list(map(loan_key, self.request('member/loans')['items']))
+
+        def renew(call):
+            if call.query['barcode'] == [items[0]['barcode']]:
+                return envelope(None)
+            raise TimeoutError
+
+        self.fake.overrides['/reader/renew'] = renew
+        response = self.write('loans/renew', items=items)
+        self.assertEqual([item['state'] for item in response['items']], ['succeeded', 'uncertain', 'not_submitted'])
+        self.assertEqual(response['pendingTargets'], items[1:2])
+        self.assertEqual(self.bridge.rows[self.id]['result']['pendingResourceKeys'], ['loan-copy:' + digest(items[1]['barcode'])])
+        conflicts = self.request('member/operations/conflicts', {'loans': [{'barcode': item['barcode']} for item in items]})
+        self.assertEqual(conflicts['items'][0]['pendingTargets'], items[1:2])
+        self.fake.loans[1].update(loandate=20300103, renewnum=1)
+        self.assertTrue(self.status()['uncertain'])
+        self.fake.loans[1]['loandate'] = LOAN['loandate']
+        status = self.status()
+        self.assertEqual([item['state'] for item in status['items']], ['succeeded', 'succeeded', 'not_submitted'])
+        self.assertFalse(status['uncertain'])
+        self.assertEqual(status['pendingTargets'], [])
+        self.assertEqual(self.fake.count('/reader/renew'), 2)
+
+    def _return_fixture(self):
+        self.client = self.fake.client(cover_hosts=COVER_HOSTS)
+        self.fake.loans = [{**LOAN, 'barcode': f'FS-TEST-{num}', 'bibrecno': 101, 'volInfo': f'2:{num}',
+                            'publish': BOOK['publish'], 'isbn': BOOK['isbn']} for num in (1, 2)]
+        self.receiver = {'name': '样例书库管理员', 'phone': '075700000000', 'mobile': None,
+                         'fullAddress': '样例图书馆', 'warehouseCode': None}
+        library = {'libid': A, 'libname': '测试智能立库', 'status': '1', 'pickcontacts': self.receiver['name'],
+                   'pickcontactsphone': self.receiver['phone'], 'pickaddress': self.receiver['fullAddress']}
+        self.fake.overrides['/library/queryAll'] = lambda _: envelope([library, {**library, 'libid': B, 'status': '0'}])
+        self.slots = [{'startTime': '00:00:00', 'endTime': '01:00:00'},
+                      {'startTime': '09:00:00', 'endTime': '10:00:00'}]
+
+        def pickup(call):
+            self.assertEqual(set(call.body), {'libraryCode', 'sendAddress', 'sendPhone', 'sender'})
+            self.assertEqual(call.body['libraryCode'], A)
+            self.sender = {'name': call.body['sender'], 'phone': None, 'mobile': call.body['sendPhone'],
+                           'fullAddress': call.body['sendAddress'], 'warehouseCode': None}
+            return envelope({'pickupSliceTimes': [{'dateKey': '2030-01-03', 'pickupSliceTimes': self.slots}],
+                             'sendContact': self.sender, 'receiverContact': self.receiver})
+
+        self.fake.overrides['/order/jdPreCheck'] = pickup
+        self.fake.overrides['/order/insert/123'] = lambda _: envelope(None)
+        items = list(map(loan_key, self.request('member/loans')['items']))
+        address_id = str(ADDRESS['recno'])
+        options = self.request('returns/options', {'addressId': address_id, 'libraryCode': A})
+        return {'items': items, 'addressId': address_id, 'libraryCode': A, 'couponId': '88',
+                'pickupStartTime': '2030-01-03 09:00:00', 'pickupEndTime': '2030-01-03 10:00:00',
+                'deliveryRevision': options['deliveryRevision']}
+
+    def test_returns_preview_and_submit_selected_copies_using_the_captured_contract(self):
+        body = self._return_fixture()
+        context = self.request('returns/context', {'items': body['items']})
+        self.assertEqual([row['barcode'] for row in context['items']], [item['barcode'] for item in body['items']])
+        self.assertEqual(context['items'][0]['publisher'], BOOK['publish'])
+        self.assertEqual([row['code'] for row in context['libraries']], [A])
+        self.assertNotIn(PRIVATE, json.dumps(context))
+        options = self.request('returns/options', {'addressId': body['addressId'], 'libraryCode': A})
+        self.assertEqual(options['days'], [{'date': '2030-01-03', 'slots': [
+            {'startTime': body['pickupStartTime'], 'endTime': body['pickupEndTime']},
+        ]}])
+        self.assertEqual([row['id'] for row in options['coupons']], ['88'])
+        self.assertEqual(self.fake.count('/order/insert/123'), 0)
+
+        self.assertEqual(self.write('loans/return', **body), {'ok': True})
+        call = self.fake.calls[-1]
+        payload, = call.body
+        self.assertEqual((call.path, call.method), ('/order/insert/123', 'POST'))
+        self.assertEqual(payload, {
+            'type': '2', 'cardNo': READER['cardNo'], 'coupon': '1', 'couponrecno': 88, 'libraryCode': A,
+            'sender': ADDRESS['name'], 'sendPhone': ADDRESS['phone'], 'sendAddress': self.sender['fullAddress'],
+            'sendContact': self.sender, 'receiverContact': self.receiver, 'pickupStartTime': body['pickupStartTime'],
+            'pickupEndTime': body['pickupEndTime'], 'list': [
+                {'barcode': row['barcode'], 'bibRecno': 101, 'volinfo': row['volInfo'], 'title': row['title'],
+                 'author': row['author'], 'imageurl': row['imageurl'], 'publish': row['publish'], 'isbn': row['isbn']}
+                for row in self.fake.loans],
+        })
+        self.assertTrue(all(call.query == {'libid': [A]} for call in self.fake.calls if call.path == '/reader/queryMyCoupons'))
+        self.assertEqual(self.status()['state'], 'succeeded')
+        self.assertEqual(self.write('loans/return', **body), {'ok': True})
+        self.assertEqual(self.fake.count('/order/insert/123'), 1)
+        self.assertEqual(self.fake.count('/reader/deleteCart'), 0)
+
+    def test_returns_reject_missing_loans_changes_and_ineligible_coupons_before_dispatch(self):
+        body = self._return_fixture()
+        coupon = {**COUPON_BASE, 'couponrecno': 88, 'rdrrecno': 456, 'total': 1, 'surplus': 1,
+                  'type': '3', 'paymentamount': '0.00'}
+        for edits in ({'paymentamount': '0.01'}, {'paymentamount': False}, {'type': '1'},
+                      {'libid': B}, {'surplus': 0}, {'enddate': 20300102, 'begdate': 20300101}):
+            with self.subTest(edits=edits):
+                self.fake.overrides['/reader/queryMyCoupons'] = lambda _: envelope([coupon | edits])
+                self.id = str(uuid.uuid4())
+                with self.assertRaises(LibraryError) as error:
+                    self.write('loans/return', **body)
+                self.assertEqual(error.exception.code, 'RETURN_COUPON_UNAVAILABLE')
+        self.fake.overrides['/reader/queryMyCoupons'] = lambda _: envelope([coupon])
+        for edits, code in (({'deliveryRevision': 'a' * 64}, 'RETURN_DELIVERY_CHANGED'),
+                            ({'pickupStartTime': '2030-01-03 08:59:00'}, 'RETURN_SLOT_UNAVAILABLE'),
+                            ({'items': [body['items'][0] | {'barcode': 'UNOWNED-LOAN'}]}, 'RETURN_LOANS_CHANGED')):
+            with self.subTest(code=code):
+                self.id = str(uuid.uuid4())
+                with self.assertRaises(LibraryError) as error:
+                    self.write('loans/return', **(body | edits))
+                self.assertEqual(error.exception.code, code)
+        self.assertEqual(self.fake.count('/order/insert/123'), 0)
+        self.assertEqual(self.bridge.dispatch_checks, 0)
+
+    def test_return_response_loss_stays_pending_even_when_a_loan_changes(self):
+        body = self._return_fixture()
+
+        def timeout(_):
+            raise TimeoutError
+
+        self.fake.overrides['/order/insert/123'] = timeout
+        self.pending('loans/return', **body)
+        self.fake.loans.clear()
+        status = self.status()
+        self.assertTrue(status['uncertain'])
+        self.assertEqual(status['pendingTargets'], body['items'])
+        self.assertIn('还回单', status['message'])
+        self.pending('loans/return', **body)
+        self.assertEqual(self.fake.count('/order/insert/123'), 1)
 
     def test_original_cart_row_readded_reused_and_incomplete_lists(self):
         target = selection()

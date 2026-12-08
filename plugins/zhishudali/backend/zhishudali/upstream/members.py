@@ -314,7 +314,7 @@ def map_coupons(raw_available, raw_mine, reader_no, *, now=None):
             **coupon, "totalStock": total, "stock": stock, "limit": limit, "claimed": claimed, "status": status,
         })
     return {
-        "available": available, "mine": mine, "claimEnabled": False,
+        "available": available, "mine": mine, "claimEnabled": True,
         "counts": {
             "available": sum(coupon["status"] == "eligible" for coupon in available),
             "mine": sum(coupon["remaining"] for coupon in mine if coupon["status"] == "usable"),

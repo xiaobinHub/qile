@@ -561,6 +561,83 @@
 .zsd-cart-footer > span {
   margin-inline-end: auto;
 }
+.zsd-loan-list {
+  padding: 0 14px;
+  margin: 0;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card, 8px);
+  background: var(--card);
+}
+.zsd-loan-row {
+  display: grid;
+  grid-template-columns: 28px 64px minmax(0, 1fr) max-content;
+  align-items: center;
+  gap: 12px;
+  padding-block: 12px;
+}
+.zsd-loan-row + .zsd-loan-row {
+  border-top: 1px solid var(--border);
+}
+.zsd-loans [data-slot="checkbox"] {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+}
+.zsd-loan-cover.zsd-cover {
+  width: 64px;
+  height: 88px;
+}
+.zsd-loan-copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.zsd-loan-copy h3 {
+  font-weight: 700;
+}
+.zsd-loan-due {
+  color: var(--warning-ink, #9a4b12);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.zsd-loan-status[data-slot="badge"] {
+  height: auto;
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: var(--text-body);
+  line-height: 1.3;
+  font-weight: 600;
+}
+.zsd-loan-row[data-status="renewed"] .zsd-loan-status {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+.zsd-loan-row[data-status="overdue"] .zsd-loan-status {
+  background: color-mix(in srgb, var(--destructive) 10%, var(--card));
+}
+.zsd-loan-row[data-status="overdue"] :is(.zsd-loan-due, .zsd-loan-status),
+.zsd-loan-message {
+  color: var(--destructive-ink);
+}
+.zsd-loan-message {
+  font-size: var(--text-caption);
+}
+.zsd-loan-footer {
+  flex-wrap: wrap;
+}
+.zsd-loan-limit {
+  flex-basis: 100%;
+}
+.zsd-loan-actions {
+  display: flex;
+  gap: 8px;
+}
+.zsd-loan-footer [data-slot="button"] {
+  min-width: 96px;
+}
 .zsd-check-row {
   display: inline-flex;
   gap: 10px;
@@ -668,7 +745,7 @@
   aspect-ratio: auto;
   align-self: center;
 }
-.zsd-cart-cover.zsd-cover img {
+:is(.zsd-cart-cover, .zsd-loan-cover).zsd-cover img {
   width: 100%;
   height: 100%;
   max-width: none;
@@ -773,6 +850,9 @@
   flex-wrap: wrap;
   max-width: 100%;
 }
+.zsd-order-types [data-slot="toggle-group-item"] {
+  min-inline-size: 76px;
+}
 .zsd-order-types [data-slot="toggle-group-item"][data-state="on"] {
   background-color: var(--primary);
   color: var(--primary-foreground);
@@ -838,6 +918,7 @@
 }
 .zsd-order-expand {
   justify-self: start;
+  color: var(--foreground);
 }
 .zsd-order-expand[aria-expanded="true"] svg {
   transform: rotate(180deg);
@@ -898,8 +979,9 @@
 }
 .zsd-coupon-list {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 23rem), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 26rem), 1fr));
   gap: 16px;
+  max-inline-size: 69rem;
   padding: 0;
   list-style: none;
 }
@@ -908,6 +990,8 @@
   --zsd-coupon-tint: color-mix(in srgb, var(--muted) 70%, var(--card));
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(8.5rem, 29%);
+  min-block-size: 10.25rem;
+  max-inline-size: 34rem;
   border: 1px solid var(--zsd-coupon-edge);
   border-radius: var(--radius-card, 8px);
   background: var(--card);
@@ -920,9 +1004,9 @@
 .zsd-coupon-body {
   display: grid;
   align-content: center;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
-  padding: 16px;
+  padding: 18px 20px;
 }
 .zsd-coupon-library {
   display: flex;
@@ -938,8 +1022,8 @@
   height: 20px;
 }
 .zsd-coupon-body h3 {
-  font-size: var(--text-section);
-  line-height: var(--text-section--line-height);
+  font-size: var(--text-detail);
+  line-height: var(--text-detail--line-height);
   font-weight: 700;
 }
 .zsd-coupon-validity {
@@ -956,7 +1040,7 @@
   display: grid;
   align-content: center;
   justify-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
   padding: 16px 10px;
   border-inline-start: 1px dashed var(--zsd-coupon-edge);
@@ -964,6 +1048,13 @@
   border-end-end-radius: calc(var(--radius-card, 8px) - 1px);
   background: var(--zsd-coupon-tint);
   text-align: center;
+}
+.zsd-coupon-stub:has(> .zsd-coupon-claim) {
+  grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr);
+}
+.zsd-coupon-stub:has(> .zsd-coupon-claim) > .zsd-coupon-stock {
+  grid-row: 3;
+  align-self: start;
 }
 .zsd-coupon-stub::before,
 .zsd-coupon-stub::after {
@@ -986,10 +1077,32 @@
   border-block-end: 0;
   border-radius: 999px 999px 0 0;
 }
+.zsd-coupon-stock,
+.zsd-coupon-quantity {
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  font-variant-numeric: tabular-nums;
+}
+.zsd-coupon-quantity {
+  display: grid;
+  gap: 4px;
+}
 .zsd-coupon-quantity strong {
+  color: var(--foreground);
   font-size: var(--text-number);
   line-height: var(--text-number--line-height);
-  font-variant-numeric: tabular-nums;
+}
+.zsd-coupon-claim[data-slot="button"] {
+  grid-row: 2;
+  width: min(100%, 4.5rem);
+  min-block-size: 36px;
+  padding-inline: 8px;
+  border-radius: 999px;
+}
+@media (pointer: coarse) {
+  .zsd-coupon-claim[data-slot="button"] {
+    min-block-size: 44px;
+  }
 }
 .zsd-coupon-status[data-slot="badge"] {
   height: auto;
@@ -1001,7 +1114,6 @@
   text-align: center;
   white-space: normal;
 }
-.zsd-coupon-status[data-variant="secondary"],
 .zsd-address-title .zsd-address-default[data-slot="badge"] {
   background: var(--accent);
   color: var(--accent-foreground);
@@ -1135,9 +1247,6 @@
   font-size: var(--text-page);
   line-height: var(--text-page--line-height);
   margin-bottom: 4px;
-  text-align: center;
-}
-.zsd-login-caption {
   text-align: center;
 }
 .zsd-account-state {
@@ -1378,8 +1487,7 @@
 .zsd-checkout-card,
 .zsd-checkout-summary,
 .zsd-checkout-confirm,
-.zsd-checkout-fees,
-.zsd-checkout-coupon {
+.zsd-checkout-fees {
   display: grid;
   gap: 12px;
   min-width: 0;
@@ -1392,7 +1500,8 @@
   gap: 4px;
   padding: 10px 16px;
 }
-.zsd-checkout-card .zsd-address-title [data-slot="button"] {
+.zsd-checkout-card .zsd-address-title [data-slot="button"],
+.zsd-return-card .zsd-return-change[data-slot="button"] {
   height: 32px;
   min-height: 32px;
   padding-inline: 10px;
@@ -1459,11 +1568,18 @@
   padding-top: 16px;
   border-top: 1px solid var(--border);
 }
+.zsd-checkout-coupon {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  min-width: 0;
+}
 .zsd-checkout-coupon label {
   font-weight: 700;
 }
 .zsd-checkout-coupon .zsd-select {
-  width: 100%;
+  width: min(100%, 20rem);
 }
 .zsd-checkout-summary {
   position: sticky;
@@ -1507,12 +1623,39 @@
   flex: none;
   accent-color: var(--primary);
 }
+.zsd-return-body {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+}
+.zsd-return-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+.zsd-return-card,
+.zsd-return-field {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.zsd-return-field {
+  gap: 4px;
+}
 @container zsd-checkout (max-width: 680px) {
-  .zsd-checkout-layout {
+  .zsd-checkout-layout,
+  .zsd-return-layout {
     grid-template-columns: minmax(0, 1fr);
   }
   .zsd-checkout-summary {
     position: static;
+  }
+}
+@container zsd-checkout (max-width: 400px) {
+  .zsd-return-body,
+  .zsd-return-footer {
+    padding-inline: 12px;
   }
 }
 
@@ -1684,6 +1827,26 @@
 }
 
 @container zhishudali (max-width: 580px) {
+  .zsd-my[data-return-confirmation] {
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .zsd-my[data-return-confirmation] > .zsd-my-nav {
+    display: none;
+  }
+  .zsd-loan-list {
+    padding-inline: 8px;
+  }
+  .zsd-loan-row {
+    grid-template-columns: 28px 48px minmax(0, 1fr) max-content;
+    column-gap: 8px;
+  }
+  .zsd-loan-cover.zsd-cover {
+    width: 48px;
+    height: 68px;
+  }
+  .zsd-loan-footer {
+    gap: 8px;
+  }
   .zsd-address-row {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1714,6 +1877,20 @@
   }
   .zsd-order-header {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container zhishudali (max-width: 440px) {
+  .zsd-loan-footer {
+    display: grid;
+    grid-template-columns: 1fr auto;
+  }
+  .zsd-loan-actions,
+  .zsd-loan-limit {
+    grid-column: 1 / -1;
+  }
+  .zsd-loan-actions > [data-slot="button"] {
+    flex: 1;
   }
 }
 

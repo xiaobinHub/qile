@@ -19,6 +19,7 @@ import {
 } from "./ui"
 
 const initialOrder: OrderQuery = { type: "1", status: "all" }
+const initialReturnOrder: OrderQuery = { type: "2", status: "all" }
 const statusOptions = ["all", "3", "1", "9", "10"] as const
 const previewBookCount = 2
 const statuses: Record<OrderStatus, string> = {
@@ -28,8 +29,10 @@ const statuses: Record<OrderStatus, string> = {
   "9": "待收货",
   "10": "已完成",
 }
-const orderStatusLabel = (code: string) =>
-  code === "2" ? "已取消" : statuses[code as OrderStatus] || `状态 ${code}`
+function orderStatusLabel({ type, status }: LibraryOrder) {
+  if (type === "2" && status === "8") return "待取件"
+  return status === "2" ? "已取消" : statuses[status as OrderStatus] || `状态 ${status}`
+}
 const finishedStatus = (code: string) => code === "10" || code === "2"
 const money = (amount: number) => (Number.isFinite(amount) ? `¥${amount.toFixed(2)}` : "")
 
@@ -53,7 +56,7 @@ function OrderCard({
           <div className="zsd-order-title">
             <h3>{order.libraryName || "图书馆"}</h3>
             <Badge variant={finishedStatus(order.status) ? "outline" : "default"}>
-              {orderStatusLabel(order.status)}
+              {orderStatusLabel(order)}
             </Badge>
           </div>
           <p className="zsd-order-meta">
@@ -99,7 +102,7 @@ function OrderCard({
       {books.length > previewBookCount && (
         <Button
           className="zsd-order-expand"
-          variant="ghost"
+          variant="link"
           aria-expanded={expanded}
           aria-controls={booksId}
           onClick={() => setExpanded((previous) => !previous)}
@@ -201,24 +204,27 @@ export function OrdersPane({
   api,
   active,
   receipts,
+  initialType = "1",
 }: {
   api: LibraryApi
   active: boolean
   receipts: Receipts
+  initialType?: OrderType
 }) {
   const [track, setTrack] = useState<{ order: LibraryOrder; anchor: HTMLElement }>()
+  const initialQuery = initialType === "2" ? initialReturnOrder : initialOrder
   const pages = usePages<LibraryOrder, OrderQuery>(
     api,
     "orders/history",
     active,
-    initialOrder,
+    initialQuery,
     10,
     receipts.historyRevision,
   )
   const scroll = useScrollPosition(active)
   const { ref, onScroll } = scroll
   const orders = [...new Map(pages.items.map((order) => [order.id, order])).values()]
-  const { type, status } = pages.query ?? initialOrder
+  const { type, status } = pages.query ?? initialQuery
   const typeName = type === "1" ? "借阅单" : "还回单"
   const emptyTitle = status === "all" ? `暂无${typeName}` : `暂无${statuses[status]}的${typeName}`
 

@@ -1,27 +1,34 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { errorText, newOperationId, RequestError, type LibraryApi } from "./api"
-import type { CartKey, OperationResult } from "./types"
+import type { CartKey, LoanKey, LoanRenewResult, OperationResult } from "./types"
 import { Button, Notice } from "./ui"
+
+export const loanReturnPath = "member/loans/return"
 
 const memberWriteLabels = {
   "member/favorites/add": "收藏图书",
   "member/favorites/remove": "取消收藏",
   "member/cart/add": "加入借书车",
   "member/cart/remove": "移除图书",
+  "member/coupons/claim": "领取优惠券",
+  "member/loans/renew": "续借图书",
+  [loanReturnPath]: "预约还书",
   "member/addresses/save": "保存地址",
   "member/addresses/default": "设置默认地址",
   "member/addresses/remove": "删除地址",
 }
 
 type MemberWritePath = keyof typeof memberWriteLabels
+type MemberGroup = "cart" | "favorites" | "coupons" | "addresses" | "loans"
 type MemberTarget = {
   recordId?: string
   libraryCode?: string
   volume?: string
   id?: string
+  barcode?: string
   setsDefault?: true
 }
-type MemberInput = MemberTarget & { items?: CartKey[]; input?: { isDefault?: boolean } }
+type MemberInput = MemberTarget & { items?: CartKey[] | LoanKey[]; input?: { isDefault?: boolean } }
 type Operation = { id: string; path: MemberWritePath; targets?: MemberTarget[] }
 export type AddressSaveResult = { savedAddressId?: string }
 type Pending = Operation & {
@@ -29,14 +36,17 @@ type Pending = Operation & {
   message: string
   onAddressSaved?: (result: AddressSaveResult) => void
 }
-type ConflictTargets = Partial<Record<"cart" | "favorites" | "addresses", MemberTarget[]>>
+type ConflictTargets = Partial<Record<MemberGroup, MemberTarget[]>>
 type Lookup = { key: string; targets: ConflictTargets; loading: boolean; message: string }
 type MemberStatus = OperationResult & AddressSaveResult & {
   operationId?: string
   path?: string
   pendingTargets?: unknown
 }
-type WriteOutcome = { failed?: { action?: unknown; uncertain?: boolean } }
+type WriteOutcome = Partial<LoanRenewResult> & {
+  ok?: boolean
+  failed?: { action?: unknown; uncertain?: boolean }
+}
 
 const pendingMessage = "暂未确认操作结果。"
 const checkingMessage = "正在查询原操作结果…"
@@ -52,8 +62,8 @@ const ambiguousCodes = new Set([
   "plugin_context_revoked",
 ])
 
-function category(path: MemberWritePath) {
-  return path.split("/")[1]
+function category(path: MemberWritePath): MemberGroup {
+  return path.split("/")[1] as MemberGroup
 }
 
 function parseTargets(path: MemberWritePath, value: unknown): MemberTarget[] | undefined {
@@ -82,7 +92,15 @@ function parseTargets(path: MemberWritePath, value: unknown): MemberTarget[] | u
         if (typeof item.recordId !== "string" || !item.recordId) return
         targets.push({ recordId: item.recordId })
         break
-      default:
+      case "coupons":
+        if (typeof item.id !== "string" || !item.id) return
+        targets.push({ id: item.id })
+        break
+      case "loans":
+        if (typeof item.barcode !== "string" || !item.barcode) return
+        targets.push({ barcode: item.barcode })
+        break
+      case "addresses":
         if (item.id !== undefined && (typeof item.id !== "string" || !item.id)) return
         if (!item.id && path !== "member/addresses/save") return
         targets.push({
@@ -95,7 +113,7 @@ function parseTargets(path: MemberWritePath, value: unknown): MemberTarget[] | u
 }
 
 function writeTargets(path: MemberWritePath, body: MemberInput) {
-  if (path === "member/cart/add") return parseTargets(path, body.items)
+  if (path === "member/cart/add" || category(path) === "loans") return parseTargets(path, body.items)
   if (category(path) === "addresses")
     return parseTargets(path, [
       { id: body.id, setsDefault: path.endsWith("/default") || body.input?.isDefault },
@@ -103,13 +121,14 @@ function writeTargets(path: MemberWritePath, body: MemberInput) {
   return parseTargets(path, [body])
 }
 
-function overlaps(group: string, a: MemberTarget, b: MemberTarget) {
+function overlaps(group: MemberGroup, a: MemberTarget, b: MemberTarget) {
   if (group === "cart") return a.recordId === b.recordId && a.volume === b.volume
   if (group === "favorites") return a.recordId === b.recordId
+  if (group === "loans") return a.barcode === b.barcode
   return a.id === b.id || !!(a.setsDefault && b.setsDefault)
 }
 
-function conflicts(entries: Pending[], group: string, targets: MemberTarget[]) {
+function conflicts(entries: Pending[], group: MemberGroup, targets: MemberTarget[]) {
   return (
     targets.length > 0 &&
     entries.some(
@@ -379,10 +398,22 @@ export function useMemberOperations(
         if (api.isCurrent()) setBusy(false)
       }
       api.requireCurrent()
+      const outcome = result as WriteOutcome | undefined
+      if (path === "member/coupons/claim" && outcome?.ok !== true)
+        throw new RequestError("领券回执格式不正确。", "INVALID_RESPONSE", undefined, true)
+      if (path === loanReturnPath && outcome?.ok !== true)
+        throw new RequestError("预约还书回执格式不正确。", "INVALID_RESPONSE", undefined, true)
+      const renewal = path === "member/loans/renew"
+      const pendingRenewals = renewal ? parseTargets(path, outcome?.pendingTargets) : undefined
+      if (
+        renewal &&
+        (!pendingRenewals || !Array.isArray(outcome?.items) || outcome.items.length !== body.items?.length)
+      )
+        throw new RequestError("续借回执格式不正确。", "INVALID_RESPONSE", undefined, true)
       refresh()
-      const failure = (result as WriteOutcome | undefined)?.failed
-      if (failure?.uncertain) {
-        const targets = parseTargets(path, [failure.action])
+      const failure = outcome?.failed
+      if (failure?.uncertain || pendingRenewals?.length) {
+        const targets = renewal ? pendingRenewals : parseTargets(path, [failure?.action])
         update(id, { phase: "pending", ...(targets ? { targets } : {}) })
         void check(id, false)
       } else update(id)
@@ -430,13 +461,21 @@ function targetLabel(entry: Pending) {
   if (!target) return ""
   const name = target.recordId
     ? [`书目 ${target.recordId}`, target.libraryCode, target.volume].filter(Boolean).join(" · ")
-    : target.id
-      ? `地址 ${target.id}`
-      : "新增地址"
+    : target.barcode
+      ? `图书条码 ${target.barcode}`
+      : target.id
+        ? `${category(entry.path) === "coupons" ? "优惠券" : "地址"} ${target.id}`
+        : "新增地址"
   return targets.length > 1 ? `${name} 等 ${targets.length} 项` : name
 }
 
-export function OperationNotice({ operations }: { operations: MemberOperations }) {
+export function OperationNotice({
+  operations,
+  onViewReturns,
+}: {
+  operations: MemberOperations
+  onViewReturns?: () => void
+}) {
   return (
     <>
       {operations.lookups.map((lookup) => (
@@ -468,13 +507,18 @@ export function OperationNotice({ operations }: { operations: MemberOperations }
                 .filter(Boolean)
                 .join(" · ")}
             </span>
-            <Button
-              variant="outline"
-              disabled={!operations.active || entry.phase === "checking"}
-              onClick={() => void operations.check(entry.id)}
-            >
-              {entry.phase === "checking" ? "正在核对…" : "核对操作结果"}
-            </Button>
+            <div className="zsd-wrap">
+              {entry.path === loanReturnPath && onViewReturns && (
+                <Button variant="outline" onClick={onViewReturns}>查看还回单</Button>
+              )}
+              <Button
+                variant="outline"
+                disabled={!operations.active || entry.phase === "checking"}
+                onClick={() => void operations.check(entry.id)}
+              >
+                {entry.phase === "checking" ? "正在核对…" : "核对操作结果"}
+              </Button>
+            </div>
           </div>
         </Notice>
       ))}

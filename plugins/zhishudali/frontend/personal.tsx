@@ -1,5 +1,5 @@
 import { useCallback, useState, type ReactNode } from "react"
-import { ClipboardList, Heart, Loader2, MapPin, ShoppingCart, Ticket } from "lucide-react"
+import { BookOpen, ClipboardList, Heart, Loader2, MapPin, ShoppingCart, Ticket } from "lucide-react"
 import { Badge } from "@shared/components/ui/badge"
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@shared/components/ui/tabs"
 import { AddressesPane } from "./address"
@@ -8,14 +8,17 @@ import { CartPane, LibraryMark } from "./cart"
 import { CheckoutPage } from "./checkout"
 import { BookCard, BookListSkeleton, type OpenBook } from "./catalog"
 import { loanLabel } from "./library-model"
+import { LoansPane, type ReturnDraft } from "./loans"
 import { memberWriteError, OperationNotice, type MemberOperations } from "./member-operations"
 import { OrdersPane } from "./orders"
 import type { Receipts } from "./receipts"
+import { ReturnPage } from "./returns"
 import type { AvailableCoupon, BookSummary, CartKey, CouponLists, Items, Library, MyCoupon } from "./types"
 import { Button, Loading, Notice, PersonalEmptyState, Retry, useScrollPosition } from "./ui"
 
 const sections = [
   { id: "cart", label: "借书车", icon: ShoppingCart },
+  { id: "loans", label: "当前借阅", icon: BookOpen },
   { id: "orders", label: "我的订单", icon: ClipboardList },
   { id: "favorites", label: "收藏", icon: Heart },
   { id: "coupons", label: "优惠券", icon: Ticket },
@@ -118,12 +121,7 @@ function FavoritesPane({
   )
 }
 
-const couponStatuses: Record<
-  Exclude<AvailableCoupon["status"], "eligible"> | MyCoupon["status"],
-  string
-> = {
-  usable: "可使用",
-  used_up: "已用完",
+const couponStatuses: Record<Exclude<AvailableCoupon["status"], "eligible">, string> = {
   sold_out: "已领完",
   limit_reached: "已达领取上限",
   upcoming: "未开始",
@@ -131,13 +129,17 @@ const couponStatuses: Record<
   unknown: "状态未知",
 }
 
-function CouponTicket({ coupon }: { coupon: AvailableCoupon | MyCoupon }) {
+function CouponTicket({ coupon, renderClaim }: {
+  coupon: AvailableCoupon | MyCoupon
+  renderClaim?: (coupon: AvailableCoupon) => ReactNode
+}) {
   const owned = "remaining" in coupon
-  const quantity = owned ? (coupon.status === "usable" ? coupon.remaining : 0) : coupon.stock
+  const usableQuantity = owned && coupon.status === "usable" ? coupon.remaining : 0
   const { beginDate, endDate } = coupon
   return (
     <li className="zsd-coupon-ticket" data-status={coupon.status}>
       <div className="zsd-coupon-body">
+        <h3>{coupon.title}</h3>
         {coupon.libraryName && (
           <div className="zsd-coupon-library">
             <span className="zsd-cart-library-icon">
@@ -146,7 +148,6 @@ function CouponTicket({ coupon }: { coupon: AvailableCoupon | MyCoupon }) {
             <strong>{coupon.libraryName}</strong>
           </div>
         )}
-        <h3>{coupon.title}</h3>
         {(beginDate || endDate) && (
           <p className="zsd-muted zsd-coupon-validity">
             <span>有效期</span>{" "}
@@ -165,37 +166,46 @@ function CouponTicket({ coupon }: { coupon: AvailableCoupon | MyCoupon }) {
         )}
       </div>
       <div className="zsd-coupon-stub">
-        <div className="zsd-coupon-quantity">
-          <p className="zsd-muted">{owned ? "可用" : "本期剩余"}</p>
-          <p>
-            <strong>{quantity.toLocaleString("zh-CN")}</strong> 张
-          </p>
-        </div>
-        {coupon.status === "eligible" ? (
-          <p className="zsd-muted zsd-coupon-channel">
-            <span>仅在官方</span>
-            <wbr />
-            <span>小程序领取</span>
+        {owned ? (
+          <p className="zsd-muted zsd-coupon-quantity">
+            <strong>{usableQuantity.toLocaleString("zh-CN")}张</strong>
+            <span>{usableQuantity > 0 ? "可用数量" : "可用"}</span>
           </p>
         ) : (
-          <Badge className="zsd-coupon-status" variant={coupon.status === "usable" ? "secondary" : "outline"}>
-            {couponStatuses[coupon.status]}
-          </Badge>
+          <>
+            {coupon.status === "eligible" ? (
+              renderClaim?.(coupon) ?? (
+                <p className="zsd-muted zsd-coupon-channel">
+                  <span>仅在官方</span>
+                  <wbr />
+                  <span>小程序领取</span>
+                </p>
+              )
+            ) : (
+              <Badge className="zsd-coupon-status" variant="outline">
+                {couponStatuses[coupon.status]}
+              </Badge>
+            )}
+            <p className="zsd-muted zsd-coupon-stock">
+              剩余{coupon.stock.toLocaleString("zh-CN")}张
+            </p>
+          </>
         )}
       </div>
     </li>
   )
 }
 
-function CouponList({ coupons, emptyTitle }: {
+function CouponList({ coupons, emptyTitle, renderClaim }: {
   coupons: (AvailableCoupon | MyCoupon)[]
   emptyTitle: string
+  renderClaim?: (coupon: AvailableCoupon) => ReactNode
 }) {
   if (!coupons.length) return <PersonalEmptyState title={emptyTitle} />
   return (
     <ul className="zsd-coupon-list" role="list">
       {coupons.map((coupon) => (
-        <CouponTicket key={coupon.id} coupon={coupon} />
+        <CouponTicket key={coupon.id} coupon={coupon} renderClaim={renderClaim} />
       ))}
     </ul>
   )
@@ -204,15 +214,63 @@ function CouponList({ coupons, emptyTitle }: {
 function CouponsPane({
   api,
   active,
-  revision,
+  operations,
+  receiptsRevision,
+  notify,
 }: {
   api: LibraryApi
   active: boolean
-  revision: number
+  operations: MemberOperations
+  receiptsRevision: number
+  notify: (message: string) => void
 }) {
-  const load = useCallback(() => api.get<CouponLists>("member/coupons"), [api, revision])
+  const load = useCallback(
+    () => api.get<CouponLists>("member/coupons"),
+    [api, operations.revision, receiptsRevision],
+  )
   const result = useResource(load, active)
   const data = result.data
+  const [error, setError] = useState("")
+  const [claimingId, setClaimingId] = useState("")
+  const canClaim = (coupon: AvailableCoupon) =>
+    active && data?.claimEnabled === true && coupon.status === "eligible" &&
+    !claimingId && !result.loading && !result.error &&
+    operations.canWrite("member/coupons/claim", { id: coupon.id })
+
+  async function claim(coupon: AvailableCoupon) {
+    if (!canClaim(coupon)) return
+    setClaimingId(coupon.id)
+    setError("")
+    try {
+      await operations.write("member/coupons/claim", { id: coupon.id })
+      if (api.isCurrent()) notify("已领取优惠券。")
+    } catch (cause) {
+      if (api.isCurrent()) {
+        const message = memberWriteError(cause)
+        setError(message)
+        if (message) result.refresh()
+      }
+    } finally {
+      if (api.isCurrent()) setClaimingId("")
+    }
+  }
+
+  function renderClaim(coupon: AvailableCoupon) {
+    const claiming = claimingId === coupon.id
+    return (
+      <Button
+        className="zsd-coupon-claim"
+        size="sm"
+        aria-label={`领取「${coupon.title}」`}
+        aria-busy={claiming || undefined}
+        disabled={!canClaim(coupon)}
+        onClick={() => void claim(coupon)}
+      >
+        {claiming ? "领取中…" : "领取"}
+      </Button>
+    )
+  }
+
   return (
     <div className="zsd-stack zsd-coupons">
       <h2>优惠券</h2>
@@ -232,8 +290,15 @@ function CouponsPane({
         </TabsList>
         {result.loading && !data && <Loading label="正在读取优惠券…" />}
         {result.error && <Retry message={result.error} onRetry={result.refresh} />}
+        {error && <Notice error>{error}</Notice>}
         <TabsContent value="available">
-          {data && <CouponList coupons={data.available} emptyTitle="暂无可领取的优惠券" />}
+          {data && (
+            <CouponList
+              coupons={data.available}
+              emptyTitle="暂无可领取的优惠券"
+              renderClaim={data.claimEnabled === true ? renderClaim : undefined}
+            />
+          )}
         </TabsContent>
         <TabsContent value="mine">
           {data && <CouponList coupons={data.mine} emptyTitle="暂无已领取的优惠券" />}
@@ -286,17 +351,29 @@ export function MyPane({
 }) {
   const [section, setSection] = useState<Section>("cart")
   const [checkout, setCheckout] = useState<{ items: CartKey[]; anchor: HTMLElement }>()
+  const [returnBooking, setReturnBooking] = useState<ReturnDraft>()
+  const [returnOrdersVisit, setReturnOrdersVisit] = useState(0)
+  const confirming = !!checkout || !!returnBooking
+
+  function showReturnOrders() {
+    setReturnBooking(undefined)
+    setReturnOrdersVisit((visit) => visit + 1)
+    setSection("orders")
+  }
+
   return (
     <div className="zsd-my-screen">
-      <div className="zsd-my">
+      <div className="zsd-my" data-return-confirmation={returnBooking ? "" : undefined}>
       <nav className="zsd-my-nav" aria-label="个人图书馆">
         {sections.map(({ id, label, icon: Icon }) => (
           <Button
             key={id}
             variant="sidebar-navigation"
             aria-current={id === section ? "page" : undefined}
+            disabled={!!returnBooking && operations.busy}
             onClick={() => {
               setCheckout(undefined)
+              setReturnBooking(undefined)
               setSection(id)
             }}
           >
@@ -319,10 +396,27 @@ export function MyPane({
             notify={notify}
           />
         )}
-        <div className="zsd-personal-notice" hidden={!!checkout}>
-          <OperationNotice operations={operations} />
+        {returnBooking && (
+          <ReturnPage
+            api={api}
+            active={active}
+            items={returnBooking.items}
+            operations={operations}
+            returnFocus={returnBooking.anchor}
+            onClose={() => setReturnBooking(undefined)}
+            onLoansChanged={returnBooking.clearSelection}
+            onBooked={() => {
+              returnBooking.clearSelection()
+              showReturnOrders()
+            }}
+            onViewOrders={showReturnOrders}
+            notify={notify}
+          />
+        )}
+        <div className="zsd-personal-notice" hidden={confirming}>
+          <OperationNotice operations={operations} onViewReturns={showReturnOrders} />
         </div>
-        <section className="zsd-pane" hidden={!!checkout || section !== "cart"}>
+        <section className="zsd-pane" hidden={confirming || section !== "cart"}>
           <CartPane
             api={api}
             active={active && section === "cart"}
@@ -336,8 +430,23 @@ export function MyPane({
             }}
           />
         </section>
-        <section className="zsd-pane" hidden={!!checkout || section !== "orders"}>
-          <OrdersPane api={api} active={active && section === "orders"} receipts={receipts} />
+        <section className="zsd-pane" hidden={confirming || section !== "loans"}>
+          <LoansPane
+            api={api}
+            active={active && section === "loans" && !returnBooking}
+            operations={operations}
+            notify={notify}
+            onReturn={setReturnBooking}
+          />
+        </section>
+        <section className="zsd-pane" hidden={confirming || section !== "orders"}>
+          <OrdersPane
+            key={returnOrdersVisit}
+            api={api}
+            active={active && section === "orders"}
+            receipts={receipts}
+            initialType={returnOrdersVisit ? "2" : "1"}
+          />
         </section>
         <ScrollSection name="favorites" selected={section} active={active}>
           <FavoritesPane
@@ -352,7 +461,9 @@ export function MyPane({
           <CouponsPane
             api={api}
             active={active && section === "coupons"}
-            revision={receipts.revision}
+            operations={operations}
+            receiptsRevision={receipts.revision}
+            notify={notify}
           />
         </ScrollSection>
         <ScrollSection name="addresses" selected={section} active={active}>

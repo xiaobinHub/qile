@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Badge } from "@shared/components/ui/badge"
 import { errorText, RequestError, useResource, type LibraryApi } from "./api"
 import type { Items, Quote, Receipt } from "./types"
-import { Button, Loading, Notice, Retry } from "./ui"
+import { Button, Notice, Retry } from "./ui"
 
 const preDispatchRejections = new Set([
   "ORDER_QUOTE_EXPIRED",
@@ -27,6 +27,7 @@ const labels: Record<Receipt["status"], string> = {
   rejected: "借阅订单未提交",
 }
 const receiptPath = (id: string) => `checkout/status/${encodeURIComponent(id)}`
+const receiptCacheDurationMs = 30_000
 const uncheckedMessage = "提交响应未收到，请查询本次借阅结果。"
 
 function uncheckedReceipt(id: string, count: number): Receipt {
@@ -380,19 +381,35 @@ export function ReceiptList({
   active: boolean
   receipts: Receipts
 }) {
-  const load = useCallback(
-    () => api.get<Items<Receipt>>("checkout/receipts"),
-    [api, receipts.revision],
-  )
+  const load = useMemo(() => {
+    let request: Promise<Items<Receipt>> | undefined
+    let receivedAt: number | undefined
+    return () => {
+      if (request && (receivedAt === undefined || Date.now() - receivedAt < receiptCacheDurationMs))
+        return request
+
+      receivedAt = undefined
+      request = api.get<Items<Receipt>>("checkout/receipts").then(
+        (data) => {
+          receivedAt = Date.now()
+          return data
+        },
+        (error: unknown) => {
+          request = undefined
+          throw error
+        },
+      )
+      return request
+    }
+  }, [api, receipts.revision])
   const resource = useResource(load, active)
   if (!active) return null
   const items = new Map(resource.data?.items.map((item) => [item.id, item]) ?? [])
   for (const receipt of Object.values(receipts.local)) items.set(receipt.id, receipt)
-  if (!items.size && !resource.error && !resource.loading) return null
+  if (!items.size && !resource.error) return null
   return (
     <section className="zsd-stack" aria-label="借阅提交回执">
       <h2>借阅提交回执</h2>
-      {resource.loading && !resource.data && <Loading label="正在读取待处理回执…" />}
       {resource.error && <Retry message={resource.error} onRetry={resource.refresh} />}
       {[...items.values()].map((receipt) => (
         <ReceiptCard key={receipt.id} receipt={receipt} receipts={receipts} />

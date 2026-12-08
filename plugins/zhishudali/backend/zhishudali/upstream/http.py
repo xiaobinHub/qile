@@ -16,6 +16,7 @@ from .errors import LibraryError, expired, invalid, malformed, unconfirmed
 HOST = "s.fslib.com.cn"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_BYTES = 128 * 1024
+_NO_PAYLOAD = object()
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36 "
@@ -35,12 +36,15 @@ _REJECTIONS = {
     "queryByOpenid": "图书馆未能完成读者身份核验。",
     "queryCart": "图书馆未能读取借书车列表。",
     "queryCollect": "图书馆未能读取收藏列表。",
+    "queryMyLoanBook": "图书馆未能读取当前借阅，请稍后重试。",
+    "jdPreCheck": "图书馆暂时无法安排上门取件，请检查寄件地址或更换收件书库。",
     "queryOrders": "图书馆未能读取订单列表，请稍后重试。",
     "queryTrace": "图书馆未能读取物流轨迹，请稍后重试。",
     "login": "登录未成功，请核对证号、密码和验证码。",
     "queryHoldings": "图书馆未能读取馆藏册次。",
     "getUserInfo": "图书馆未能读取读者状态。",
     "addToCollect": "图书馆拒绝此次加入收藏。",
+    "addToMyCoupons": "图书馆未能领取这张优惠券，请查看最新领取状态。",
 }
 _AMBIGUOUS = {
     "UPSTREAM_NETWORK", "UPSTREAM_TIMEOUT", "UPSTREAM_SERVER",
@@ -224,6 +228,10 @@ def _response_data(status, raw, operation, read):
         if code == 0 and isinstance(message, str) and message.startswith("书车中已存在"):
             raise LibraryError("CART_DUPLICATE", "该册可能已在借书车中，正在核对。")
         raise LibraryError("CART_ADD_REJECTED", "图书馆拒绝此次加入借书车，请核对馆藏和账号状态。")
+    if operation == "renew":
+        if code == 0 and value.get("message") == "超过最大可续借次数，不能续借":
+            raise LibraryError("LOAN_RENEW_LIMIT", "超过最大可续借次数，不能续借。")
+        raise LibraryError("LOAN_RENEW_REJECTED", "图书馆拒绝为本册续借。")
     if operation == "login":
         raise LibraryError("LOGIN_REJECTED", _REJECTIONS[operation])
     if operation == "insertOrQuery":
@@ -288,10 +296,10 @@ class LibraryHTTP:
         finally:
             self.deadline.reset(scope)
 
-    def request(self, path, *, token=None, payload=None, method=None, read=True, before_write=None,
+    def request(self, path, *, token=None, payload=_NO_PAYLOAD, method=None, read=True, before_write=None,
                 total_timeout=None):
         body = None
-        if payload is not None:
+        if payload is not _NO_PAYLOAD:
             try:
                 body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
             except (TypeError, ValueError, RecursionError):

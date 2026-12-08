@@ -36,7 +36,9 @@ from lele_plugin_sdk.bridge import BridgeError
 from zhishudali import handle
 from zhishudali.auth import stamp
 from zhishudali.journal import Journal, digest
+from zhishudali.member_writes import _resource_keys
 from zhishudali.upstream import LibraryError
+from zhishudali.upstream.loans import RENEW_LOANS, RETURN_LOANS, loan_key
 from zhishudali.upstream.values import COVER_HOSTS, safe_cover
 
 LIB_A, LIB_B = 'FS001FG001', 'FS001FG053'
@@ -107,6 +109,10 @@ class Library:
         return [{'couponrecno': key, 'rdrrecno': reader_no, 'title': '测试券', 'libid': library, 'libname': '测试书库',
                  'begdate': 20200101, 'enddate': 20991231, 'type': '3', 'paymentamount': money, 'total': 2, 'surplus': 1}
                 for key, library, money in rows]
+
+    @staticmethod
+    def now():
+        return datetime.now(timezone.utc).timestamp()
 
     def insert_order(self, token, reader_id, groups):
         self.before_write()
@@ -298,6 +304,95 @@ class LibraryRuntimeTests(DatabaseFixture):
             self.call('private.get', {'collection': 'library-binding', 'recordId': 'current'})
         self.assertEqual(self.request('auth/disconnect', {'bindingRevision': active['bindingRevision']})['status'], 'unbound')
 
+    def test_remembered_login_saves_only_after_success_and_refills_for_the_owner(self):
+        request = self.login_request() | {'openid': self.client.binding['openid'], 'rememberLogin': True}
+        records = lambda: self.sql('SELECT payload FROM lele.plugin_private_records WHERE child_id=%s AND collection=%s',
+                                   (self.child_id, library_sessions.REMEMBERED))
+        with patch.object(self.client, 'login', side_effect=LibraryError('LOGIN_CAPTCHA_REJECTED', '验证码不正确。')):
+            with self.assertRaises(LibraryError):
+                self.request('auth/login', request)
+        self.assertEqual(records(), [])
+        self.sql('UPDATE lele.plugin_private_records SET expires_at=now() WHERE child_id=%s AND collection=%s',
+                 (self.child_id, library_sessions.CHALLENGE))
+        request = self.login_request() | {'openid': request['openid'], 'rememberLogin': True}
+        connected = self.request('auth/login', request)
+        encoded = library_sessions._password(request['password'])
+        stored, = records()
+        for value in (request['username'], request['password'], encoded):
+            self.assertNotIn(value, json.dumps(stored))
+            self.assertNotIn(value, json.dumps(connected))
+
+        self.sql("UPDATE lele.plugin_credentials SET expires_at=now()-interval '1 second' WHERE child_id=%s", (self.child_id,))
+        self.assertEqual(self.request('auth/status')['status'], 'reconnect_required')
+        captcha = self.request('auth/captcha', {'bindingRevision': connected['bindingRevision']})
+        self.assertEqual(captcha['rememberedUsername'], request['username'])
+        self.assertNotIn(request['password'], json.dumps(captcha))
+        self.assertNotIn(encoded, json.dumps(captcha))
+        self.assertNotIn('rememberedUsername', self.call('library.get', {}))
+        reveal = {'bindingRevision': connected['bindingRevision'], 'username': request['username']}
+        self.assertEqual(self.request('auth/reveal-password', reveal), {'password': request['password']})
+        with self.assertRaises(BridgeError) as caught:
+            self.request('auth/reveal-password', reveal | {'username': 'different-card'})
+        self.assertEqual(caught.exception.code, 'SAVED_LOGIN_UNAVAILABLE')
+        with self.assertRaises(BridgeError) as caught:
+            self.request('auth/reveal-password', reveal | {'bindingRevision': connected['bindingRevision'] - 1})
+        self.assertEqual(caught.exception.code, 'BINDING_CHANGED')
+        next_login = request | {'challengeId': captcha['challengeId'], 'bindingRevision': connected['bindingRevision'],
+                                'useSavedPassword': True}
+        next_login.pop('password')
+        with patch.object(self.client, 'login', wraps=self.client.login) as upstream:
+            with self.assertRaises(BridgeError) as caught:
+                self.request('auth/login', next_login | {'username': 'different-card'})
+            self.assertEqual(caught.exception.code, 'SAVED_LOGIN_UNAVAILABLE')
+            upstream.assert_not_called()
+            connected = self.request('auth/login', next_login)
+            self.assertEqual(upstream.call_args.args[1], encoded)
+
+        disconnected = self.request('auth/disconnect', {'bindingRevision': connected['bindingRevision']})
+        revision = {'bindingRevision': disconnected['bindingRevision']}
+        next_captcha = self.request('auth/captcha', revision)
+        self.assertEqual(next_captcha['rememberedUsername'], request['username'])
+        self.request('auth/forget-login', revision)
+        self.assertEqual(records(), [])
+        with self.assertRaises(BridgeError) as caught:
+            self.request('auth/reveal-password', reveal | revision)
+        self.assertEqual(caught.exception.code, 'SAVED_LOGIN_UNAVAILABLE')
+        with self.assertRaises(BridgeError) as caught:
+            self.request('auth/login', next_login | revision | {'challengeId': next_captcha['challengeId']})
+        self.assertEqual(caught.exception.code, 'SAVED_LOGIN_UNAVAILABLE')
+
+    def test_remembered_login_is_private_and_replaced_only_after_success(self):
+        request = self.login_request() | {'openid': self.client.binding['openid'], 'rememberLogin': True}
+        self.request('auth/login', request)
+        request = self.login_request() | {'openid': self.client.binding['openid'], 'rememberLogin': True,
+                                          'password': 'replacement-fixture-password'}
+        replacement = library_sessions._password(request['password'])
+        with patch.object(self.client, 'login', wraps=self.client.login) as upstream:
+            self.request('auth/login', request)
+            self.assertEqual(upstream.call_args.args[1], replacement)
+        request = self.login_request() | {'openid': self.client.binding['openid'], 'rememberLogin': True,
+                                          'useSavedPassword': True}
+        request.pop('password')
+        with patch.object(self.client, 'login', wraps=self.client.login) as upstream:
+            self.request('auth/login', request)
+            self.assertEqual(upstream.call_args.args[1], replacement)
+        with self.assertRaises(BridgeError) as caught:
+            self.call('private.get', {'collection': library_sessions.REMEMBERED, 'recordId': self.user_id})
+        self.assertEqual(caught.exception.code, 'plugin_capability_denied')
+
+        sibling = self.sibling_context()
+        sibling_context = self.context_data | sibling
+        sibling_status = self.call('library.get', {}, context=sibling_context)
+        sibling_captcha = self.call('library.challenge', {'bindingRevision': sibling_status['bindingRevision']}, context=sibling_context)
+        self.assertNotIn('rememberedUsername', sibling_captcha)
+        with self.assertRaises(BridgeError) as caught:
+            self.call('library.reveal-password', {'bindingRevision': sibling_status['bindingRevision'],
+                                                 'username': request['username']}, context=sibling_context)
+        self.assertEqual(caught.exception.code, 'SAVED_LOGIN_UNAVAILABLE')
+        self.assertTrue(configure_binding(self.service, self.child_id, {'readerId': '123', 'openid': 'operator-fixture-openid'}, apply=True)['applied'])
+        self.assertEqual(self.sql('SELECT 1 FROM lele.plugin_private_records WHERE child_id=%s AND collection=%s',
+                                  (self.child_id, library_sessions.REMEMBERED)), [])
+
     def test_first_login_saves_the_official_binding_and_reuses_it_on_reconnect(self):
         self.remove_fixture_binding()
         self.assertFalse(self.request('auth/status')['configured'])
@@ -401,7 +496,8 @@ class LibraryRuntimeTests(DatabaseFixture):
         self.assertEqual(self.sql("SELECT state FROM lele.plugin_credentials WHERE child_id=%s", (self.child_id,)), [])
 
     def test_members_share_connection_while_only_owner_can_replace_it(self):
-        self.login()
+        request = self.login_request() | {'openid': self.client.binding['openid'], 'rememberLogin': True}
+        self.request('auth/login', request)
         member = str(uuid.uuid4())
         self.sql("INSERT INTO lele.users(id,login_name,nickname,password_hash,role,status) VALUES(%s,%s,'成员','unused','parent','active')",
                  (member, 'member-' + member))
@@ -412,9 +508,11 @@ class LibraryRuntimeTests(DatabaseFixture):
         self.assertEqual(active['status'], 'connected')
         self.assertFalse(active['canManageConnection'])
         self.assertNotIn(self.client.binding['openid'], json.dumps(active))
-        with self.assertRaises(BridgeError) as caught:
-            self.request('auth/captcha', {'bindingRevision': active['bindingRevision']})
-        self.assertEqual(caught.exception.code, 'OWNER_REQUIRED')
+        self.assertNotIn('rememberedUsername', active)
+        for path in ('auth/captcha', 'auth/forget-login', 'auth/login', 'auth/reveal-password'):
+            with self.assertRaises(BridgeError) as caught:
+                self.request(path, request | {'bindingRevision': active['bindingRevision']})
+            self.assertEqual(caught.exception.code, 'OWNER_REQUIRED')
         self.sql('DELETE FROM lele.memberships WHERE child_id=%s AND user_id=%s', (self.child_id, member))
         with self.assertRaises(BridgeError):
             self.request('auth/status')
@@ -564,6 +662,125 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
         self.assertEqual(self.client.removals, [[701]])
         self.request('member/cart/remove', fresh_row | {'operationId': str(uuid.uuid4())})
         self.assertEqual(self.client.removals, [[701], [901]])
+
+    def test_coupon_claim_reconciles_a_lost_response_without_sending_again(self):
+        self.login()
+        rows = self.client.coupons_mine('', '501')
+        available = [rows[0] | {'recno': 31, 'total': 20, 'available': 3, 'limitnum': 3}]
+        identifier = str(uuid.uuid4())
+        selection = {'id': '31', 'operationId': identifier}
+        writes = []
+
+        def lose_claim_response(token, coupon_id):
+            self.client._session(token)
+            self.client.before_write()
+            writes.append(coupon_id)
+            raise LibraryError('ACTION_UNCONFIRMED', '模拟领券响应丢失。', uncertain=True)
+
+        with patch.object(self.client, 'available_coupons', return_value=available, create=True), \
+                patch.object(self.client, 'claim_coupon', side_effect=lose_claim_response, create=True):
+            with self.assertRaises(LibraryError) as missing:
+                self.request('member/coupons/claim', selection | {'id': '32', 'operationId': str(uuid.uuid4())})
+            self.assertEqual(missing.exception.code, 'COUPON_UNAVAILABLE')
+            self.assertEqual(writes, [])
+
+            with self.assertRaises(LibraryError) as lost:
+                self.request('member/coupons/claim', selection)
+            self.assertEqual((lost.exception.code, lost.exception.operation_id), ('ACTION_UNCONFIRMED', identifier))
+            path = f'member/operations/{identifier}'
+            self.assertEqual(self.request(path)['state'], 'uncertain')
+            conflicts = self.request('member/operations/conflicts', {'coupons': [{'id': '31'}, {'id': '32'}]})['items']
+            self.assertEqual([(item['operationId'], item['pendingTargets']) for item in conflicts],
+                             [(identifier, [{'id': '31'}])])
+            with self.assertRaises(BridgeError) as blocked:
+                self.request('member/coupons/claim', selection | {'operationId': str(uuid.uuid4())})
+            self.assertEqual(blocked.exception.code, 'MEMBER_TARGET_PENDING')
+            self.assertEqual(writes, ['31'])
+
+            after = [rows[0] | {'total': 3, 'surplus': 2}, *rows[1:]]
+            with patch.object(self.client, 'coupons_mine', return_value=after):
+                self.assertEqual(self.request(path)['state'], 'succeeded')
+                self.assertEqual(self.request('member/coupons/claim', selection), {'ok': True})
+                with self.assertRaises(LibraryError) as limit:
+                    self.request('member/coupons/claim', selection | {'operationId': str(uuid.uuid4())})
+                self.assertEqual(limit.exception.code, 'COUPON_UNAVAILABLE')
+            self.assertEqual(writes, ['31'])
+
+        closed = self.request('member/operations/close-if-unstarted', {
+            'operationId': str(uuid.uuid4()), 'path': 'member/coupons/claim',
+        })
+        self.assertEqual(closed['state'], 'cancelled')
+
+    def test_loan_renewal_fences_only_the_copy_with_an_uncertain_submission(self):
+        self.login()
+        rows = [dict(barcode=f'FS100{num}', readerRecno='501', loandate=20261201, retudate=20261231,
+                     renewnum=0, status='c', title='测试借阅书') for num in (1, 2)]
+        path = 'member/loans/renew'
+        writes = []
+
+        def renew(token, barcode):
+            self.client._session(token)
+            self.client.before_write()
+            writes.append(barcode)
+            if barcode == rows[0]['barcode']:
+                raise LibraryError('ACTION_UNCONFIRMED', '模拟续借响应丢失。', uncertain=True)
+
+        with patch.object(self.client, 'loan_page', create=True, side_effect=lambda *_: {'list': rows, 'total': len(rows)}), \
+                patch.object(self.client, 'renew_loan', create=True, side_effect=renew):
+            first, second = map(loan_key, self.request('member/loans')['items'])
+            identifier = str(uuid.uuid4())
+            body = {'operationId': identifier, 'items': [first, second]}
+            result = self.request(path, body)
+            self.assertEqual([item['state'] for item in result['items']], ['uncertain', 'not_submitted'])
+            lookup = {'loans': [{'barcode': first['barcode']}]}
+            self.assertEqual(self.request('member/operations/conflicts', lookup)['items'][0]['operationId'], identifier)
+            with self.assertRaises(BridgeError) as blocked:
+                self.request(path, {'operationId': str(uuid.uuid4()), 'items': [first]})
+            self.assertEqual(blocked.exception.code, 'MEMBER_TARGET_PENDING')
+            self.assertEqual(self.request(path, {'operationId': str(uuid.uuid4()), 'items': [second]})['items'][0]['state'], 'succeeded')
+            rows[0].update(renewnum=1, retudate=20270131)
+            status = self.request(f'member/operations/{identifier}')
+            self.assertFalse(status['uncertain'])
+            self.assertEqual(status['pendingTargets'], [])
+            self.assertEqual(self.request('member/operations/conflicts', lookup)['items'], [])
+            self.assertEqual([item['state'] for item in self.request(path, body)['items']], ['succeeded', 'not_submitted'])
+            self.assertEqual(writes, [first['barcode'], second['barcode']])
+
+    def test_return_admission_blocks_parallel_replays_and_later_resubmission_of_the_same_loan(self):
+        self.login()
+        journal = Journal(self.call, self.call('library.get', {}), float('inf'))
+        loan = {'barcode': 'FS-TEST-COPY', 'loanDate': '2030-01-01', 'dueDate': '2030-02-01', 'renewCount': 0}
+        renewed = loan | {'dueDate': '2030-03-01', 'renewCount': 1}
+
+        def begin(path, target, identifier=None):
+            identifier = identifier or str(uuid.uuid4())
+            return journal.begin(identifier, 'library-member', {'path': path, 'digest': digest([identifier, target])},
+                                 _resource_keys(path, [target]), baseline={'targets': [target]})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(begin, RETURN_LOANS, loan) for _ in range(2)]
+            admitted = [future.result()['operation'] for future in futures if future.exception() is None]
+            rejected = [future.exception().code for future in futures if future.exception() is not None]
+        operation, = admitted
+        self.assertEqual(rejected, ['OPERATION_IN_PROGRESS'])
+        self.assertFalse(begin(RETURN_LOANS, loan, operation['operationId'])['mayExecute'])
+        journal.guard(operation)
+        journal.update(operation, 'operation.finish', stage='complete', state='succeeded', result={'pendingResourceKeys': []})
+        with self.assertRaises(BridgeError) as duplicate:
+            begin(RETURN_LOANS, renewed)
+        self.assertEqual(duplicate.exception.code, 'RETURN_ALREADY_BOOKED')
+
+        future_loan = renewed | {'loanDate': '2030-04-01', 'dueDate': '2030-05-01', 'renewCount': 0}
+        new_operation = begin(RETURN_LOANS, future_loan)['operation']
+        journal.guard(new_operation)
+        journal.update(new_operation, 'operation.finish', stage='complete', state='uncertain',
+                       result={'pendingResourceKeys': _resource_keys(RETURN_LOANS, [future_loan])})
+        for path in (RETURN_LOANS, RENEW_LOANS):
+            with self.subTest(path=path), self.assertRaises(BridgeError) as pending:
+                begin(path, future_loan)
+            self.assertEqual(pending.exception.code, 'MEMBER_TARGET_PENDING')
+        lookup = self.request('member/operations/conflicts', {'loans': [{'barcode': loan['barcode']}]})
+        self.assertEqual(lookup['items'][0]['operationId'], new_operation['operationId'])
 
     def test_final_member_dispatch_check_refuses_without_locking_the_unsent_item(self):
         self.login()

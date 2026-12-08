@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 
 from .errors import LibraryError, expired, invalid, malformed
 from .http import LibraryHTTP
-from .values import LIBRARY_CODE, MAX_CART_BATCH, OPENID, READER_ID, RECORD_ID, UNSAFE_TEXT, WAYBILL, count, identifier
+from .values import LIBRARY_CODE, LOAN_BARCODE, MAX_CART_BATCH, OPENID, READER_ID, RECORD_ID, UNSAFE_TEXT, WAYBILL, count, identifier
 
 
 _JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
@@ -355,9 +355,11 @@ class LibraryClient:
     def addresses(self, token, readerNo):
         return self._request(token, "/readeraddress/queryAll/" + self._owner(token, readerNo, "reader_no"))
 
-    def coupons_mine(self, token, readerNo):
+    def coupons_mine(self, token, readerNo, *, library_code=None):
         reader_no = self._owner(token, readerNo, "reader_no")
-        return self._request(token, "/reader/queryMyCoupons?" + urlencode({"rdrrecno": reader_no}))
+        query = ({"rdrrecno": reader_no} if library_code is None
+                 else {"libid": _path_part(library_code, LIBRARY_CODE)})
+        return self._request(token, "/reader/queryMyCoupons?" + urlencode(query))
 
     def member_info(self, token, openid):
         if openid is None:
@@ -378,6 +380,18 @@ class LibraryClient:
         query = urlencode({"readerType": reader_type, "cardNo": identity.card_no})
         return self._request(token, "/reader/queryAllCoupons?" + query)
 
+    def claim_coupon(self, token, coupon_id):
+        query = urlencode({"couponrecno": _path_part(coupon_id, READER_ID)})
+        return self._mutate(token, "/reader/addToMyCoupons?" + query, payload=None)
+
+    def loan_page(self, token, page, size):
+        query = urlencode({"account": self._session(token).card_no, "startPage": page, "pageSize": size})
+        return self._request(token, "/reader/queryMyLoanBook?" + query)
+
+    def renew_loan(self, token, barcode):
+        query = urlencode({"barcode": _path_part(barcode, LOAN_BARCODE)})
+        return self._mutate(token, "/reader/renew?" + query, payload=None)
+
     def order_history(self, token, reader_no, query):
         reader_no = self._owner(token, reader_no, "reader_no")
         params = {"orderBy": "createtime desc", "pageSize": query["pageSize"], "pageNum": query["page"]}
@@ -391,6 +405,9 @@ class LibraryClient:
         return self._request(
             token, "/jd/queryTrace", payload={"waybillCode": _path_part(waybill, WAYBILL), "orderOrigin": "1"},
         )
+
+    def pickup_options(self, token, delivery):
+        return self._request(token, "/order/jdPreCheck", payload=delivery)
 
     def insert_order(self, token, readerId, groups):
         reader_id = self._owner(token, readerId, "reader_id")

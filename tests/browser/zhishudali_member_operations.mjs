@@ -28,6 +28,27 @@ const address = {
 }
 const alternate = { ...address, id: "12", name: "样例乙", isDefault: false }
 const coupon = { id: "21", libraryCode: "A", title: "测试免邮券", remaining: 1 }
+const loans = [
+  { barcode: "FS1001", title: "测试绘本", dueDate: "2030-01-18", renewCount: 0, status: "on_loan" },
+  { barcode: "FS1002", title: "测试故事集", dueDate: "2030-01-19", renewCount: 1, status: "renewed" },
+  { barcode: "FS1003", title: "测试自然图鉴", dueDate: "2029-12-20", renewCount: 0, status: "overdue", volume: "3:2" },
+].map((loan) => ({ author: "测试作者", volume: "1:1", cover: "", loanDate: "2029-12-15", ...loan }))
+const renewalWrites = []
+const returnWrites = []
+const returnLibraries = [
+  { code: "FS001FG053", name: "样例智能立库", contactName: "值班员甲", contactPhone: "075700000001", address: "样例馆一号" },
+  { code: "FS001FG001", name: "样例预借书库", contactName: "值班员乙", contactPhone: "075700000002", address: "样例馆二号" },
+]
+const pickupDays = ["2030-01-03", "2030-01-04"].map((date) => ({
+  date,
+  slots: [["09", "10"], ["10", "11"]].map(([start, end]) => ({
+    startTime: `${date} ${start}:00:00`, endTime: `${date} ${end}:00:00`,
+  })),
+}))
+const returnCoupon = { ...coupon, libraryCode: returnLibraries[0].code, title: "样例还书免邮券", status: "usable" }
+const loanKey = ({ barcode, loanDate, dueDate, renewCount }) => ({ barcode, loanDate, dueDate, renewCount })
+const deliveryRevision = "b".repeat(64)
+let finishRenewal
 const cartTarget = (id) => ({ recordId: id, libraryCode: "A", volume: "1:1" })
 const memberState = () => ({
   cart: cart.map((row) => cartTarget(row.book.recordId)),
@@ -80,10 +101,50 @@ function libraryApi(path, { body = {} } = {}) {
       return ok({ items: [{ code: "A", name: "测试书库" }] })
     case "member/cart":
       return ok({ items: cart })
+    case "member/loans":
+      return ok({ items: loans, maxRenewBatch: 40, maxReturnBatch: 20 })
+    case "member/loans/renew":
+      renewalWrites.push(body.items)
+      return new Promise((resolve) => {
+        finishRenewal = () => {
+          Object.assign(loans[0], { dueDate: "2030-02-18", renewCount: 1, status: "renewed" })
+          resolve(ok({
+            items: [
+              { barcode: loans[0].barcode, state: "succeeded" },
+              { barcode: loans[1].barcode, state: "failed", message: "超过最大可续借次数，不能续借。" },
+            ],
+            pendingTargets: [],
+          }))
+        }
+      })
     case "member/favorites":
       return ok({ items: favorites })
     case "member/addresses":
       return ok({ items: [address, alternate] })
+    case "returns/context":
+      return ok({
+        items: body.items.map(({ barcode }) => ({ ...loans.find((loan) => loan.barcode === barcode), publisher: "样例出版社" })),
+        addresses: [address, alternate],
+        libraries: returnLibraries,
+      })
+    case "returns/options":
+      return ok({
+        address: [address, alternate].find(({ id }) => id === body.addressId),
+        library: returnLibraries.find(({ code }) => code === body.libraryCode),
+        days: pickupDays,
+        coupons: body.libraryCode === returnCoupon.libraryCode ? [returnCoupon] : [],
+        deliveryRevision,
+      })
+    case "member/loans/return":
+      returnWrites.push(body)
+      return ok({ ok: true })
+    case "orders/history":
+      assert.equal(body.type, "2")
+      return ok({
+        items: [{ id: "77", number: "TEST-RETURN", type: "2", status: "8", libraryName: returnLibraries[0].name,
+          createdAt: "2030-01-02 09:20:00", amount: 0, books: [] }],
+        pagination: { page: 1, pageSize: 10, total: 1, pages: 1, hasNextPage: false },
+      })
     case "checkout/context":
       return ok({ cart, addresses: [address, alternate], coupons: [coupon] })
     case "checkout/receipts":
@@ -284,13 +345,18 @@ try {
   await page.getByRole("checkbox", { name: /样书102/ }).check()
   await button("确认借书").click()
   await button("更改地址").waitFor()
-  assert.ok(await button("核对订单").isDisabled())
+  const changeButtonSize = (button) => button.evaluate((element) => {
+    const { height, paddingInlineStart, paddingInlineEnd } = getComputedStyle(element)
+    return { height, paddingInlineStart, paddingInlineEnd }
+  })
+  const checkoutChangeSize = await changeButtonSize(button("更改地址"))
+  assert.ok(await button("提交订单").isDisabled())
   await button("更改地址").click()
   const picker = page.getByRole("dialog", { name: "更换收货地址" })
   assert.ok(await picker.locator('input[value="11"]').isDisabled())
   await picker.locator('input[value="12"]').check()
   await picker.getByRole("button", { name: "使用此地址" }).click()
-  await button("核对订单").click()
+  await button("提交订单").click()
   await button("确认提交").waitFor()
   assert.ok(await button("确认提交").isEnabled())
   assert.equal(writes.length, writeCount)
@@ -419,7 +485,7 @@ try {
   await freshButton("更改地址").click()
   await fresh.getByRole("dialog", { name: "更换收货地址" }).locator('input[value="12"]').check()
   await freshButton("使用此地址").click()
-  await freshButton("核对订单").click()
+  await freshButton("提交订单").click()
   const oldCart = {
     operationId: randomUUID(),
     path: "member/cart/add",
@@ -504,11 +570,161 @@ try {
   assert.equal(writes.length, before + 3)
   assert.equal(await stale.evaluate((key) => sessionStorage.getItem(key), storageKey), null)
 
+  await staleButton("当前借阅").click()
+  const loanList = stale.locator(".zsd-loans:visible")
+  await loanList.getByText("已逾期", { exact: true }).waitFor()
+  assert.equal(await loanList.getByRole("listitem").count(), 3)
+  assert.deepEqual(await loanList.getByRole("heading", { level: 3 }).allTextContents(), [
+    "测试绘本", "测试故事集", "测试自然图鉴 · 第2册",
+  ])
+  assert.ok(await staleButton("续借").isDisabled())
+  await loanList.getByRole("checkbox", { name: "全选" }).check()
+  await loanList.getByText("已选 3 册", { exact: true }).waitFor()
+  await loanList.getByRole("checkbox", { name: /测试自然图鉴/ }).uncheck()
+  await loanList.getByText("已选 2 册", { exact: true }).waitFor()
+  await staleButton("续借").click()
+  await staleButton("续借中…").waitFor()
+  assert.ok(await staleButton("续借中…").isDisabled())
+  assert.ok(await loanList.getByRole("checkbox", { name: "全选" }).isDisabled())
+  assert.deepEqual(renewalWrites, [[
+    { barcode: "FS1001", loanDate: "2029-12-15", dueDate: "2030-01-18", renewCount: 0 },
+    { barcode: "FS1002", loanDate: "2029-12-15", dueDate: "2030-01-19", renewCount: 1 },
+  ]])
+  finishRenewal()
+  const renewalSummary = "续借成功 1 册，续借失败 1 册。"
+  await stale.waitForFunction((message) => window.notices.includes(message), renewalSummary)
+  assert.equal(await loanList.getByText(renewalSummary, { exact: true }).count(), 0)
+  await loanList.getByText("超过最大可续借次数，不能续借。", { exact: true }).waitFor()
+  await loanList.getByText("2030-02-18", { exact: true }).waitFor()
+  await loanList.getByText("已选 0 册", { exact: true }).waitFor()
+  assert.equal(await stale.evaluate((key) => sessionStorage.getItem(key), storageKey), null)
+  const statusesCentered = () => loanList.locator(".zsd-loan-row").evaluateAll((rows) =>
+    rows.every((row) => {
+      const bounds = row.getBoundingClientRect()
+      const badge = row.querySelector(".zsd-loan-status").getBoundingClientRect()
+      return Math.abs(bounds.y + bounds.height / 2 - (badge.y + badge.height / 2)) <= 1
+    }),
+  )
+  assert.ok(await statusesCentered(), "Loan statuses should be vertically centered on desktop")
+  if (process.env.LOANS_QA_SCREENSHOT) await stale.screenshot({ path: process.env.LOANS_QA_SCREENSHOT })
+  await stale.setViewportSize({ width: 390, height: 844 })
+  assert.ok(await statusesCentered(), "Loan statuses should be vertically centered on a narrow screen")
+  const footer = await loanList.locator(".zsd-loan-footer").boundingBox()
+  assert.ok(footer && footer.width <= 390 && footer.y + footer.height <= 844)
+  if (process.env.LOANS_QA_MOBILE_SCREENSHOT) await stale.screenshot({ path: process.env.LOANS_QA_MOBILE_SCREENSHOT })
+
+  const returnEntry = staleButton("预约还书")
+  assert.ok(await returnEntry.isDisabled())
+  await loanList.getByRole("checkbox", { name: /测试绘本/ }).check()
+  await loanList.getByRole("checkbox", { name: /测试故事集/ }).check()
+  await returnEntry.click()
+  const review = stale.getByRole("region", { name: "确认还书" })
+  const returnBooks = review.getByRole("region", { name: "待还图书" })
+  await returnBooks.getByRole("heading", { name: "测试绘本" }).waitFor()
+  async function verifyChangeButtonSizes() {
+    for (const name of ["更改寄件地址", "更改收件书库"]) {
+      const size = await changeButtonSize(review.getByRole("button", { name, exact: true }))
+      assert.deepEqual(size, checkoutChangeSize, name)
+    }
+  }
+  await verifyChangeButtonSizes()
+  assert.equal(await returnBooks.getByRole("listitem").count(), 2)
+  assert.ok(await review.getByRole("button", { name: "提交预约" }).isDisabled())
+  assert.equal(returnWrites.length, 0)
+
+  await review.getByRole("button", { name: "返回当前借阅" }).click()
+  await loanList.getByText("已选 2 册", { exact: true }).waitFor()
+  await returnEntry.click()
+  const chooseDelivery = async (field, value) => {
+    const label = `更改${field}`
+    await review.getByRole("button", { name: label }).click()
+    const picker = stale.getByRole("dialog", { name: label })
+    if (field === "收件书库") {
+      const { name } = returnLibraries.find((library) => library.code === value)
+      await picker.getByRole("radio", { name, exact: true }).check()
+    } else {
+      await picker.getByRole("combobox", { name: field }).selectOption(value)
+    }
+    await picker.getByRole("button", { name: "确定", exact: true }).click()
+  }
+  await chooseDelivery("寄件地址", alternate.id)
+  await review.getByText(alternate.name, { exact: true }).waitFor()
+  const libraryTrigger = review.getByRole("button", { name: "更改收件书库", exact: true })
+  const libraryPicker = stale.getByRole("dialog", { name: "更改收件书库" })
+  const firstLibrary = libraryPicker.getByRole("radio", { name: returnLibraries[0].name, exact: true })
+  const secondLibrary = libraryPicker.getByRole("radio", { name: returnLibraries[1].name, exact: true })
+  const closeLibraryPicker = async () => {
+    await libraryPicker.getByRole("button", { name: "关闭更改收件书库", exact: true }).click()
+    await libraryPicker.waitFor({ state: "hidden" })
+  }
+  await libraryTrigger.click()
+  await firstLibrary.waitFor()
+  assert.equal(await libraryPicker.getByRole("radio").count(), returnLibraries.length)
+  assert.ok(await firstLibrary.isChecked())
+  await firstLibrary.press("ArrowDown")
+  assert.ok(await secondLibrary.isChecked())
+  assert.ok(!(await firstLibrary.isChecked()))
+  await closeLibraryPicker()
+  await review.getByRole("region", { name: "收件书库" }).getByText(returnLibraries[0].name, { exact: true }).waitFor()
+  await chooseDelivery("收件书库", returnLibraries[1].code)
+  await review.getByText(/付费预约请前往佛山图书馆官方小程序/).waitFor()
+  const chooseSlot = async (day, index) => {
+    const slot = day.slots[index]
+    await review.getByRole("combobox", { name: "上门日期" }).selectOption(day.date)
+    await review.getByRole("combobox", { name: "上门时段" }).selectOption(`${slot.startTime}/${slot.endTime}`)
+    return slot
+  }
+  await chooseSlot(pickupDays[0], 0)
+  assert.ok(await review.getByRole("button", { name: "提交预约" }).isDisabled())
+  assert.equal(await review.getByText("¥0.00", { exact: true }).count(), 0)
+  assert.equal(returnWrites.length, 0)
+
+  await chooseDelivery("收件书库", returnLibraries[0].code)
+  await review.getByText(/样例还书免邮券/).waitFor()
+  const submitReturn = review.getByRole("button", { name: "提交预约" })
+  assert.ok(await submitReturn.isDisabled(), "Changing the library clears the old pickup selection")
+  const slot = await chooseSlot(pickupDays[1], 1)
+  assert.ok(await submitReturn.isEnabled())
+  await review.evaluate((element) => { element.querySelector(".zsd-return-body").scrollTop = 0 })
+  const mobileReview = await review.boundingBox()
+  const mobileSubmit = await submitReturn.boundingBox()
+  const firstReturnBook = await returnBooks.getByRole("heading", { name: "测试绘本" }).boundingBox()
+  assert.ok(mobileReview && mobileReview.width <= 390 && mobileSubmit && mobileSubmit.y + mobileSubmit.height <= 844)
+  assert.ok(firstReturnBook && firstReturnBook.y < mobileSubmit.y, "The first selected book starts within the narrow viewport")
+  const scroller = review.locator(".zsd-return-body")
+  assert.ok(await scroller.evaluate((element) => element.scrollWidth <= element.clientWidth + 1))
+  if (process.env.RETURN_QA_MOBILE_SCREENSHOT) await stale.screenshot({ path: process.env.RETURN_QA_MOBILE_SCREENSHOT })
+  await stale.setViewportSize({ width: 1309, height: 891 })
+  await verifyChangeButtonSizes()
+  if (process.env.RETURN_QA_DESKTOP_SCREENSHOT) await stale.screenshot({ path: process.env.RETURN_QA_DESKTOP_SCREENSHOT })
+  await libraryTrigger.click()
+  await firstLibrary.waitFor()
+  assert.ok(await firstLibrary.isChecked())
+  if (process.env.RETURN_QA_LIBRARY_SCREENSHOT) {
+    await libraryPicker.evaluate(async (dialog) => {
+      await Promise.allSettled(dialog.getAnimations().map((animation) => animation.finished))
+    })
+    await stale.screenshot({ path: process.env.RETURN_QA_LIBRARY_SCREENSHOT })
+  }
+  await closeLibraryPicker()
+  await submitReturn.click()
+  await stale.getByRole("radio", { name: "还回单", checked: true }).waitFor()
+  await stale.getByText("待取件", { exact: true }).waitFor()
+  await stale.waitForFunction(() => window.notices.includes("预约还书成功。"))
+  assert.equal(returnWrites.length, 1)
+  const { operationId, ...submittedReturn } = returnWrites[0]
+  assert.match(operationId, /^[0-9a-f-]{36}$/)
+  assert.deepEqual(submittedReturn, {
+    items: loans.slice(0, 2).map(loanKey), addressId: alternate.id, libraryCode: returnLibraries[0].code,
+    couponId: returnCoupon.id, pickupStartTime: slot.startTime, pickupEndTime: slot.endTime, deliveryRevision,
+  })
+  assert.equal(await stale.locator("vite-error-overlay, nextjs-portal").count(), 0)
+
   assert.deepEqual(unexpected, [])
   assert.deepEqual(errors, [])
   assert.equal(await page.locator("vite-error-overlay, nextjs-portal").count(), 0)
   console.log(
-    "PASS member targets, concurrent status, scoped checkout, reload, legacy records, partial batch and cart row replacement; 0 replays",
+    "PASS member targets, checkout, reload, cart row replacement, renewal, and desktop/mobile return booking; 0 replays",
   )
 } finally {
   await browser.close()

@@ -9,6 +9,7 @@ from .catalog import (
 )
 from .client import _same_reader
 from .errors import LibraryError, expired, invalid, malformed, unconfirmed
+from .loans import MAX_RENEW_BATCH, MAX_RETURN_BATCH, RENEW_LOANS, loan_rows, renew_targets
 from .members import (
     added_cart_id, address_payload, address_records, cart_entries, cart_key, cart_memberships, cart_records, cart_selection,
     check_list_owner,
@@ -75,6 +76,11 @@ def member_targets(path, body):
     if path == "member/favorites/remove":
         fields(body, ("recordId",), ("recordId",))
         return [{"recordId": input_id(body["recordId"], RECORD_ID)}]
+    if path == "member/coupons/claim":
+        fields(body, ("id",), ("id",))
+        return [{"id": input_id(body["id"], READER_ID)}]
+    if path == RENEW_LOANS:
+        return renew_targets(body)
     if path.startswith("member/addresses/"):
         if path == "member/addresses/save":
             fields(body, ("id", "input"), ("input",))
@@ -155,6 +161,7 @@ class LibraryView:
         self.reference_key = reference_key or token
         self.readerId = identity.reader_id
         self.readerNo = identity.reader_no
+        self.cardNo = identity.card_no
         self._openid = reader.get("openId")
         self._reader_type = reader.get("readerType")
 
@@ -165,6 +172,7 @@ class LibraryView:
             "catalog/libraries": self._libraries,
             "member/favorites": self._favorites,
             "member/cart": self._cart,
+            "member/loans": self._loans,
             "member/state": self._state,
             "member/coupons": self._coupons,
             "member/addresses": self._addresses,
@@ -203,6 +211,8 @@ class LibraryView:
                 return self._remove_book(targets[0], cart=path == "member/cart/remove", track=track)
             if path in ("member/addresses/save", "member/addresses/default", "member/addresses/remove"):
                 return self._change_address(path.rsplit("/", 1)[1], body, track)
+            if path == "member/coupons/claim":
+                return self._claim_coupon(targets[0]["id"], track)
         raise LibraryError("NOT_FOUND", "请求的接口不存在。")
 
     def _categories(self):
@@ -370,6 +380,10 @@ class LibraryView:
             raw = self.client.favorites(self.token, self.readerId)
             _complete_rows(raw)
             return favorite_entries(raw, self.readerId)
+        if path == "member/coupons/claim":
+            return self._coupons(include_available=False)["mine"]
+        if path == RENEW_LOANS:
+            return loan_rows(self.client, self.token, self.readerNo)
         return self._address_rows()
 
     def _favorites(self):
@@ -397,16 +411,28 @@ class LibraryView:
     def _state(self):
         return _state(self._favorite_rows(), self._cart_rows())
 
+    def _loans(self):
+        return {"items": self.member_rows(RENEW_LOANS), "maxRenewBatch": MAX_RENEW_BATCH, "maxReturnBatch": MAX_RETURN_BATCH}
+
     def _address_rows(self):
         return address_records(self.client.addresses(self.token, self.readerNo), self.readerNo)
 
     def _addresses(self):
         return {"items": public_addresses(self._address_rows())}
 
-    def _coupons(self):
-        available = self.client.available_coupons(self.token, self._reader_type)
+    def _coupons(self, *, include_available=True):
+        available = self.client.available_coupons(self.token, self._reader_type) if include_available else []
         mine = self.client.coupons_mine(self.token, self.readerNo)
         return map_coupons(available, mine, self.readerNo, now=datetime.fromtimestamp(self.client.now(), timezone.utc))
+
+    def _claim_coupon(self, coupon_id, track):
+        coupon = next((row for row in self._coupons()["available"] if row["id"] == coupon_id), None)
+        if not coupon or coupon["status"] != "eligible":
+            raise LibraryError("COUPON_UNAVAILABLE", "这张优惠券当前不可领取，请查看最新领取状态。")
+        if track:
+            track.result["claimedBefore"] = coupon["claimed"]
+        self.client.claim_coupon(self.token, coupon_id)
+        return {"ok": True}
 
     def _history(self, body):
         query = history_query(body)

@@ -11,7 +11,7 @@ export type SessionStatus = {
   wechatUnbound?: boolean
 }
 
-export type Captcha = { challengeId: string; image: string; openid?: string }
+export type Captcha = { challengeId: string; image: string; openid?: string; rememberedUsername?: string }
 export type Category = { id: string; code: string; name: string; children: Category[] }
 export type Library = { code: string; name: string; available?: boolean }
 export type Sort = "new" | "hot"
@@ -22,6 +22,26 @@ export type PageQuery = { page: number; pageSize: number }
 export type Pagination = PageQuery & { total: number; pages: number; hasNextPage: boolean }
 export type Items<T> = { items: T[] }
 export type Page<T> = Items<T> & { pagination: Pagination }
+
+export type LoanKey = { barcode: string; loanDate: string; dueDate: string; renewCount: number }
+export type Loan = {
+  barcode: string
+  title: string
+  author: string
+  volume: string
+  cover: string
+  loanDate: string | null
+  dueDate: string | null
+  renewCount: number | null
+  status: "on_loan" | "renewed" | "overdue" | "unknown"
+}
+export type LoanList = Items<Loan> & { maxRenewBatch: number; maxReturnBatch: number }
+export type LoanRenewal = {
+  barcode: string
+  state: "succeeded" | "failed" | "uncertain" | "not_submitted"
+  message?: string
+}
+export type LoanRenewResult = Items<LoanRenewal> & { pendingTargets: { barcode: string }[] }
 
 export type BookSummary = {
   recordId: string
@@ -124,10 +144,39 @@ export type MyCoupon = Coupon & {
   remaining: number
   status: "usable" | "used_up" | "upcoming" | "expired"
 }
+export type ReturnLibrary = {
+  code: string
+  name: string
+  contactName: string
+  contactPhone: string
+  address: string
+}
+export type ReturnContext = Items<Loan & { publisher: string }> & {
+  addresses: Address[]
+  libraries: ReturnLibrary[]
+}
+export type PickupSlot = { startTime: string; endTime: string }
+export type ReturnOptions = {
+  address: Address
+  library: ReturnLibrary
+  days: { date: string; slots: PickupSlot[] }[]
+  coupons: MyCoupon[]
+  deliveryRevision: string
+}
+export type LoanReturnInput = {
+  items: LoanKey[]
+  addressId: string
+  libraryCode: string
+  couponId: string
+  pickupStartTime: string
+  pickupEndTime: string
+  deliveryRevision: string
+}
 export type CouponLists = {
   available: AvailableCoupon[]
   mine: MyCoupon[]
   counts: { available: number; mine: number }
+  claimEnabled: boolean
 }
 export type CheckoutContext = { cart: CartEntry[]; addresses: Address[]; coupons: MyCoupon[] }
 export type Quote = {

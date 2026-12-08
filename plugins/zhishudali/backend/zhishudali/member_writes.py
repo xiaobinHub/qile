@@ -2,15 +2,18 @@
 
 from lele_plugin_sdk.bridge import BridgeError
 
+from . import return_booking
 from .journal import digest, operation_id
 from .upstream import LibraryError
 from .upstream.catalog import fields, input_id
+from .upstream.loans import MAX_RENEW_BATCH, RENEW_LOANS, RETURN_LOANS, loan_key
 from .upstream.members import added_cart_id, membership_id, original_rows_absent
-from .upstream.values import MAX_CART_BATCH, READER_ID
+from .upstream.values import LOAN_BARCODE, MAX_CART_BATCH, READER_ID
 from .upstream.view import address_values, member_targets, verified_address_id
 
 CART_ADD = 'member/cart/add'
 ADDRESS_SAVE = 'member/addresses/save'
+COUPON_CLAIM = 'member/coupons/claim'
 UNKNOWN = '操作结果待核对，请查询原操作。'
 UNSENT = '还有图书尚未提交，请先核对借书车。'
 BATCH_FIELDS = ('added', 'alreadyPresent', 'notSubmitted', 'conflicts', 'failed')
@@ -23,6 +26,12 @@ def _resource_keys(path, targets):
             keys.append('volume:' + digest([target['recordId'], target['volume']]))
         elif path.startswith('member/favorites/'):
             keys.append('favorite:' + digest(target['recordId']))
+        elif path == COUPON_CLAIM:
+            keys.append('coupon-id:' + digest(target['id']))
+        elif path in (RENEW_LOANS, RETURN_LOANS):
+            keys.append('loan-copy:' + digest(target['barcode']))
+            if path == RETURN_LOANS:
+                keys.append('return-copy:' + digest([target['barcode'], target['loanDate']]))
         else:
             keys.append('address-id:' + digest(target['id']) if 'id' in target else 'address-new:' + digest('new'))
             if target.get('setsDefault'):
@@ -60,6 +69,55 @@ def _batch_state(summary):
     return 'uncertain' if failure and failure['uncertain'] else 'failed'
 
 
+def _renewal_pending(targets, entries):
+    return [target for target, entry in zip(targets, entries, strict=True) if entry['state'] == 'uncertain']
+
+
+def _renewal_result(targets, entries):
+    return {
+        'items': [{'barcode': target['barcode'], **entry} for target, entry in zip(targets, entries, strict=True)],
+        'pendingTargets': _renewal_pending(targets, entries),
+    }
+
+
+def _renewal_state(entries):
+    states = {entry['state'] for entry in entries}
+    if states == {'succeeded'}:
+        return 'succeeded'
+    if 'succeeded' in states:
+        return 'partially_succeeded'
+    return 'uncertain' if 'uncertain' in states else 'failed'
+
+
+def _renew_loans(client, view, progress):
+    entries = progress.result['renewals']
+    with client._http.budget(30):
+        current = {row['barcode']: loan_key(row) for row in view.member_rows(RENEW_LOANS)}
+        for index, target in enumerate(progress.targets):
+            barcode = target['barcode']
+            if current.get(barcode) != target:
+                entries[index] = {'state': 'failed', 'message': '借阅记录已变化，请刷新后重新选择。'}
+                continue
+            # The journal records this pending item immediately before the single upstream write.
+            entries[index] = {'state': 'uncertain'}
+            try:
+                client.renew_loan(view.token, barcode)
+            except LibraryError as error:
+                if error.uncertain:
+                    break
+                if error.code in ('OPERATION_STOPPED', 'QUERY_BUSY'):
+                    entries[index] = {'state': 'not_submitted', 'message': str(error)}
+                    break
+                entries[index] = {'state': 'failed', 'message': str(error)}
+                if error.code == 'AUTH_EXPIRED':
+                    raise
+                if error.code in ('UPSTREAM_RATE_LIMIT', 'UPSTREAM_ACCESS_DENIED'):
+                    break
+            else:
+                entries[index] = {'state': 'succeeded'}
+    return _renewal_result(progress.targets, entries)
+
+
 def _legacy_cart_item(item):
     if isinstance(item, dict):
         try:
@@ -91,6 +149,8 @@ def _pending_targets(path, targets, result, state):
         return []
     if targets is None and result.get('pendingResourceKeys') == []:
         return []
+    if path == RENEW_LOANS and targets and 'renewals' in result:
+        return _renewal_pending(targets, result['renewals'])
     if path == CART_ADD:
         if targets and 'batch' in result:
             return [target for target, item in zip(targets, result['batch'], strict=True) if item['state'] == 'checking']
@@ -111,6 +171,8 @@ class MemberProgress:
         self.result = {}
         if self.path == CART_ADD:
             self.result['batch'] = [{'state': 'notSubmitted'} for _ in targets]
+        if self.path == RENEW_LOANS:
+            self.result['renewals'] = [{'state': 'not_submitted'} for _ in targets]
 
     def _save(self, action, stage, **fields):
         pending = _pending_targets(self.path, self.targets, self.result, fields.get('state', 'dispatching'))
@@ -165,11 +227,17 @@ class MemberProgress:
             state = _batch_state(_batch_summary(self.targets, self.result['batch']))
         if self.path == ADDRESS_SAVE and response is not None:
             self.result['savedAddressId'] = response['savedAddressId']
+        if self.path == RENEW_LOANS:
+            state = _renewal_state(self.result['renewals'])
         self._save('operation.finish', 'complete', state=state)
 
 
-def _unknown(identifier):
-    problem = LibraryError('ACTION_UNCONFIRMED', UNKNOWN, uncertain=True)
+def _pending_message(path):
+    return return_booking.PENDING_MESSAGE if path == RETURN_LOANS else UNKNOWN
+
+
+def _unknown(identifier, path):
+    problem = LibraryError('ACTION_UNCONFIRMED', _pending_message(path), uncertain=True)
     problem.operation_id = identifier
     return problem
 
@@ -177,7 +245,7 @@ def _unknown(identifier):
 def write(client, view, journal, path, body):
     identifier = operation_id(body.get('operationId'))
     fields = {key: value for key, value in body.items() if key != 'operationId'}
-    targets = member_targets(path, fields)
+    targets = return_booking.submit_targets(fields) if path == RETURN_LOANS else member_targets(path, fields)
     canonical = {'path': path, 'digest': digest([identifier, fields])}
     stored_targets = [{key: value for key, value in target.items() if key != 'rowRef'} for target in targets]
     admitted = journal.begin(identifier, 'library-member', canonical, _resource_keys(path, targets),
@@ -188,12 +256,18 @@ def write(client, view, journal, path, body):
     progress = MemberProgress(journal, operation, targets)
     client.before_write = progress.guard
     try:
-        response = view.write(path, fields, track=progress)
+        if path == RETURN_LOANS:
+            response = return_booking.submit(view, fields, targets)
+        elif path == RENEW_LOANS:
+            response = _renew_loans(client, view, progress)
+        else:
+            response = view.write(path, fields, track=progress)
     except (LibraryError, BridgeError, OSError) as error:
         dispatched = operation['state'] == 'dispatching'
         uncertain = dispatched and (not isinstance(error, LibraryError) or error.uncertain)
+        message = _pending_message(path) if uncertain or isinstance(error, OSError) else str(error)
         progress.result.update(code=getattr(error, 'code', 'SERVICE_UNAVAILABLE'),
-                               message=UNKNOWN if uncertain or isinstance(error, OSError) else str(error))
+                               message=message)
         state = 'uncertain' if uncertain else 'failed'
         if dispatched and path == CART_ADD:
             state = _batch_state(_batch_summary(targets, progress.result['batch']))
@@ -203,14 +277,14 @@ def write(client, view, journal, path, body):
         try:
             progress.finish(state)
         except (BridgeError, OSError):
-            raise _unknown(identifier) from None
+            raise _unknown(identifier, path) from None
         if uncertain:
-            raise _unknown(identifier) from None
+            raise _unknown(identifier, path) from None
         raise
     try:
         progress.finish('succeeded', response)
     except (BridgeError, OSError):
-        raise _unknown(identifier) from None
+        raise _unknown(identifier, path) from None
     return response
 
 
@@ -218,6 +292,9 @@ def _replay(view, operation):
     path = operation['canonicalRequest']['path']
     state = operation['state']
     result = operation.get('result') or {}
+    if (path == RENEW_LOANS and state not in ('prepared', 'dispatching', 'cancelled')
+            and 'renewals' in result and (state != 'failed' or not result.get('code'))):
+        return _renewal_result(operation['baseline']['targets'], result['renewals'])
     if path == CART_ADD and state not in ('prepared', 'dispatching', 'cancelled'):
         if 'batch' in result and (state != 'failed' or not result.get('code')):
             result = _batch_summary(operation['baseline']['targets'], result['batch'])
@@ -226,8 +303,10 @@ def _replay(view, operation):
     if state == 'succeeded':
         if path.startswith('member/addresses/'):
             return {**view.read('member/addresses', {}), **_saved_address_result(operation)}
+        if path in (COUPON_CLAIM, RETURN_LOANS):
+            return {'ok': True}
         return {'ok': True, 'state': view.read('member/state', {})}
-    problem = LibraryError(result.get('code', 'ACTION_UNCONFIRMED'), result.get('message', UNKNOWN),
+    problem = LibraryError(result.get('code', 'ACTION_UNCONFIRMED'), result.get('message', _pending_message(path)),
                            uncertain=state not in ('failed', 'cancelled'))
     problem.operation_id = operation['operationId']
     raise problem
@@ -261,6 +340,9 @@ def _read_address_id(identifier, target, proof, rows):
 def _confirmed(path, target, result, rows):
     if path == 'member/cart/remove':
         return original_rows_absent(rows, result.get('originalIds'))
+    if path == COUPON_CLAIM:
+        before = result.get('claimedBefore')
+        return type(before) is int and any(row['id'] == target['id'] and row['claimed'] > before for row in rows)
     if path.startswith('member/favorites/'):
         def matches(row):
             return str(row['recno']) == target['recordId']
@@ -280,6 +362,8 @@ def status(journal, identifier, load_view):
     if not (interrupted or state == 'uncertain' or state == 'partially_succeeded' and summary['uncertain']):
         return summary
     path = operation['canonicalRequest']['path']
+    if path == RETURN_LOANS:
+        return summary
     pending = summary.get('pendingTargets')
     if not targets and not pending:
         return summary
@@ -314,6 +398,17 @@ def status(journal, identifier, load_view):
             batch[index] = {'state': disposition, 'deleteId': row_id}
         result = {**result, 'batch': batch}
         state = _batch_state(_batch_summary(targets, batch))
+    elif path == RENEW_LOANS:
+        by_barcode = {row['barcode']: row for row in rows}
+        entries = list(result['renewals'])
+        for target in pending:
+            row = by_barcode.get(target['barcode'])
+            if (row is None or row['loanDate'] != target['loanDate'] or row['renewCount'] is None
+                    or row['renewCount'] <= target['renewCount']):
+                return summary
+            entries[targets.index(target)] = {'state': 'succeeded'}
+        result = {**result, 'renewals': entries}
+        state = _renewal_state(entries)
     elif path in (ADDRESS_SAVE, 'member/addresses/default'):
         saved = _read_address_id(identifier, targets[0], result, rows)
         if saved is None:
@@ -341,11 +436,13 @@ def close_unstarted(journal, identifier, path):
 
 
 def conflicts(journal, body):
-    fields(body, ('cart', 'favorites', 'addresses'))
+    fields(body, ('cart', 'favorites', 'addresses', 'coupons', 'loans'))
     requested = {}
     for group, targets in body.items():
-        if not isinstance(targets, list) or not 1 <= len(targets) <= MAX_CART_BATCH:
+        limit = MAX_RENEW_BATCH if group == 'loans' else MAX_CART_BATCH
+        if not isinstance(targets, list) or not 1 <= len(targets) <= limit:
             raise LibraryError('VALIDATION_ERROR', '请提供要核对的操作目标。')
+        path = {'coupons': COUPON_CLAIM, 'loans': RENEW_LOANS}.get(group, f'member/{group}/remove')
         for target in targets:
             if group == 'addresses':
                 fields(target, ('id', 'setsDefault'))
@@ -353,9 +450,12 @@ def conflicts(journal, body):
                     input_id(target['id'], READER_ID)
                 if 'setsDefault' in target and type(target['setsDefault']) is not bool:
                     raise LibraryError('VALIDATION_ERROR', '地址目标格式不正确。')
+            elif group == 'loans':
+                fields(target, ('barcode',), ('barcode',))
+                input_id(target['barcode'], LOAN_BARCODE)
             else:
-                member_targets(f'member/{group}/remove', target)
-        requested[group] = set(_resource_keys(f'member/{group}/remove', targets))
+                member_targets(path, target)
+        requested[group] = set(_resource_keys(path, targets))
     if not requested:
         raise LibraryError('VALIDATION_ERROR', '请提供要核对的操作目标。')
 
@@ -392,13 +492,15 @@ def _status(operation):
             batch = _batch_summary(targets, result['batch'])
         else:
             batch = {key: result[key] for key in BATCH_FIELDS if key in result}
+    elif path == RENEW_LOANS and targets and 'renewals' in result:
+        batch['items'] = _renewal_result(targets, result['renewals'])['items']
     failure = batch['failed'] if isinstance(batch.get('failed'), dict) else {}
     pending = _pending_targets(path, targets, result, state)
     message = result.get('message') or failure.get('message')
     uncertain = state == 'uncertain' or state == 'partially_succeeded' and pending != [] or bool(failure.get('uncertain'))
     if state == 'dispatching' and 'leaseActive' in operation:
         uncertain = not operation['leaseActive']
-        message = UNKNOWN if uncertain else '原操作仍在处理中，请稍后查询。'
+        message = _pending_message(path) if uncertain else '原操作仍在处理中，请稍后查询。'
     return {'operationId': operation['operationId'], 'path': path, 'state': state,
             'message': message, 'uncertain': uncertain,
             **({'pendingTargets': pending} if pending is not None else {}), **batch, **_saved_address_result(operation)}

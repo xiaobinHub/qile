@@ -1,4 +1,4 @@
-"""Platform 1.5 / frontend 1.1 manifests; no code imports or filesystem writes."""
+"""Validate platform 1.12 and frontend 1.1 manifests without importing plugin code."""
 import copy
 import re
 from pathlib import PurePosixPath
@@ -8,7 +8,7 @@ from lele_growth.child_service import require
 from .configuration import validate_schema
 
 PLATFORM_API_MAJOR = 1
-PLATFORM_API_MINOR = 7
+PLATFORM_API_MINOR = 12
 FRONTEND_API_MINOR = 1
 SUPPORTED_CAPABILITIES = frozenset({'plugin.state.read','plugin.state.write','plugin.jobs.schedule','plugin.events.subscribe'})
 SUPPORTED_PLUGIN_CAPABILITIES = frozenset({'plugin.private-state','plugin.credentials','plugin.external-operations','plugin.resources'})

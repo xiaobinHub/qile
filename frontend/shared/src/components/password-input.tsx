@@ -11,9 +11,14 @@ export const passwordPolicy = {
 }
 export const passwordHelp = "6–128 位，包含英文字母和数字，可使用符号。"
 
-export const PasswordInput = forwardRef<HTMLInputElement, ComponentProps<typeof Input>>(
-  function PasswordInput(props, ref) {
-    const [visible, setVisible] = useState(false)
+type PasswordInputProps = ComponentProps<typeof Input> & {
+  visibility?: { visible: boolean; loading?: boolean; onChange: (visible: boolean) => void }
+}
+
+export const PasswordInput = forwardRef<HTMLInputElement, PasswordInputProps>(
+  function PasswordInput({ visibility, ...props }, ref) {
+    const [localVisible, setLocalVisible] = useState(false)
+    const visible = visibility?.visible ?? localVisible
     return (
       <div className="relative">
         <Input
@@ -29,8 +34,9 @@ export const PasswordInput = forwardRef<HTMLInputElement, ComponentProps<typeof 
           className="absolute top-0 right-0 text-muted-foreground hover:bg-transparent hover:text-foreground"
           aria-label={visible ? "隐藏密码" : "显示密码"}
           aria-pressed={visible}
-          onClick={() => setVisible((value) => !value)}
-          disabled={props.disabled}
+          aria-busy={visibility?.loading || undefined}
+          onClick={() => (visibility?.onChange ?? setLocalVisible)(!visible)}
+          disabled={props.disabled || visibility?.loading}
         >
           {visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
         </Button>

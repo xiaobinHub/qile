@@ -440,7 +440,7 @@ export function CheckoutPage({
               </>
             ) : (
               <Button disabled={!ready} onClick={() => void prepare()}>
-                {preparing ? "正在核对…" : "核对订单"}
+                {preparing ? "正在核对…" : "提交订单"}
               </Button>
             )}
           </footer>

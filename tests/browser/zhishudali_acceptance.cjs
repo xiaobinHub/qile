@@ -154,6 +154,18 @@ const orderRecords = [
     waybill: "",
     books: [{ ...book, volume: "1:1" }],
   },
+  {
+    id: "54",
+    number: "QILE-TEST-54",
+    type: "2",
+    status: "8",
+    libraryCode: PUB,
+    libraryName: "预借书库",
+    createdAt: "2026-01-04 12:00:00",
+    amount: 0,
+    waybill: "",
+    books: [{ ...book, volume: "1:1" }],
+  },
 ]
 const quoteId = "81fd51ea-6481-48af-9d94-63e1bf8cb945"
 const ok = (data) => ({ ok: true, data })
@@ -183,6 +195,9 @@ function mockLibrary(initial = true, {
   let revision = initial ? 2 : 1
   let captchaCount = 0
   let savedOpenid = fixtureOpenid
+  let rememberedUsername
+  let rememberedPassword
+  let expired = false
   const loginOpenids = []
   const seen = []
   const findRequests = []
@@ -192,7 +207,7 @@ function mockLibrary(initial = true, {
   })
   let holdFavoriteAdd = holdFirstFavoriteAdd
   const session = () => ({
-    status: connected ? "connected" : "unbound",
+    status: connected ? "connected" : expired ? "reconnect_required" : "unbound",
     configured,
     canManageConnection: true,
     bindingRevision: revision,
@@ -219,17 +234,28 @@ function mockLibrary(initial = true, {
         break
       case "auth/captcha":
         assert.equal(input.bindingRevision, revision)
-        result = { challengeId: "mock-challenge-" + ++captchaCount, image, ...(configured ? { openid: savedOpenid } : {}) }
+        result = { challengeId: "mock-challenge-" + ++captchaCount, image,
+          ...(configured ? { openid: savedOpenid } : {}), rememberedUsername }
         break
       case "auth/login":
         assert.equal(input.bindingRevision, revision)
         assert.equal(input.challengeId, "mock-challenge-" + captchaCount)
         assert.equal(input.username, "QA1234")
-        assert.equal(input.password, "fixture-library-password")
+        if (input.useSavedPassword) {
+          assert.equal(input.username, rememberedUsername)
+          assert.equal(input.rememberLogin, true)
+          assert.ok(!Object.hasOwn(input, "password"))
+        } else {
+          assert.equal(input.password, "fixture-library-password")
+        }
         assert.equal(input.code, "AB123")
+        if (!input.rememberLogin) rememberedPassword = undefined
+        else if (!input.useSavedPassword) rememberedPassword = input.password
+        rememberedUsername = input.rememberLogin ? input.username : undefined
         loginOpenids.push(input.openid)
         if (input.openid) savedOpenid = input.openid
         connected = true
+        expired = false
         configured = true
         revision++
         result = session()
@@ -237,8 +263,21 @@ function mockLibrary(initial = true, {
       case "auth/disconnect":
         assert.equal(input.bindingRevision, revision)
         connected = false
+        expired = false
         revision++
         result = session()
+        break
+      case "auth/forget-login":
+        assert.deepEqual(input, { bindingRevision: revision })
+        rememberedUsername = undefined
+        rememberedPassword = undefined
+        result = {}
+        break
+      case "auth/reveal-password":
+        assert.equal(request.method(), "POST")
+        assert.deepEqual(input, { bindingRevision: revision, username: rememberedUsername })
+        assert.ok(rememberedPassword)
+        result = { password: rememberedPassword }
         break
       case "catalog/categories":
         result = {
@@ -460,6 +499,8 @@ function mockLibrary(initial = true, {
   }
   return {
     respond, seen, findRequests, loginOpenids, releaseFavoriteAdd,
+    expireSession: () => { connected = false; expired = true },
+    rememberedPassword: () => rememberedPassword,
     submits: () => submits,
     removals: () => removals,
     setRemovalError: (response) => { removalError = response },
@@ -631,7 +672,8 @@ async function verifyFindLayout(page) {
     ),
     JSON.stringify(layout.cardAlignment),
   )
-  assert.deepEqual([layout.coverWidth, layout.coverHeight], [84, 126])
+  assert.ok(Math.abs(layout.coverWidth - 84) < 0.001 && Math.abs(layout.coverHeight - 126) < 0.001,
+    `Unexpected cover size ${layout.coverWidth} × ${layout.coverHeight}`)
   assert.deepEqual(layout.coverBorders, [0, 0, 0, 0])
   assert.equal(layout.overflowX, "hidden")
   assert.equal(layout.overflowY, "auto")
@@ -737,6 +779,9 @@ async function verifyFindPagination(page, mock, { retry = false } = {}) {
 async function loginPage(page, { openidPrefilled = true } = {}) {
   await page.getByRole("heading", { name: "登录佛山图书馆", exact: true }).waitFor()
   const form = page.getByRole("form", { name: "佛山图书馆登录", exact: true })
+  assert.deepEqual(await form.locator("label").allTextContents(), [
+    "OpenID", "读者证号", "密码", "图片验证码", "记住账号和密码",
+  ])
   await form.getByRole("img", { name: "图书馆图片验证码" }).waitFor()
   const captcha = await form.locator(".zsd-captcha").evaluate((row) => {
     const [input, image, refresh] = row.children
@@ -776,6 +821,16 @@ async function loginPage(page, { openidPrefilled = true } = {}) {
 async function connectOnHomepage(page, form, { touch = false, openid } = {}) {
   await form.getByLabel("读者证号").fill("QA1234")
   await form.getByLabel("密码", { exact: true }).fill("fixture-library-password")
+  const password = form.getByLabel("密码", { exact: true })
+  const enteredPassword = await password.inputValue()
+  assert.equal(await password.getAttribute("type"), "password")
+  for (const [label, type] of [["显示密码", "text"], ["隐藏密码", "password"]]) {
+    const eye = form.getByRole("button", { name: label, exact: true })
+    if (touch) await eye.tap()
+    else await eye.click()
+    assert.equal(await password.getAttribute("type"), type)
+    assert.equal(await password.inputValue(), enteredPassword)
+  }
   await form.getByLabel("图片验证码", { exact: true }).fill("AB123")
   const login = page.getByRole("button", { name: "登录", exact: true })
   const openidInput = form.getByLabel("OpenID", { exact: true })
@@ -855,6 +910,7 @@ async function run() {
   browsers.push(desktop)
   const firstLogin = await desktop.newPage({ viewport: { width: 1280, height: 800 } })
   watch(firstLogin)
+  await mockCoverCdn(firstLogin)
   const unconfigured = mockLibrary(false, { configured: false })
   await firstLogin.route("**/plugins/zhishudali/runtime/**", unconfigured.respond)
   await signIn(firstLogin, origin, fixture.childId)
@@ -862,10 +918,64 @@ async function run() {
   const firstLoginForm = await loginPage(firstLogin, { openidPrefilled: false })
   assert.ok(unconfigured.seen.includes("auth/captcha"))
   await noOverflow(firstLogin)
+  const rememberOption = firstLoginForm.getByRole("checkbox", { name: "记住账号和密码" })
+  assert.equal(await rememberOption.getAttribute("aria-checked"), "false")
+  await rememberOption.check()
   await connectOnHomepage(firstLogin, firstLoginForm, { openid: " " + fixtureOpenid + " " })
   assert.deepEqual(unconfigured.loginOpenids, [fixtureOpenid])
+  const signOutRememberedLogin = async () => {
+    await firstLogin.getByRole("button", { name: "图书馆账号，尾号 1234", exact: true }).click()
+    await firstLogin.getByRole("button", { name: "退出登录", exact: true }).click()
+    return loginPage(firstLogin)
+  }
+  unconfigured.expireSession()
+  await firstLogin.reload()
+  await firstLogin.locator('[data-view="plugin:zhishudali"]').click()
+  let savedForm = await loginPage(firstLogin)
+  assert.equal(await firstLogin.getByText("登录状态已失效，请重新登录。", { exact: true }).count(), 0)
+  const savedAccount = savedForm.getByLabel("读者证号", { exact: true })
+  const savedPassword = savedForm.getByLabel("密码", { exact: true })
+  const showPassword = savedForm.getByRole("button", { name: "显示密码", exact: true })
+  const hidePassword = savedForm.getByRole("button", { name: "隐藏密码", exact: true })
+  assert.equal(await savedAccount.inputValue(), "QA1234")
+  assert.equal(await savedPassword.inputValue(), "")
+  assert.equal(await savedPassword.getAttribute("placeholder"), "••••••••")
+  assert.equal(await rememberOption.getAttribute("aria-checked"), "true")
+  assert.ok(!unconfigured.seen.includes("auth/reveal-password"))
+  await showPassword.click()
+  await hidePassword.waitFor()
+  assert.equal(await savedPassword.getAttribute("type"), "text")
+  assert.equal(await savedPassword.inputValue(), unconfigured.rememberedPassword())
+  await hidePassword.click()
+  assert.equal(await savedPassword.getAttribute("type"), "password")
+  assert.equal(await savedPassword.inputValue(), "")
+  await showPassword.click()
+  await hidePassword.waitFor()
+  await savedAccount.fill("QA9999")
+  assert.equal(await savedPassword.getAttribute("type"), "password")
+  assert.equal(await savedPassword.inputValue(), "")
+  await savedAccount.fill("QA1234")
+  const savedCode = savedForm.getByLabel("图片验证码", { exact: true })
+  assert.equal(await savedCode.inputValue(), "")
+  await savedCode.fill("AB123")
+  await showPassword.click()
+  await hidePassword.waitFor()
+  await firstLogin.getByRole("button", { name: "登录", exact: true }).click()
+  await firstLogin.getByRole("button", { name: /南风古灶的故事/ }).waitFor()
+  savedForm = await signOutRememberedLogin()
+  await rememberOption.click()
+  await savedForm.getByPlaceholder("请输入密码").waitFor()
+  assert.equal(await rememberOption.getAttribute("aria-checked"), "false")
+  assert.ok(unconfigured.seen.includes("auth/forget-login"))
+  await firstLogin.reload()
+  await firstLogin.locator('[data-view="plugin:zhishudali"]').click()
+  savedForm = await loginPage(firstLogin)
+  assert.equal(await savedForm.getByLabel("读者证号", { exact: true }).inputValue(), "")
+  assert.equal(await rememberOption.getAttribute("aria-checked"), "false")
   await firstLogin.close()
   checks.push("First login requires and submits OpenID, then opens the library workspace")
+  checks.push("Remembered library passwords reveal on demand, hide again, clear when the card changes, and use the saved credential at login")
+  checks.push("An expired library session opens the login form without the redundant notice; unchecking still clears the remembered login")
 
   const page = await desktop.newPage({ viewport: { width: 1280, height: 800 } })
   watch(page)
@@ -961,8 +1071,9 @@ async function run() {
   checks.push("PC search, detail focus, favorites, cart, zero-fee checkout, cleanup and logistics")
   checks.push("PC search uses cart-style rows with stock in plain text and reset before submit")
   checks.push("PC favorites show a row skeleton and preserve other books through failed and successful removal")
-  checks.push("PC checkout skeleton, retry, shared book metadata and address picker")
+  checks.push("Checkout skeleton, retry, shared book metadata, address picker and responsive coupon field")
   checks.push("PC orders show filters below the heading, two-book previews, filter-specific results and retry")
+  await verifyCouponClaims(page)
 
   const recovery = await desktop.newPage({ viewport: { width: 1440, height: 900 } })
   recovery.on("pageerror", (error) => failures.push(error.message))
@@ -1156,6 +1267,7 @@ async function desktopFlow(page, mock) {
   await page.setViewportSize({ width: 1580, height: 829 })
   await openOrdersWithRetry(page)
   await verifyOrders(page)
+  await verifyLoanRenewalToast(page)
   await page.getByRole("button", { name: "借书车", exact: true }).click()
   await page.setViewportSize({ width: 1350, height: 829 })
   const personal = page.getByRole("tabpanel", { name: "我的", exact: true })
@@ -1235,25 +1347,202 @@ async function verifyFavorites(page) {
   await page.waitForFunction((button) => document.activeElement === button, await open.elementHandle())
 }
 
+async function verifyCouponClaims(page) {
+  const claimable = {
+    id: "32",
+    title: "智能立库免邮券",
+    libraryCode: SMART,
+    libraryName: "智能立库",
+    beginDate: coupon.beginDate,
+    endDate: coupon.endDate,
+    stock: 3,
+    claimed: 0,
+    limit: 1,
+    status: "eligible",
+  }
+  const last = { ...claimable, id: "33", title: "限量免邮券", stock: 1 }
+  const owned = {
+    ...coupon, id: claimable.id, title: claimable.title, libraryCode: SMART, libraryName: claimable.libraryName,
+  }
+  const expired = { ...coupon, id: "34", title: "已过期免邮券", endDate: "2020-12-31", status: "expired" }
+  const soldOutError = "本期优惠券已领完。"
+  let claimEnabled = false
+  let available = [claimable, last]
+  let mine = [coupon, expired]
+  const claims = []
+  let finishClaim
+  const claiming = new Promise((resolve) => { finishClaim = resolve })
+  const routePath = /\/member\/coupons(?:\/claim)?$/
+  const respond = async (route) => {
+    const request = route.request()
+    if (request.url().endsWith("/member/coupons")) {
+      assert.equal(request.method(), "GET")
+      return route.fulfill({ json: ok({
+        claimEnabled, available, mine,
+        counts: {
+          available: available.filter((item) => item.status === "eligible").length,
+          mine: mine.filter((item) => item.status === "usable").reduce((count, item) => count + item.remaining, 0),
+        },
+      }) })
+    }
+    assert.equal(request.method(), "POST")
+    const input = request.postDataJSON()
+    assert.match(input.operationId, /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i)
+    assert.deepEqual(input, { id: input.id, operationId: input.operationId })
+    claims.push(input.id)
+    if (input.id === last.id) {
+      available = available.map((item) => item.id === last.id ? { ...item, stock: 0, status: "sold_out" } : item)
+      return route.fulfill({ json: { ok: false, error: { code: "COUPON_UNAVAILABLE", message: soldOutError } } })
+    }
+    assert.equal(input.id, claimable.id)
+    await claiming
+    available = available.map((item) => item.id === claimable.id
+      ? { ...item, stock: 2, claimed: 1, status: "limit_reached" }
+      : item)
+    mine = [...mine, owned]
+    return route.fulfill({ json: ok({ ok: true }) })
+  }
+  await page.route(routePath, respond)
+  const section = page.locator(".zsd-coupons")
+  const ticket = (title) => section.locator(".zsd-coupon-ticket").filter({
+    has: page.getByRole("heading", { name: title, exact: true }),
+  })
+  const couponsButton = page.getByRole("button", { name: "优惠券", exact: true })
+  const first = ticket(claimable.title)
+  const claim = first.getByRole("button", { name: "领取「智能立库免邮券」", exact: true })
+  try {
+    await couponsButton.click()
+    await first.getByText("小程序领取", { exact: true }).waitFor()
+    assert.equal(await claim.count(), 0)
+    claimEnabled = true
+    await page.getByRole("button", { name: "借书车", exact: true }).click()
+    await couponsButton.click()
+    await claim.waitFor()
+    const stock = first.getByText("剩余3张", { exact: true })
+    const [cardBox, claimBox, stockBox, titleBox, libraryBox] = await Promise.all([
+      first.boundingBox(),
+      claim.boundingBox(),
+      stock.boundingBox(),
+      first.getByRole("heading", { name: claimable.title, exact: true }).boundingBox(),
+      first.locator(".zsd-coupon-library").boundingBox(),
+    ])
+    assert.ok(cardBox && claimBox && stockBox && titleBox && libraryBox)
+    assert.ok(cardBox.width >= 520)
+    assert.ok(Math.abs(claimBox.y + claimBox.height / 2 - cardBox.y - cardBox.height / 2) <= 1)
+    assert.ok(stockBox.y >= claimBox.y + claimBox.height)
+    assert.ok(titleBox.y + titleBox.height <= libraryBox.y)
+    assert.ok(claimBox.width <= 76)
+    assert.ok(await claim.evaluate((button) =>
+      parseFloat(getComputedStyle(button).borderRadius) >= button.clientHeight / 2))
+    await screenshot(page, "pc-available-coupons")
+    const viewport = page.viewportSize()
+    assert.ok(viewport)
+    try {
+      await page.setViewportSize({ ...viewport, width: 390 })
+      await claim.waitFor()
+      await noOverflow(page)
+      assert.ok(await first.evaluate((card) => card.scrollWidth <= card.clientWidth + 1))
+      await screenshot(page, "phone-coupons-before-claim")
+    } finally {
+      await page.setViewportSize(viewport)
+    }
+    await claim.click()
+    assert.equal(await first.getByText("小程序领取", { exact: true }).count(), 0)
+    await first.locator('button[aria-busy="true"]').waitFor()
+    assert.equal(await claim.textContent(), "领取中…")
+    assert.ok(await claim.isDisabled())
+    await claim.evaluate((button) => button.click())
+    finishClaim()
+
+    await page.getByText("已领取优惠券。", { exact: true }).waitFor()
+    await section.getByRole("tab", { name: "可领取 1 种券", exact: true }).waitFor()
+    await first.getByText("已达领取上限", { exact: true }).waitFor()
+    await first.getByText("剩余2张", { exact: true }).waitFor()
+    assert.equal(await claim.count(), 0)
+    assert.deepEqual(claims, [claimable.id])
+
+    const mineTab = section.getByRole("tab", { name: "我的券，可用 2 张", exact: true })
+    await mineTab.click()
+    const ownedTicket = ticket(owned.title)
+    await ownedTicket.getByText("1张", { exact: true }).waitFor()
+    await ownedTicket.getByText("可用数量", { exact: true }).waitFor()
+    assert.equal(await ownedTicket.getByText("可使用", { exact: true }).count(), 0)
+    const expiredTicket = ticket(expired.title)
+    await expiredTicket.getByText("0张", { exact: true }).waitFor()
+    await expiredTicket.getByText("可用", { exact: true }).waitFor()
+    assert.equal(await ownedTicket.getByRole("button").count(), 0)
+    await screenshot(page, "pc-owned-coupons")
+    checks.push("Coupon claims honor the feature flag, submit once, disable while sending, and refresh stock and owned coupons")
+
+    await section.getByRole("tab", { name: "可领取 1 种券", exact: true }).click()
+    const lastTicket = ticket(last.title)
+    await lastTicket.getByRole("button", { name: "领取「限量免邮券」", exact: true }).click()
+    await section.getByRole("alert").getByText(soldOutError, { exact: true }).waitFor()
+    await section.getByRole("tab", { name: "可领取 0 种券", exact: true }).waitFor()
+    await lastTicket.getByText("已领完", { exact: true }).waitFor()
+    assert.equal(await lastTicket.getByRole("button").count(), 0)
+    assert.deepEqual(claims, [claimable.id, last.id])
+    checks.push("A definitive coupon claim rejection refreshes availability without replaying the claim")
+  } finally {
+    finishClaim()
+    await page.unroute(routePath, respond)
+  }
+}
+
 async function openOrdersWithRetry(page) {
   let finishLoading
   const pending = new Promise((resolve) => { finishLoading = resolve })
+  let finishReceipts
+  const pendingReceipts = new Promise((resolve) => { finishReceipts = resolve })
   const loadError = "订单暂时无法读取。"
+  const receiptPath = "/checkout/receipts"
+  let receiptRequests = 0
+  const receiptRoute = async (route) => {
+    receiptRequests += 1
+    await pendingReceipts
+    await route.fulfill({ json: ok({ items: [] }) })
+  }
+  await page.route(`**${receiptPath}`, receiptRoute)
   await page.route(/\/orders\/history$/, async (route) => {
     await pending
     await route.fulfill({ json: { ok: false, error: { code: "UPSTREAM_UNAVAILABLE", message: loadError } } })
   }, { times: 1 })
   const loading = page.getByRole("status", { name: "正在读取订单", exact: true })
+  const receiptSection = page.getByRole("region", { name: "借阅提交回执", exact: true })
   try {
     await page.getByRole("button", { name: "我的订单", exact: true }).click()
     await loading.locator(".zsd-cart-skeleton-cover").first().waitFor()
+    assert.equal(await receiptSection.count(), 0, "Receipt lookup should not add a loading section")
     await screenshot(page, "pc-orders-loading")
+    finishLoading()
+    await page.getByRole("alert").getByText(loadError, { exact: true }).waitFor()
+    await loading.waitFor({ state: "detached" })
+    await page.getByRole("button", { name: "重试", exact: true }).click()
+
+    const order = page.locator("article.zsd-order").first()
+    await order.waitFor()
+    const before = await order.boundingBox()
+    assert.ok(before)
+    assert.equal(await receiptSection.count(), 0)
+
+    const response = page.waitForResponse((response) => response.url().endsWith(receiptPath))
+    finishReceipts()
+    await (await response).finished()
+    assert.equal(await receiptSection.count(), 0)
+    assert.equal((await order.boundingBox())?.y, before.y)
+    checks.push("Loading an empty borrow receipt list does not add a section or shift the order cards")
+
+    await page.getByRole("button", { name: "收藏", exact: true }).click()
+    await page.getByRole("button", { name: "我的订单", exact: true }).click()
+    await order.waitFor()
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(receiptRequests, 1, "Reopening orders should reuse the recent receipt query")
+    checks.push("Switching back to orders reuses the just completed receipt query")
   } finally {
     finishLoading()
+    finishReceipts()
+    await page.unroute(`**${receiptPath}`, receiptRoute)
   }
-  await page.getByRole("alert").getByText(loadError, { exact: true }).waitFor()
-  await loading.waitFor({ state: "detached" })
-  await page.getByRole("button", { name: "重试", exact: true }).click()
 }
 
 async function verifyOrders(page, { portrait = false } = {}) {
@@ -1263,6 +1552,10 @@ async function verifyOrders(page, { portrait = false } = {}) {
   const books = first.locator(".zsd-order-books > li")
   const expand = first.getByRole("button", { name: "查看全部 5 册", exact: true })
   await toolbar.getByText("共 2 笔订单", { exact: true }).waitFor()
+  for (const title of ["借阅单", "还回单"]) {
+    const box = await toolbar.getByRole("radio", { name: title, exact: true }).boundingBox()
+    assert.ok(box && box.width >= 76, title)
+  }
   assert.equal(await books.count(), 2)
   assert.equal(await first.getByText("¥0.00", { exact: true }).count(), 1)
   assert.equal(await cards.nth(1).getByRole("button", { name: "查看物流", exact: true }).count(), 0)
@@ -1320,6 +1613,10 @@ async function verifyOrders(page, { portrait = false } = {}) {
   await empty.getByText("暂无待付款的还回单", { exact: true }).waitFor()
   await toolbar.getByRole("radio", { name: "已完成", exact: true }).click()
   await cards.getByText("订单号 QILE-TEST-53", { exact: true }).waitFor()
+  await toolbar.getByRole("radio", { name: "全部", exact: true }).click()
+  const pickupOrder = cards.filter({ hasText: "订单号 QILE-TEST-54" })
+  await pickupOrder.getByText("待取件", { exact: true }).waitFor()
+  if (!portrait) await screenshot(page, "pc-return-awaiting-pickup")
   await toolbar.getByRole("radio", { name: "借阅单", exact: true }).click()
   const selected = toolbar.getByRole("radio", { name: "待收货", exact: true })
   await selected.click()
@@ -1327,6 +1624,7 @@ async function verifyOrders(page, { portrait = false } = {}) {
   assert.equal(await books.count(), 5)
   const collapse = first.getByRole("button", { name: "收起书单", exact: true })
   assert.equal(await collapse.getAttribute("aria-expanded"), "true")
+  assert.equal(await collapse.evaluate((element) => getComputedStyle(element).backgroundColor), "rgba(0, 0, 0, 0)")
 
   const tracking = first.locator("header").getByRole("button", { name: "查看物流", exact: true })
   const position = await scrollport.evaluate((element) => {
@@ -1346,6 +1644,41 @@ async function verifyOrders(page, { portrait = false } = {}) {
   await collapse.click()
   assert.equal(await books.count(), 2)
   assert.equal(await expand.getAttribute("aria-expanded"), "false")
+}
+
+async function verifyLoanRenewalToast(page) {
+  const loan = {
+    barcode: "FS-TOAST-1", title: "续借测试书", author: "验收作者", volume: "1:1",
+    cover: book.cover, loanDate: "2026-01-01", dueDate: "2026-03-01", renewCount: 1, status: "renewed",
+  }
+  const readPath = "**/member/loans"
+  const renewPath = "**/member/loans/renew"
+  const failure = "超过最大可续借次数，不能续借。"
+  const summary = "续借失败 1 册。"
+  await page.route(readPath, (route) => route.fulfill({ json: ok({ items: [loan], maxRenewBatch: 40 }) }))
+  await page.route(renewPath, (route) => route.fulfill({ json: ok({
+    items: [{ barcode: loan.barcode, state: "failed", message: failure }], pendingTargets: [],
+  }) }))
+  try {
+    await page.getByRole("button", { name: "当前借阅", exact: true }).click()
+    const pane = page.locator(".zsd-loans:visible")
+    await pane.getByRole("heading", { name: loan.title, exact: true }).waitFor()
+    const badge = await pane.getByText("已续借", { exact: true }).boundingBox()
+    assert.ok(badge && badge.height >= 28)
+    const cover = pane.locator(".zsd-loan-cover img")
+    assert.equal(await cover.evaluate((element) => getComputedStyle(element).objectFit), "cover")
+    await pane.getByRole("checkbox", { name: "全选" }).check()
+    await pane.getByRole("button", { name: "续借", exact: true }).click()
+    const toast = page.locator('li[data-state="open"]').filter({ hasText: summary })
+    await toast.getByText(summary, { exact: true }).waitFor()
+    await pane.getByText(failure, { exact: true }).waitFor()
+    assert.equal(await pane.getByText(summary, { exact: true }).count(), 0)
+    await toast.getByRole("button", { name: "关闭通知" }).click()
+    checks.push("Current loans show readable covers and statuses, omit single-volume codes, and use the host toast for renewal results")
+  } finally {
+    await page.unroute(readPath)
+    await page.unroute(renewPath)
+  }
 }
 
 async function verifySearchList(page, screenshotName) {
@@ -1379,8 +1712,7 @@ async function verifySearchList(page, screenshotName) {
       centerDifference: Math.abs(cover.y + cover.height / 2 - (action.y + action.height / 2)),
     }
   })
-  assert.equal(geometry.width, 56)
-  assert.equal(geometry.height, 84)
+  assert.ok(Math.abs(geometry.width - 56) < 0.001 && Math.abs(geometry.height - 84) < 0.001, JSON.stringify(geometry))
   assert.ok(geometry.centerDifference <= 1)
   assert.equal(await row.evaluate((element) => getComputedStyle(element).borderBottomWidth), "1px")
   assert.equal(await rows.last().evaluate((element) => getComputedStyle(element).borderBottomWidth), "0px")
@@ -1411,7 +1743,7 @@ async function verifyCheckoutReview(page) {
   try {
     await page.getByRole("button", { name: "确认借书", exact: true }).click()
     await loading.locator(".zsd-checkout-book .zsd-cart-skeleton-cover").waitFor()
-    assert.ok(await checkout.getByRole("button", { name: "核对订单" }).isDisabled())
+    assert.ok(await checkout.getByRole("button", { name: "提交订单" }).isDisabled())
     await screenshot(page, "pc-checkout-loading")
   } finally {
     finishLoading()
@@ -1429,8 +1761,32 @@ async function verifyCheckoutReview(page) {
   const changeBox = await change.boundingBox()
   assert.ok(recipientBox && changeBox)
   assert.ok(Math.abs((recipientBox.y + recipientBox.height / 2) - (changeBox.y + changeBox.height / 2)) <= 1)
+
+  const couponField = checkout.locator(".zsd-checkout-coupon")
+  const couponSelect = couponField.getByRole("combobox", { name: "免邮券", exact: true })
+  const couponLabel = couponField.locator("label")
+  await couponSelect.waitFor()
+  const [selectBox, labelBox] = await Promise.all([couponSelect.boundingBox(), couponLabel.boundingBox()])
+  assert.ok(selectBox && labelBox)
+  assert.ok(selectBox.width <= 320 && selectBox.x >= labelBox.x + labelBox.width)
+  assert.ok(Math.abs(selectBox.y + selectBox.height / 2 - labelBox.y - labelBox.height / 2) <= 1)
   await noOverflow(page)
   await screenshot(page, "pc-checkout-review")
+
+  const viewport = page.viewportSize()
+  assert.ok(viewport)
+  try {
+    await page.setViewportSize({ ...viewport, width: 390 })
+    const [field, select, label] = await Promise.all([
+      couponField.boundingBox(), couponSelect.boundingBox(), couponLabel.boundingBox(),
+    ])
+    assert.ok(field && select && label)
+    assert.ok(select.y >= label.y + label.height && select.x + select.width <= field.x + field.width + 1)
+    await noOverflow(page)
+    await screenshot(page, "phone-checkout-coupon")
+  } finally {
+    await page.setViewportSize(viewport)
+  }
 
   await change.click()
   const picker = page.getByRole("dialog", { name: "更换收货地址" })
@@ -1518,7 +1874,7 @@ async function verifySubmissionRecovery(page, mock, childId) {
 }
 
 async function confirmCheckout(page) {
-  await page.getByRole("button", { name: "核对订单", exact: true }).click()
+  await page.getByRole("button", { name: "提交订单", exact: true }).click()
 }
 
 async function verifyUndeliveredQuote(page, mock, childId) {
@@ -1779,7 +2135,7 @@ async function verifySavedAddressSelection(page, mock) {
       if (scenario === "legacy" || scenario === "removed") {
         const choose = checkout.getByRole("button", { name: "选择收货地址" })
         await choose.waitFor()
-        assert.ok(await checkout.getByRole("button", { name: "核对订单" }).isDisabled())
+        assert.ok(await checkout.getByRole("button", { name: "提交订单" }).isDisabled())
         await choose.click()
         const picker = page.getByRole("dialog", { name: "更换收货地址" })
         assert.equal(await picker.locator("input:checked").count(), 0)

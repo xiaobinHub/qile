@@ -13,6 +13,7 @@ from .policy import row_dict, rows_dict
 TERMINAL = {'succeeded', 'failed', 'cancelled'}
 UNRESOLVED = {'prepared', 'dispatching', 'uncertain', 'partially_succeeded', 'needs_repair'}
 LIBRARY_KINDS = {'library-member', 'library-order', 'library-cleanup'}
+LIBRARY_MEMBER_PATH = re.compile(r'member/(?:(?:cart|favorites|addresses)/[a-z]+|coupons/claim|loans/(?:renew|return))')
 
 
 def account_fingerprint(provider, userid):
@@ -92,7 +93,7 @@ def _pending_members(cur, current, fingerprint, paths, keys, *, owner=None):
 
 
 def _list_member_conflicts(cur, current, fingerprint, owner, groups):
-    require(isinstance(groups, dict) and bool(groups) and groups.keys() <= {'cart', 'favorites', 'addresses'},
+    require(isinstance(groups, dict) and bool(groups) and groups.keys() <= {'cart', 'favorites', 'addresses', 'coupons', 'loans'},
             400, '请提供要核对的操作目标。', 'VALIDATION_ERROR')
     paths, keys = [], []
     for group, targets in groups.items():
@@ -118,12 +119,20 @@ def _library_blocker(cur, current, fingerprint, kind, keys, canonical, address_i
             targets.add(library_orders.resource_key('address-id', address_id))
     else:
         path = canonical.get('path', '')
-        require(isinstance(path, str) and re.fullmatch(r'member/(cart|favorites|addresses)/[a-z]+', path),
+        require(isinstance(path, str) and LIBRARY_MEMBER_PATH.fullmatch(path),
                 400, '图书馆操作类型不正确。', 'VALIDATION_ERROR')
         paths = [path.rsplit('/', 1)[0] + '/%']
         targets = {key for key in keys if not key.startswith('member:')}
     if next(_pending_members(cur, current, fingerprint, paths, targets), None):
         return {'code': 'MEMBER_TARGET_PENDING', 'message': '所选项目还有一项操作待核对，可先处理其他项目。'}
+    if kind == 'library-member' and path == 'member/loans/return':
+        copies = sorted(key for key in targets if key.startswith('return-copy:'))
+        require(copies, 400, '缺少还书预约的借阅记录。', 'VALIDATION_ERROR')
+        cur.execute("""SELECT 1 FROM lele.plugin_external_operations WHERE plugin_id=%s AND remote_fingerprint=%s
+AND kind='library-member' AND state='succeeded' AND sanitized_request->>'path'='member/loans/return'
+AND resource_keys ?| %s LIMIT 1""", (current['plugin_id'], fingerprint, copies))
+        if cur.fetchone():
+            return {'code': 'RETURN_ALREADY_BOOKED', 'message': '所选图书已有预约记录，请查看「我的订单 → 还回单」。'}
     return None
 
 
@@ -234,7 +243,7 @@ def _close_member(cur, current, context, payload, binding, credential, fingerpri
             and payload.get('credentialId') == credential['id'] and payload.get('credentialRevision') == credential['revision'],
             409, '图书馆账号状态已改变。', 'BINDING_CHANGED')
     path = payload.get('path')
-    require(isinstance(path, str) and re.fullmatch(r'member/(cart|favorites|addresses)/[a-z]+', path),
+    require(isinstance(path, str) and LIBRARY_MEMBER_PATH.fullmatch(path),
             400, '图书馆操作类型不正确。', 'VALIDATION_ERROR')
     result = {'code': 'OPERATION_CANCELLED', 'message': '原操作未发送，可以重新操作。'}
     if old:

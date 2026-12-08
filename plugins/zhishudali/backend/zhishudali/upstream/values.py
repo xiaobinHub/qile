@@ -8,6 +8,7 @@ ORDER_ID = re.compile(r"[1-9][0-9]{0,15}")
 OPENID = re.compile(r"[A-Za-z0-9_-]{10,80}")
 LIBRARY_CODE = re.compile(r"[A-Za-z0-9_-]{1,40}")
 WAYBILL = re.compile(r"[A-Za-z0-9-]{1,80}")
+LOAN_BARCODE = re.compile(r"[A-Za-z0-9-]{1,80}")
 _VOLUME_PART = r"[^:|\s\x00-\x1f\x7f][^:|\x00-\x1f\x7f]*"
 # Official copy ids are either a colon pair, such as 2:1, or a single token, such as 00001995.
 VOLUME = re.compile(rf"(?:{_VOLUME_PART}:{_VOLUME_PART}|{_VOLUME_PART})")

@@ -58,6 +58,11 @@ ADDRESS = {
 COUPON_BASE = {
     "title": "测试免邮券", "libid": A, "libname": "智能立库", "begdate": "20300103", "enddate": "20300103",
 }
+LOAN = {
+    "readerRecno": "456", "title": "测试借阅图书", "author": "测试作者", "status": "c",
+    "volInfo": "", "loandate": 20291208, "retudate": 20300103, "renewnum": 0,
+    "imageurl": "https://r1.wh-rfid.com/covers/sample.jpg", "unmapped": PRIVATE,
+}
 
 
 def jwt(**overrides):
@@ -107,6 +112,7 @@ class FakeLibrary:
         self.favorites = []
         self.cart = []
         self.addresses = [dict(ADDRESS)]
+        self.loans = []
         self.profile = dict(READER)
         self.logistics_response_code = "0"
 
@@ -200,6 +206,9 @@ class FakeLibrary:
             }])
         if path == "/reader/queryAllCoupons":
             return envelope([{**COUPON_BASE, "recno": 88, "total": 5, "available": 4, "limitnum": 2}])
+        if path == "/reader/queryMyLoanBook":
+            number, size = int(call.query["startPage"][0]), int(call.query["pageSize"][0])
+            return envelope({"list": self.loans[(number - 1) * size:number * size], "total": len(self.loans)})
         if path == "/order/queryOrders":
             return envelope(page([self.order(call.body)], call.body["pageNum"], int(call.query["pageSize"][0])))
         if path == "/jd/queryTrace":
@@ -841,10 +850,33 @@ class LibraryMemberTests(LibraryCase):
         self.assertEqual(view.read("member/state", {}), {"favorites": ["101"], "cart": [selection(volume="1:1")]})
         coupons = view.read("member/coupons", {})
         self.assertEqual(coupons["counts"], {"available": 1, "mine": 1})
-        self.assertFalse(coupons["claimEnabled"])
+        self.assertTrue(coupons["claimEnabled"])
         self.assertEqual(coupons["available"][0]["status"], "eligible")
         self.assertNotIn("paymentamount", json.dumps(coupons))
         self.assertEqual(view.read("member/addresses", {})["items"][0]["id"], "905")
+
+    def test_coupon_claim_sends_a_single_post_with_the_session_and_json_null(self):
+        requests = []
+        status_checks = []
+
+        def transport(request, _timeout):
+            requests.append(request)
+            if len(requests) > 1:
+                raise TimeoutError()
+            return envelope(None)
+
+        client = LibraryClient(transport, now=NOW.timestamp)
+        client.before_write = lambda: status_checks.append(len(requests))
+        self.assertIsNone(client.claim_coupon(TOKEN, "88"))
+        self.error("INVALID_QUERY", client.claim_coupon, TOKEN, "88&couponrecno=99")
+        self.error("ACTION_UNCONFIRMED", client.claim_coupon, TOKEN, "88", uncertain=True)
+        self.assertEqual(status_checks, [0, 1])
+        self.assertEqual(len(requests), 2)
+        for request in requests:
+            self.assertEqual(request.full_url, "https://s.fslib.com.cn/reader/addToMyCoupons?couponrecno=88")
+            self.assertEqual(request.get_method(), "POST")
+            self.assertEqual(request.data, b"null")
+            self.assertEqual(request.get_header("Token"), TOKEN)
 
     def test_favorite_writes_use_current_canonical_book_and_owned_delete_id(self):
         view = self.fake.view(self.client)
