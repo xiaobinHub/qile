@@ -596,9 +596,7 @@ AND expires_at>%s AND (%s::text IS NULL OR record_id<%s) ORDER BY record_id DESC
         starts = datetime.fromisoformat(pending['date'] + 'T' + times[0]).replace(tzinfo=TZ)
         require(starts > now() and starts >= now() + timedelta(hours=state['config']['minNoticeHours']),
                 409, '课程提前量不足。', 'AUTO_BOOKING_CHANGED')
-        counts = dict(state.get('completedLessonCounts', {}))
-        counts[pending['date']] = max(counts.get(pending['date'], 0), len(times))
-        require(not weekly_limit_reached(state['config'], counts, pending['date']),
+        require(not weekly_limit_reached(state['config'], state.get('completedLessonCounts', {}), pending['date'], len(times)),
                 409, '本周预约节数已达上限。', 'AUTO_BOOKING_CHANGED')
         state.update(pending={**deepcopy(pending), 'configRevision': state['configRevision'], 'runId': state['run']['id']}, phase='booking')
     elif action == 'autoBooking.checkpoint':
@@ -709,7 +707,8 @@ AND expires_at>%s AND (%s::text IS NULL OR record_id<%s) ORDER BY record_id DESC
             if not old or old['operationId'] != pending['operationId']:
                 count = len(pending.get('times', [pending['time']]))
                 state['totalBooked'] += count
-                state['completedLessonCounts'][pending['date']] = count
+                counts = state['completedLessonCounts']
+                counts[pending['date']] = counts.get(pending['date'], 0) + count
                 state['ledger'][pending['date']] = {**pending, 'bookingKeys': payload.get('bookingKeys', []), 'confirmedAt': stamp()}
                 if payload.get('evidence'):
                     state['ledger'][pending['date']]['evidence'] = payload['evidence']
@@ -745,6 +744,13 @@ AND expires_at>%s AND (%s::text IS NULL OR record_id<%s) ORDER BY record_id DESC
         item = state['ledger'].get(payload.get('date'))
         require(item and item['operationId'] == payload.get('operationId'), 409, '预约记录已改变。', 'AUTO_BOOKING_CHANGED')
         state['ledger'].pop(payload['date'])
+        released = len(item.get('times') or [item.get('time')])
+        counts = state['completedLessonCounts']
+        remaining = counts.get(payload['date'], 0) - released
+        if remaining > 0:
+            counts[payload['date']] = remaining
+        else:
+            counts.pop(payload['date'], None)
     else:
         require(False, 400, '自动约课动作不正确。', 'VALIDATION_ERROR')
     save(cur, current, key, record, state)

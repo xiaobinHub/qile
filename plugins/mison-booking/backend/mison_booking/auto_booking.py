@@ -119,6 +119,12 @@ def remember(cursor, kind, **details):
     cursor.setdefault('outcomes', []).append({'kind': kind, **details})
 
 
+def defer_for_weekly_limit(cursor, config, day):
+    remember(cursor, 'weekly-limit', date=day, limit=config.get('weeklyLessons', 0))
+    cursor['dateIndex'] += 1
+    cursor['teacherIndex'] = 0
+
+
 def course_label(day, teacher, time):
     month, date = day[5:7].lstrip('0'), day[8:10].lstrip('0')
     return f'{teacher} {month}/{date} {time}'
@@ -126,12 +132,17 @@ def course_label(day, teacher, time):
 
 def round_message(cursor, fallback):
     outcomes = cursor.get('outcomes', [])
+    weekly = next((item for item in outcomes if item['kind'] == 'weekly-limit'), None)
     priority = ('booked', 'uncertain', 'rejected', 'occupied')
     selected = next((item for kind in priority for item in outcomes if item['kind'] == kind), None)
+    if weekly and (selected is None or selected['kind'] == 'occupied'):
+        return f"本周预约已达 {weekly['limit']} 节上限，其余目标日未再提交。"
     if selected is None:
         return fallback
     others = sum(item['kind'] == 'none' for item in outcomes)
     suffix = f'；其余 {others} 个目标日没有符合条件' if selected['kind'] == 'booked' and others else ''
+    if selected['kind'] == 'booked' and weekly:
+        suffix += '；本周已达上限，其余目标日未再提交'
     if selected['kind'] == 'booked':
         return f"已预约 {course_label(selected['date'], selected['teacherName'], selected['time'])}{suffix}。"
     if selected['kind'] == 'uncertain':
@@ -590,8 +601,7 @@ def matching(context, client, state, cursor):
         day = dates[cursor['dateIndex']]
         slots = config['weekdaySlots'][str(datetime.fromisoformat(day).isoweekday())]
         if weekly_limit_reached(config, lesson_counts, day):
-            cursor['dateIndex'] += 1
-            cursor['teacherIndex'] = 0
+            defer_for_weekly_limit(cursor, config, day)
             continue
         if day in cursor['occupied'] or not slots or day < read_api.now().date().isoformat():
             if day in cursor['occupied']:
@@ -622,8 +632,7 @@ def matching(context, client, state, cursor):
             available = {slot['start']: {**slot, 'reason': None if slot['state'] == 'available' else '该时段不可约。'} for slot in source['slots']}
             count = config.get('dailyLessons', 1)
             if weekly_limit_reached(config, lesson_counts, day, count):
-                cursor['dateIndex'] += 1
-                cursor['teacherIndex'] = 0
+                defer_for_weekly_limit(cursor, config, day)
                 continue
             unavailable = {start for date, tid, start in cursor.get('unavailable', []) if date == day and tid == teacher['id']}
             eligible = [start for start in slots if available.get(start)

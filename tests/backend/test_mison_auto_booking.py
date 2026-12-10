@@ -281,6 +281,7 @@ class AutoBookingApiTests(booking_fixture.BookingApiTests):
             self.assertEqual([body['dtime'] for _, body in self.sent], ['19:30'] * 3)
             self.assertEqual(self.state()['completedLessonCounts'], {day: 1 for day in days[:3]})
             self.assertEqual(set(self.state()['fulfilledDates']), set(days[:3]))
+            self.assertIn('本周已达上限，其余目标日未再提交', self.state()['message'])
 
     def test_existing_lessons_consume_weekly_capacity_across_days(self):
         with self.connected():
@@ -294,6 +295,67 @@ class AutoBookingApiTests(booking_fixture.BookingApiTests):
             self.assertEqual(self.sent, [])
             self.assertEqual(self.state()['completedLessonCounts'][first], 1)
             self.assertNotIn(second, self.state()['fulfilledDates'])
+            self.assertEqual(self.state()['message'], '本周预约已达 1 节上限，其余目标日未再提交。')
+
+    def upcoming_mondays(self, count):
+        start = self.moment.date() + timedelta(days=2)
+        monday = start + timedelta(days=(8 - start.isoweekday()) % 7)
+        return [(monday + timedelta(weeks=offset)).isoformat() for offset in range(count)]
+
+    def test_weekly_limit_skips_a_group_instead_of_filling_the_remainder(self):
+        with self.connected():
+            days = self.next_weekdays(2)
+            weekdays = host.defaults()['weekdaySlots']
+            for day in days:
+                weekdays[str(datetime.fromisoformat(day).isoweekday())] = ['19:30', '20:00']
+            self.configured(dates=days, weekdaySlots=weekdays, dailyLessons=2, weeklyLessons=3)
+            self.start_auto()
+            self.round()
+            appointments = [body for endpoint, body in self.sent if endpoint == 'onevoneAppointment']
+            self.assertEqual([body['ddate'] for body in appointments], [days[0]])
+            self.assertEqual(appointments[0]['lesson_period'], 2)
+            self.assertEqual(self.state()['completedLessonCounts'], {days[0]: 2})
+            self.assertNotIn(days[1], self.state()['fulfilledDates'])
+            self.assertIn('本周已达上限，其余目标日未再提交', self.state()['message'])
+            with patch.object(auto_booking, 'weekly_limit_reached', return_value=False):
+                for _ in range(15):
+                    result = self.step()
+                    if result.get('state') == 'changed':
+                        break
+                else:
+                    self.fail('host did not reject the oversized weekly group')
+            self.assertEqual(result['state'], 'changed')
+            self.assertEqual([body for endpoint, body in self.sent if endpoint == 'onevoneAppointment'], appointments)
+
+    def test_weekly_limit_resets_on_the_next_monday(self):
+        with self.connected():
+            monday, following = self.upcoming_mondays(2)
+            tuesday = (datetime.fromisoformat(monday).date() + timedelta(days=1)).isoformat()
+            days = [monday, tuesday, following]
+            weekdays = host.defaults()['weekdaySlots']
+            for day in days:
+                weekdays[str(datetime.fromisoformat(day).isoweekday())] = ['19:30']
+            self.configured(dates=days, weekdaySlots=weekdays, dailyLessons=1, weeklyLessons=1)
+            self.start_auto()
+            self.round()
+            booked = [body['ddate'] for endpoint, body in self.sent if endpoint == 'onevoneAppointment']
+            self.assertEqual(booked, [monday, following])
+            self.assertEqual(self.state()['completedLessonCounts'], {monday: 1, following: 1})
+            self.assertNotIn(tuesday, self.state()['fulfilledDates'])
+            self.assertIn('本周已达上限，其余目标日未再提交', self.state()['message'])
+
+    def test_cancellation_releases_weekly_capacity_before_rebooking(self):
+        with self.connected():
+            self.configured(weeklyLessons=1)
+            self.start_auto()
+            self.round()
+            self.assertEqual(self.state()['completedLessonCounts'][self.day], 1)
+            original = self.live.pop()
+            self.cancelled.append({'cid': original['cid'], 'dateTime': original['datestart'],
+                                   'teachername': original['teachername'], 'courseware_id': original['courseware_id']})
+            self.round()
+            self.assertEqual([body['ddate'] for endpoint, body in self.sent if endpoint == 'onevoneAppointment'], [self.day, self.day])
+            self.assertEqual(self.state()['completedLessonCounts'][self.day], 1)
 
     def test_notification_keys_encrypted_at_rest_and_hidden_from_members(self):
         with self.connected():
