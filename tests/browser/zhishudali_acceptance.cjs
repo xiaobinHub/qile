@@ -1275,7 +1275,6 @@ async function desktopFlow(page, mock) {
   await page.getByRole("checkbox", { name: /全选/ }).first().check()
   await verifyCheckoutReview(page)
   await confirmCheckout(page)
-  await page.getByRole("button", { name: "确认提交", exact: true }).click()
   await page.getByRole("button", { name: "重试清理借书车", exact: true }).first().click()
   await page.getByText("本次选中的图书已移出借书车。", { exact: true }).first().waitFor()
   assert.equal(mock.submits(), 1)
@@ -1857,7 +1856,6 @@ async function verifySubmissionRecovery(page, mock, childId) {
   await page.getByRole("checkbox", { name: /全选/ }).first().check()
   await page.getByRole("button", { name: "确认借书", exact: true }).click()
   await confirmCheckout(page)
-  await page.getByRole("button", { name: "确认提交", exact: true }).click()
   await page.getByText("借阅回执接口暂不可用。", { exact: true }).waitFor()
   const storageKey = `zhishudali:checkout-submissions:${childId}:2`
   assert.deepEqual(await page.evaluate((key) => JSON.parse(sessionStorage.getItem(key)), storageKey), [[quoteId, 1]])
@@ -1954,7 +1952,6 @@ async function verifyDelayedReceiptRedirect(page, mock) {
   try {
     const checkout = await openRecoveryCheckout(page, mock)
     await confirmCheckout(page)
-    await checkout.getByRole("button", { name: "确认提交", exact: true }).click()
     await checkout.getByText(waiting.message, { exact: true }).waitFor()
     originalAvailable = true
     await checkout.getByText(original.message, { exact: true }).waitFor()
@@ -1963,7 +1960,6 @@ async function verifyDelayedReceiptRedirect(page, mock) {
     await checkout.getByRole("button", { name: "返回借书车" }).click()
     await openCartCheckout(page)
     await confirmCheckout(page)
-    await checkout.getByRole("button", { name: "确认提交", exact: true }).click()
     await checkout.getByText(refused, { exact: true }).waitFor()
     await checkout.getByText(checked.message, { exact: true }).waitFor()
     assert.deepEqual(submissions, [quoteId])
@@ -2039,7 +2035,6 @@ async function verifyCheckoutMemberBlock(page, mock, childId) {
         await page.evaluate(({ key, id }) => sessionStorage.setItem(key, JSON.stringify([[id, 1]])), { key: storageKey, id: quoteId })
       const checkout = await openRecoveryCheckout(page, mock)
       await confirmCheckout(page)
-      await checkout.getByRole("button", { name: "确认提交", exact: true }).click()
       await checkout.getByText(scenario === "blocked" ? blocked : unsent, { exact: true }).waitFor()
       if (scenario === "blocked")
         await checkout.getByRole("button", { name: "重新查找原操作" }).waitFor()
@@ -2058,7 +2053,7 @@ async function verifyCheckoutMemberBlock(page, mock, childId) {
 }
 
 async function verifySavedAddressSelection(page, mock) {
-  const path = /\/(?:checkout\/(?:context|prepare)|member\/(?:addresses(?:\/save)?|operations\/[^/]+))$/
+  const path = /\/(?:checkout\/(?:context|prepare|submit)|member\/(?:addresses(?:\/save)?|operations\/[^/]+))$/
   const confirmedId = "13", otherId = "12"
   let scenario, rows, operationId
   const saves = [], prepares = [], statusReads = []
@@ -2094,6 +2089,12 @@ async function verifySavedAddressSelection(page, mock) {
         address: rows.find((item) => item.id === addressId), count: 1, amount: 0,
         groups: [{ libraryCode: PUB, libraryName: "预借书库", items: [cartEntry], coupon, amount: 0 }],
       } }) })
+    }
+    if (url.endsWith("/checkout/submit")) {
+      assert.equal(request.postDataJSON().id, quoteId)
+      return route.fulfill({ json: ok({
+        id: quoteId, status: "submitted", cleanup: "done", count: 1, amount: 0, message: "借阅订单已提交。",
+      }) })
     }
     return route.fallback()
   }
@@ -2145,7 +2146,7 @@ async function verifySavedAddressSelection(page, mock) {
       }
       await checkout.getByText("新收件人", { exact: false }).waitFor()
       await confirmCheckout(page)
-      await checkout.getByRole("heading", { name: "确认提交借阅订单" }).waitFor()
+      await checkout.getByRole("heading", { name: "借阅提交回执" }).waitFor()
       assert.equal(prepares.at(-1), expectedId)
     }
     assert.equal(saves.length, 5)

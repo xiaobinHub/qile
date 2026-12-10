@@ -360,9 +360,11 @@ try {
   await picker.locator('input[value="12"]').check()
   await picker.getByRole("button", { name: "使用此地址" }).click()
   await button("提交订单").click()
-  await button("确认提交").waitFor()
-  assert.ok(await button("确认提交").isEnabled())
+  await page.getByRole("heading", { name: "借阅提交回执", exact: true }).waitFor()
+  await page.getByText("此册有会员操作待核对。", { exact: true }).waitFor()
   assert.equal(writes.length, writeCount)
+  assert.equal(submissions.length, 1)
+  await expect.poll(() => lookups.at(-1)).toEqual({ cart: [cartTarget("102")], addresses: [{ id: "12" }] })
 
   await section("收藏")
   const fav = remembered.find((row) => row.path === "member/favorites/remove")
@@ -455,7 +457,7 @@ try {
   await fresh.getByRole("tab", { name: "我的", exact: true }).click()
   await freshButton("收藏").click()
   assert.deepEqual(await freshRead(), [])
-  assert.equal(lookups.length, 1)
+  assert.equal(lookups.length, 2)
   const oldFavorite = {
     operationId: randomUUID(),
     path: "member/favorites/remove",
@@ -488,7 +490,6 @@ try {
   await freshButton("更改地址").click()
   await fresh.getByRole("dialog", { name: "更换收货地址" }).locator('input[value="12"]').check()
   await freshButton("使用此地址").click()
-  await freshButton("提交订单").click()
   const oldCart = {
     operationId: randomUUID(),
     path: "member/cart/add",
@@ -505,7 +506,7 @@ try {
     conflicts: [],
     failed: { action: cartTarget("102"), uncertain: true },
   })
-  await freshButton("确认提交").click()
+  await freshButton("提交订单").click()
   await fresh.getByRole("heading", { name: "借阅提交回执", exact: true }).waitFor()
   await freshButton("核对操作结果").waitFor()
   assert.deepEqual(lookups.at(-1), { cart: [cartTarget("102")], addresses: [{ id: "12" }] })
@@ -523,7 +524,7 @@ try {
   assert.ok(await freshButton("从借书车删除《样书103》全册").isEnabled())
   assert.equal(checks.at(-1), oldCart.operationId)
   assert.equal(lookups.length, lookupCount)
-  assert.equal(submissions.length, 1)
+  assert.equal(submissions.length, 2)
 
   // Keep both selections mounted while the original removal is reconciled.
   const stale = await context.newPage()
