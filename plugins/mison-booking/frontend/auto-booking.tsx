@@ -36,6 +36,7 @@ function editableKey(config: AutoBookingConfig) {
     config.weekdaySlots,
     config.minNoticeHours,
     config.dailyLessons,
+    config.weeklyLessons,
     config.rebookCancelled,
     config.checkInterval,
     config.notifications,
@@ -50,6 +51,7 @@ function normalizeConfig(config: AutoBookingConfig): AutoBookingConfig {
     ) as AutoBookingConfig["weekdaySlots"],
     minNoticeHours: config.minNoticeHours ?? 25,
     dailyLessons: config.dailyLessons ?? 1,
+    weeklyLessons: config.weeklyLessons ?? 0,
     rebookCancelled: config.rebookCancelled ?? true,
     checkInterval: config.checkInterval ?? { minMinutes: 4, maxMinutes: 6 },
     notifications: {
@@ -323,6 +325,7 @@ export function AutoBooking({
         weekdaySlots: draft.weekdaySlots,
         minNoticeHours: draft.minNoticeHours,
         dailyLessons: draft.dailyLessons,
+        weeklyLessons: draft.weeklyLessons,
         rebookCancelled: draft.rebookCancelled,
         checkInterval: draft.checkInterval,
         notifications: {
@@ -555,7 +558,7 @@ export function AutoBooking({
               <span>当前轮询配置</span>
               <p>
                 {config
-                  ? `每日 ${config.dailyLessons} 节 · 提前 ${config.minNoticeHours} 小时 · 检查时间 ${checkWindowLabel(config.sleep)} · ${config.rebookCancelled ? "取消后补约" : "取消后不补约"}`
+                  ? `每日 ${config.dailyLessons} 节 · 每周 ${config.weeklyLessons ? `${config.weeklyLessons} 节` : "不限制"} · 提前 ${config.minNoticeHours} 小时 · 检查时间 ${checkWindowLabel(config.sleep)} · ${config.rebookCancelled ? "取消后补约" : "取消后不补约"}`
                   : "—"}
               </p>
             </div>

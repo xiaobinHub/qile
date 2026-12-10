@@ -192,6 +192,7 @@ export type AutoBookingConfig = {
   weekdaySlots: Record<AutoBookingWeekday, string[]>
   minNoticeHours: number
   dailyLessons: number
+  weeklyLessons: number
   rebookCancelled: boolean
   checkInterval: { minMinutes: number; maxMinutes: number }
   notifications: { enabled: boolean; barkKeys: string[]; barkKeyNames?: string[]; events: Array<"booked"> }

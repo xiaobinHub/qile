@@ -230,6 +230,17 @@ export function AutoBookingExecutionSettings({
               onChange={(dailyLessons) => onChange({ ...value, dailyLessons })}
             />
             <Separator />
+            <BookingRuleSlider
+              id={`${prefix}-weekly`}
+              label="每周最多预约"
+              value={value.weeklyLessons}
+              min={0}
+              max={20}
+              unit={value.weeklyLessons ? "节" : "不限制"}
+              disabled={disabled}
+              onChange={(weeklyLessons) => onChange({ ...value, weeklyLessons })}
+            />
+            <Separator />
             <Field orientation="horizontal" className="mison-auto-execution-row mison-auto-rebook">
               <FieldLabel htmlFor={`${prefix}-rebook`}>取消课程后自动补约</FieldLabel>
               <Switch

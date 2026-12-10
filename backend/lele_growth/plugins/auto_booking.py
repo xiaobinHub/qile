@@ -30,7 +30,7 @@ def stamp(moment=None):
 
 def defaults():
     return {'teachers': [], 'dates': [], 'weekdaySlots': {str(day): [] for day in range(1, 8)},
-            'minNoticeHours': 25, 'dailyLessons': 1, 'rebookCancelled': True,
+            'minNoticeHours': 25, 'dailyLessons': 1, 'weeklyLessons': 0, 'rebookCancelled': True,
             'checkInterval': {'minMinutes': 4, 'maxMinutes': 6},
             'sleep': {'enabled': True, 'start': '23:00', 'end': '08:00'},
             'notifications': notifications.defaults()}
@@ -39,6 +39,8 @@ def normalize_config(value):
         value = deepcopy(value)
         if 'dailyLessons' not in value and 'rebookCancelled' not in value:
             value.update(dailyLessons=1, rebookCancelled=True)
+        if 'weeklyLessons' not in value:
+            value['weeklyLessons'] = 0
         value.setdefault('checkInterval', defaults()['checkInterval'])
         value.setdefault('notifications', notifications.defaults())
     return value
@@ -77,7 +79,7 @@ def defer_checks(state, resume):
 def validate_config(value):
     value = normalize_config(value)
     require(isinstance(value, dict) and set(value) == set(defaults()), 400, '自动约课配置字段不正确。', 'VALIDATION_ERROR')
-    teachers, dates, weekdays, notice, daily, rebook, interval, sleep, notification_config = (value[key] for key in defaults())
+    teachers, dates, weekdays, notice, daily, weekly, rebook, interval, sleep, notification_config = (value[key] for key in defaults())
     require(isinstance(teachers, list) and len(teachers) <= 20, 400, '最多选择20位老师。', 'VALIDATION_ERROR')
     identifiers = []
     for teacher in teachers:
@@ -102,6 +104,7 @@ def validate_config(value):
                 and len(set(slots)) == len(slots), 400, '请选择有效且不重复的半小时时段。', 'VALIDATION_ERROR')
     require(type(notice) is int and 0 <= notice <= 8760, 400, '提前小时数应为0至8760的整数。', 'VALIDATION_ERROR')
     require(type(daily) is int and 1 <= daily <= 4, 400, '每天预约节数应为1至4的整数。', 'VALIDATION_ERROR')
+    require(type(weekly) is int and 0 <= weekly <= 20, 400, '每周预约节数应为0至20的整数。', 'VALIDATION_ERROR')
     require(type(rebook) is bool, 400, '取消后补约设置不正确。', 'VALIDATION_ERROR')
     require(isinstance(interval, dict) and set(interval) == {'minMinutes', 'maxMinutes'}
             and type(interval['minMinutes']) is int and type(interval['maxMinutes']) is int
@@ -120,6 +123,17 @@ def viable(config, moment=None):
         datetime.fromisoformat(day + 'T' + slot).replace(tzinfo=TZ) > moment
         and datetime.fromisoformat(day + 'T' + slot).replace(tzinfo=TZ) >= moment + timedelta(hours=config['minNoticeHours'])
         for slot in config['weekdaySlots'][str(datetime.fromisoformat(day).isoweekday())])]
+
+
+def weekly_limit_reached(config, counts, day, additional=0):
+    limit = config.get('weeklyLessons', 0)
+    if not limit:
+        return False
+    start_day = datetime.fromisoformat(day).date()
+    start = (start_day - timedelta(days=start_day.weekday())).isoformat()
+    end = (datetime.fromisoformat(start).date() + timedelta(days=6)).isoformat()
+    used = sum(count for booked_day, count in counts.items() if start <= booked_day <= end)
+    return used + additional > limit
 
 
 def owner(cur, current, actor):
@@ -582,6 +596,10 @@ AND expires_at>%s AND (%s::text IS NULL OR record_id<%s) ORDER BY record_id DESC
         starts = datetime.fromisoformat(pending['date'] + 'T' + times[0]).replace(tzinfo=TZ)
         require(starts > now() and starts >= now() + timedelta(hours=state['config']['minNoticeHours']),
                 409, '课程提前量不足。', 'AUTO_BOOKING_CHANGED')
+        counts = dict(state.get('completedLessonCounts', {}))
+        counts[pending['date']] = max(counts.get(pending['date'], 0), len(times))
+        require(not weekly_limit_reached(state['config'], counts, pending['date']),
+                409, '本周预约节数已达上限。', 'AUTO_BOOKING_CHANGED')
         state.update(pending={**deepcopy(pending), 'configRevision': state['configRevision'], 'runId': state['run']['id']}, phase='booking')
     elif action == 'autoBooking.checkpoint':
         require(state['run'] and state['run']['id'] == payload.get('runId') and state['run']['jobId'] == context['jobId'],

@@ -55,7 +55,7 @@ def cleanup_logs(context):
 
 
 def save(context, body):
-    fields = {'teachers', 'dates', 'weekdaySlots', 'minNoticeHours', 'dailyLessons', 'rebookCancelled', 'checkInterval', 'sleep', 'notifications'}
+    fields = {'teachers', 'dates', 'weekdaySlots', 'minNoticeHours', 'dailyLessons', 'weeklyLessons', 'rebookCancelled', 'checkInterval', 'sleep', 'notifications'}
     body = {**body, 'checkInterval': body.get('checkInterval', {'minMinutes': 4, 'maxMinutes': 6})}
     current = get(context)['config']
     body.setdefault('notifications', current['notifications'])
@@ -341,6 +341,21 @@ def completed_lesson_counts(state, cursor):
     return counts
 
 
+def week_start(day):
+    value = datetime.fromisoformat(day).date()
+    return (value - timedelta(days=value.weekday())).isoformat()
+
+
+def weekly_limit_reached(config, counts, day, additional=0):
+    limit = config.get('weeklyLessons', 0)
+    if not limit:
+        return False
+    start = week_start(day)
+    end = (datetime.fromisoformat(start).date() + timedelta(days=6)).isoformat()
+    used = sum(count for booked_day, count in counts.items() if start <= booked_day <= end)
+    return used + additional > limit
+
+
 def consecutive(starts, count, excluded=()):
     priorities = {int(slot[:2]) * 60 + int(slot[3:]): rank for rank, slot in enumerate(starts)}
     groups = (range(start, start + count * 30, 30) for start in priorities)
@@ -567,12 +582,17 @@ def matching(context, client, state, cursor):
     dates = sorted(config['dates'])
     if not cursor.get('consolidated'):
         consolidate(context, state, cursor)
+    lesson_counts = completed_lesson_counts(state, cursor)
     pointer = cursor.get('snapshot')
     if not pointer or pointer.get('configRevision') != state['configRevision']:
         raise AuthError('AUTO_BOOKING_CHANGED', '排班快照不属于当前配置。')
     while cursor['dateIndex'] < len(dates):
         day = dates[cursor['dateIndex']]
         slots = config['weekdaySlots'][str(datetime.fromisoformat(day).isoweekday())]
+        if weekly_limit_reached(config, lesson_counts, day):
+            cursor['dateIndex'] += 1
+            cursor['teacherIndex'] = 0
+            continue
         if day in cursor['occupied'] or not slots or day < read_api.now().date().isoformat():
             if day in cursor['occupied']:
                 existing = next(iter(cursor.get('holds', {}).get(day, [])), {})
@@ -601,6 +621,10 @@ def matching(context, client, state, cursor):
                 continue
             available = {slot['start']: {**slot, 'reason': None if slot['state'] == 'available' else '该时段不可约。'} for slot in source['slots']}
             count = config.get('dailyLessons', 1)
+            if weekly_limit_reached(config, lesson_counts, day, count):
+                cursor['dateIndex'] += 1
+                cursor['teacherIndex'] = 0
+                continue
             unavailable = {start for date, tid, start in cursor.get('unavailable', []) if date == day and tid == teacher['id']}
             eligible = [start for start in slots if available.get(start)
                         and start not in unavailable and exclusion(config, day, available[start], False) is None]

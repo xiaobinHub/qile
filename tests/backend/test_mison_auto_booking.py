@@ -53,6 +53,18 @@ class AutoBookingRulesTests(unittest.TestCase):
             self.assertEqual([host.check_interval_seconds(config) for _ in range(3)], [120, 300, 199])
         self.assertEqual([call.args for call in random.call_args_list], [(181,)] * 3)
 
+    def test_weekly_limit_defaults_to_unlimited_and_rejects_invalid_values(self):
+        legacy = host.defaults()
+        legacy.pop('weeklyLessons')
+        self.assertEqual(host.validate_config(legacy)['weeklyLessons'], 0)
+        self.assertNotIn('weeklyLessons', legacy)
+        for value in (-1, 21, True, 1.5, None):
+            with self.subTest(value=value), self.assertRaises(ApiError):
+                host.validate_config({**host.defaults(), 'weeklyLessons': value})
+        for value in (0, 20):
+            config = {**host.defaults(), 'weeklyLessons': value}
+            self.assertEqual(host.validate_config(config)['weeklyLessons'], value)
+
     def test_sleep_crosses_midnight_and_resumes_at_exclusive_end(self):
         config = host.defaults()
         for moment, expected in [('2026-11-12T23:00', '2026-11-13T08:00'), ('2026-11-13T07:59', '2026-11-13T08:00')]:
@@ -142,6 +154,7 @@ class AutoBookingApiTests(booking_fixture.BookingApiTests):
         config = self.run_api('auto-booking/config')
         fields = {**host.defaults(), 'teachers': [{'id': '101', 'name': 'Teacher 101', 'avatarUrl': None}], 'dates': [self.day], **changes}
         fields.setdefault('dailyLessons', 1)
+        fields.setdefault('weeklyLessons', 0)
         fields.setdefault('rebookCancelled', True)
         if 'weekdaySlots' not in changes:
             fields['weekdaySlots'][str(datetime.fromisoformat(self.day).isoweekday())] = ['19:30', '19:00'] if changes.get('dailyLessons', 1) == 1 else ['19:30', '20:00']
@@ -249,6 +262,38 @@ class AutoBookingApiTests(booking_fixture.BookingApiTests):
             self.round()
             self.assertEqual(self.sent, [])
             self.assertIn(self.day, self.state()['fulfilledDates'])
+
+    def next_weekdays(self, count):
+        start = self.moment.date() + timedelta(days=2)
+        monday = start + timedelta(days=(8 - start.isoweekday()) % 7)
+        return [(monday + timedelta(days=offset)).isoformat() for offset in range(count)]
+
+    def test_weekly_limit_books_three_lessons_then_skips_remaining_weekdays(self):
+        with self.connected():
+            days = self.next_weekdays(5)
+            weekdays = host.defaults()['weekdaySlots']
+            for day in days:
+                weekdays[str(datetime.fromisoformat(day).isoweekday())] = ['19:30']
+            self.configured(dates=days, weekdaySlots=weekdays, dailyLessons=1, weeklyLessons=3)
+            self.start_auto()
+            self.round()
+            self.assertEqual(len(self.sent), 3)
+            self.assertEqual([body['dtime'] for _, body in self.sent], ['19:30'] * 3)
+            self.assertEqual(self.state()['completedLessonCounts'], {day: 1 for day in days[:3]})
+            self.assertEqual(set(self.state()['fulfilledDates']), set(days[:3]))
+
+    def test_existing_lessons_consume_weekly_capacity_across_days(self):
+        with self.connected():
+            first, second = self.next_weekdays(2)
+            self.live.append(self.fake.record(8801, first + ' 20:00'))
+            weekdays = host.defaults()['weekdaySlots']
+            weekdays[str(datetime.fromisoformat(second).isoweekday())] = ['19:30']
+            self.configured(dates=[first, second], weekdaySlots=weekdays, weeklyLessons=1)
+            self.start_auto()
+            self.round()
+            self.assertEqual(self.sent, [])
+            self.assertEqual(self.state()['completedLessonCounts'][first], 1)
+            self.assertNotIn(second, self.state()['fulfilledDates'])
 
     def test_notification_keys_encrypted_at_rest_and_hidden_from_members(self):
         with self.connected():

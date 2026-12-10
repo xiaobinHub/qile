@@ -99,7 +99,7 @@ exports.exerciseGroupedSettings = async function ({
     const rhythm = editor.getByRole("group", { name: "执行节奏", exact: true })
     const rules = editor.getByRole("group", { name: "预约规则", exact: true })
     assert.equal(await rhythm.getByRole("slider").count(), 4)
-    assert.equal(await rules.getByRole("slider").count(), 2)
+    assert.equal(await rules.getByRole("slider").count(), 3)
     assert.equal(await rhythm.getByRole("switch", { name: /休眠|检查时间/ }).count(), 0)
     assert.equal(
       await rhythm
@@ -850,7 +850,7 @@ exports.exerciseGroupedSettings = async function ({
       await load({ empty: true, member: true, notifications })
       assert.equal(await toggle().isDisabled(), true)
       assert.equal(await editor.getByRole("button", { name: /设置时段/ }).count(), 0)
-      for (const name of ["最少提前预约", "每天最多预约", "检查开始", "检查结束"]) {
+      for (const name of ["最少提前预约", "每天最多预约", "每周最多预约", "检查开始", "检查结束"]) {
         const slider = editor.getByRole("slider", { name, exact: true })
         assert.equal(await slider.getAttribute("aria-disabled"), "true")
         assert.notEqual(await slider.getAttribute("tabindex"), "0")
