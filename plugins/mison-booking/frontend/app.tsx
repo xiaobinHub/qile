@@ -84,8 +84,8 @@ function StartupSkeleton() {
 }
 
 export function App({ context }: { context: PluginContext }) {
-  const [view, setView] = useState("teachers")
-  const [calendarVisited, setCalendarVisited] = useState(false)
+  const [view, setView] = useState("calendar")
+  const [calendarVisited, setCalendarVisited] = useState(true)
   const [autoBookingVisited, setAutoBookingVisited] = useState(false)
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null),
     [bootstrapError, setBootstrapError] = useState("")
@@ -98,7 +98,6 @@ export function App({ context }: { context: PluginContext }) {
   const [nextCursor, setNextCursor] = useState<string | null>(null),
     [total, setTotal] = useState<number | null>(null)
   const [listLoading, setListLoading] = useState(false),
-    [teacherListRevision, setTeacherListRevision] = useState<number | null>(null),
     [listEpoch, setListEpoch] = useState(0),
     [error, setError] = useState("")
   const [expanded, setExpanded] = useState(false),
@@ -169,7 +168,6 @@ export function App({ context }: { context: PluginContext }) {
   )
   const connected = bootstrap?.connection.status === "connected"
   const bindingRevision = bootstrap?.connection.bindingRevision ?? 0
-  const teachersReady = teacherListRevision === bindingRevision
   const syncCourses = useCallback(async () => {
     if (!live.current || context.signal.aborted) return
     if (syncing.current) {
@@ -202,8 +200,8 @@ export function App({ context }: { context: PluginContext }) {
     return pending
   }, [context])
   useEffect(() => {
-    if (connected && teachersReady) void syncCourses()
-  }, [connected, bindingRevision, teachersReady, syncCourses])
+    if (connected) void syncCourses()
+  }, [connected, bindingRevision, syncCourses])
   const unresolvedBooking =
     !!operation &&
     ["prepared", "dispatching", "uncertain", "partially_succeeded", "needs_repair"].includes(
@@ -298,30 +296,25 @@ export function App({ context }: { context: PluginContext }) {
       } finally {
         if (seq === listGeneration.current && !context.signal.aborted && live.current) {
           setListLoading(false)
-          if (!cursor) setTeacherListRevision(bindingRevision)
         }
       }
     },
-    [context, query, bindingRevision],
+    [context, query],
   )
   const loadMoreTeachers = useCallback(
     () => void loadTeachers(nextCursor),
     [loadTeachers, nextCursor],
   )
   useEffect(() => {
-    if (connected) {
-      setNextCursor(null)
-      void loadTeachers()
-    }
+    if (!connected || view !== "teachers") return
+    setNextCursor(null)
+    void loadTeachers()
     return () => {
       listGeneration.current++
     }
-  }, [connected, loadTeachers, refresh, listEpoch])
+  }, [connected, view, loadTeachers, refresh, listEpoch, bindingRevision])
   useEffect(() => {
-    if (!connected || !teachersReady) {
-      setOptions(undefined)
-      return
-    }
+    if (!connected || view !== "teachers") return
     let alive = true
     void request<TeacherFilters>(context, "teacher-filters")
       .then((r) => {
@@ -333,7 +326,7 @@ export function App({ context }: { context: PluginContext }) {
     return () => {
       alive = false
     }
-  }, [context, connected, bindingRevision, teachersReady])
+  }, [context, connected, bindingRevision, view])
   useEffect(() => {
     let alive = true
     if (!teacher || !connected) return
@@ -758,15 +751,15 @@ export function App({ context }: { context: PluginContext }) {
   }
   function accountChanged(connection: Connection) {
     clearBookingSource()
-    setView("teachers")
-    setCalendarVisited(false)
+    setView("calendar")
+    setCalendarVisited(true)
     setAutoBookingVisited(false)
     setBootstrap((old) => (old ? { ...old, connection } : old))
     setError("")
     setAccountOpen(false)
     setCancelledBookingsOpen(false)
     listGeneration.current++
-    setTeacherListRevision(null)
+    setOptions(undefined)
     setListEpoch((value) => value + 1)
     setTeachers([])
     setTeacher(null)
@@ -794,17 +787,17 @@ export function App({ context }: { context: PluginContext }) {
     <PageActiveContext.Provider value={pageActive}>
       <Tabs asChild value={view} onValueChange={changeView}>
         <Card className="mison-booking gap-0 py-0" data-viewport-contained ref={root}>
-          {(!bootstrap && !bootstrapError) || (connected && !teachersReady) ? (
+          {!bootstrap && !bootstrapError ? (
             <StartupSkeleton />
           ) : (
             <>
               {connected ? (
                 <CardHeader className="mison-header">
                   <TabsList aria-label="美森约课功能" className="mison-page-tabs">
-                    <TabsTrigger value="teachers">教师与约课</TabsTrigger>
                     <TabsTrigger value="calendar" ref={calendarTab}>
                       课程日历
                     </TabsTrigger>
+                    <TabsTrigger value="teachers">教师与约课</TabsTrigger>
                     <TabsTrigger value="auto-booking">自动约课</TabsTrigger>
                   </TabsList>
                   <Button

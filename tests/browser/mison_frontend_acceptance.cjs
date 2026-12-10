@@ -536,7 +536,11 @@ async function main() {
     })
     page.on("request", (req) => requests.push(req.url()))
     const ready = () =>
-      page.getByRole("heading", { name: `可约老师 · ${touchAcceptance ? 60 : 6}` }).waitFor()
+      page.getByRole("tab", { name: "课程日历", exact: true }).waitFor().then(async () => {
+        const teacherTab = page.getByRole("tab", { name: "教师与约课", exact: true })
+        if ((await teacherTab.getAttribute("aria-selected")) !== "true") await teacherTab.click()
+        await page.getByRole("heading", { name: `可约老师 · ${touchAcceptance ? 60 : 6}` }).waitFor()
+      })
     const count = (n) =>
       page.waitForFunction((n) => document.querySelectorAll(".mison-teacher-card").length === n, n)
     const slot = (time) => page.getByRole("button", { name: time, exact: true })
@@ -585,33 +589,54 @@ async function main() {
     await page.goto(entryUrl)
     if (startupAcceptance) {
       const prefix = "/api/children/a/plugins/mison-booking/runtime/"
+      const runtimeCalls = () =>
+        requests
+          .map((request) => new URL(request))
+          .filter((url) => url.pathname.startsWith(prefix))
+          .map((url) => url.pathname.slice(prefix.length) + url.search)
+      const courseSync = page.waitForRequest(
+        (request) => new URL(request.url()).pathname === prefix + "course-sync/run",
+      )
+      const upcomingPage = page.waitForRequest((request) => {
+        const url = new URL(request.url())
+        return (
+          url.pathname === prefix + "bookings/pages" && url.searchParams.get("status") === "upcoming"
+        )
+      })
+      await page.locator('[data-view="plugin:mison-booking"]').click()
+      await page.getByRole("tab", { name: "课程日历", exact: true }).waitFor()
+      await Promise.all([courseSync, upcomingPage])
+      await page.waitForFunction(
+        () => document.querySelector(".mison-course-calendar")?.getAttribute("aria-busy") === "false",
+      )
+      const beforeTeachers = runtimeCalls()
+      assert.equal(beforeTeachers[0], "bootstrap?details=0")
+      assert.equal(
+        beforeTeachers.some((call) => {
+          const name = call.split("?")[0]
+          return name === "teachers" || name === "teacher-filters"
+        }),
+        false,
+        "calendar home does not load the teacher list",
+      )
+      assert.equal(await page.locator(".mison-startup").count(), 0)
       const firstTeachers = page.waitForRequest((request) => {
         const url = new URL(request.url())
         return url.pathname === prefix + "teachers" && !url.searchParams.has("cursor")
       })
-      await page.locator('[data-view="plugin:mison-booking"]').click()
-      await firstTeachers
-      await page.locator(".mison-startup").waitFor()
-      assert.deepEqual(
-        requests
-          .map((request) => new URL(request))
-          .filter((url) => url.pathname.startsWith(prefix))
-          .map((url) => url.pathname.slice(prefix.length) + url.search),
-        ["bootstrap?details=0", "teachers"],
-        "only the lightweight bootstrap and the first teachers start before the list is ready",
-      )
-      const afterTeachers = ["teacher-filters", "course-sync/run"].map((operation) =>
-        page.waitForRequest((request) => new URL(request.url()).pathname === prefix + operation),
+      const filtersRequest = page.waitForRequest(
+        (request) => new URL(request.url()).pathname === prefix + "teacher-filters",
       )
       const continuation = page.waitForRequest((request) => {
         const url = new URL(request.url())
         return url.pathname === prefix + "teachers" && url.searchParams.has("cursor")
       })
+      await page.getByRole("tab", { name: "教师与约课", exact: true }).click()
+      await Promise.all([firstTeachers, filtersRequest])
       startupTeachers.resolve()
       const firstBooking = page.locator('[data-book-teacher="demo-0"]')
       await firstBooking.waitFor()
       assert.equal(await firstBooking.isEnabled(), true)
-      await Promise.all(afterTeachers)
       await count(3)
       const timeFilter = page.getByRole("button", { name: "筛选时段", exact: true })
       assert.equal(await timeFilter.isDisabled(), true)
@@ -1091,6 +1116,7 @@ async function main() {
       { times: 1 },
     )
     await page.getByRole("tab", { name: "课程日历", exact: true }).click()
+    await page.getByRole("button", { name: "刷新课程", exact: true }).click()
     await bookingPageRequest
     const oldMount = await page.locator('[data-plugin-root="mison-booking"]').elementHandle()
     Object.assign(plugin, {
@@ -1103,12 +1129,12 @@ async function main() {
     releaseBookingPage()
     Object.assign(plugin, { enabled: true, effectiveEnabled: true, revision: plugin.revision + 1 })
     await page.evaluate(() => window.dispatchEvent(new Event("focus")))
-    await page.locator('[data-view="plugin:mison-booking"]').click()
-    await ready()
-    assert.equal(await oldMount.evaluate((node) => node.isConnected), false)
     const freshBookingPage = page.waitForResponse((response) =>
       response.url().endsWith("/runtime/bookings/pages?status=upcoming&page=1"),
     )
+    await page.locator('[data-view="plugin:mison-booking"]').click()
+    await ready()
+    assert.equal(await oldMount.evaluate((node) => node.isConnected), false)
     await page.getByRole("tab", { name: "课程日历", exact: true }).click()
     assert.equal((await freshBookingPage).ok(), true)
     await page.waitForFunction(

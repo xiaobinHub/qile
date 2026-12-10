@@ -765,12 +765,16 @@ exports.exerciseAutoBooking = async function ({
     await page.setViewportSize(options.viewport ?? { width: 1440, height: 1000 })
     await page.goto(entryUrl)
     await page.locator('[data-view="plugin:mison-booking"]').click()
-    await page.getByRole("heading", { name: "可约老师 · 6", exact: true }).waitFor()
+    await page.getByRole("region", { name: "课程日历", exact: true }).waitFor()
     assert.deepEqual(await tabs.getByRole("tab").allTextContents(), [
-      "教师与约课",
       "课程日历",
+      "教师与约课",
       "自动约课",
     ])
+    assert.equal(
+      await tabs.getByRole("tab", { name: "课程日历", exact: true }).getAttribute("aria-selected"),
+      "true",
+    )
     await tabs.getByRole("tab", { name: "自动约课", exact: true }).click()
     await auto.waitFor()
     if (options.settings) await internalTab("预约设置").click()

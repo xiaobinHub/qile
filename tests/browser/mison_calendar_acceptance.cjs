@@ -383,6 +383,7 @@ exports.exerciseCalendar = async function ({ page, out, fixture }) {
     page.evaluate(
       () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
     )
+  await tabs.getByRole("tab", { name: "教师与约课", exact: true }).click()
   await page.locator('[data-book-teacher="demo-0"]').click()
   const stage = page.getByRole("region", { name: "约课区" })
   await stage.getByRole("button", { name: "10:00", exact: true }).click()
