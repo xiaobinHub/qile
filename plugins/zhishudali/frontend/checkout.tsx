@@ -8,7 +8,7 @@ import { errorText, useResource, type LibraryApi } from "./api"
 import { cartItem, cartKey, cartUnavailable, groupCart } from "./library-model"
 import { OperationNotice, type MemberOperations } from "./member-operations"
 import { existingReceiptId, isCheckoutRejection, ReceiptCard, type Receipts } from "./receipts"
-import type { Address, CartEntry, CartKey, CheckoutContext, Library, PrepareResult, Quote } from "./types"
+import type { Address, CartEntry, CartKey, CheckoutContext, Library, PrepareResult } from "./types"
 import { Button, Cover, Loading, NativeSelect, Notice, Overlay, PersonalEmptyState, Retry } from "./ui"
 
 function addressText(address: Address) {
@@ -115,8 +115,6 @@ export function CheckoutPage({
 }) {
   const [addressId, setAddressId] = useState<string | null>()
   const [coupons, setCoupons] = useState<Record<string, string>>({})
-  const [quote, setQuote] = useState<Quote>()
-  const [expired, setExpired] = useState(false)
   const [selectedReceiptId, setReceiptId] = useState("")
   const [error, setError] = useState("")
   const [preparing, setPreparing] = useState(false)
@@ -124,7 +122,6 @@ export function CheckoutPage({
   const [pickingAddress, setPickingAddress] = useState<HTMLElement>()
   const [pendingAddressId, setPendingAddressId] = useState("")
   const preparingRef = useRef(false)
-  const confirmingRef = useRef(false)
   const id = useId()
   const receiptId = receipts.receiptIdsByQuote[selectedReceiptId] ?? selectedReceiptId
   const receipt = receipts.local[receiptId]
@@ -132,7 +129,7 @@ export function CheckoutPage({
     () => api.get<CheckoutContext>("checkout/context"),
     [api, operations.revision],
   )
-  const data = useResource(loadContext, active && !quote && !receiptId)
+  const data = useResource(loadContext, active && !receiptId)
   const keys = new Set(items.map(cartKey))
   const addresses = data.data?.addresses ?? []
   const address = addressId === undefined
@@ -156,23 +153,15 @@ export function CheckoutPage({
   const covered = !!groups.length && groups.every((group) => !!group.couponId)
   const noMissingInfo = !!address && eligible && covered
   const busy = preparing || (!!receiptId && receipts.busy.has(receiptId))
-  const canCheckout = operations.canCheckout(items, quote?.address.id ?? address?.id)
+  const canCheckout = operations.canCheckout(items, address?.id)
   const ready =
     active && canCheckout && !busy && !data.loading && !data.error && noMissingInfo
   const canSaveAddress = operations.canWrite("member/addresses/save", {})
 
   const headingRef = useRef<HTMLHeadingElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
-  const title = receiptId ? "借阅提交回执" : quote ? "确认提交借阅订单" : "确认借书"
-  const step = receiptId ? "receipt" : quote ? "quote" : "review"
-
-  useEffect(() => {
-    if (!quote) return
-    const remaining = Date.parse(quote.expiresAt) - Date.now()
-    if (!Number.isFinite(remaining)) return
-    const timeout = window.setTimeout(() => setExpired(true), Math.max(0, remaining))
-    return () => window.clearTimeout(timeout)
-  }, [quote])
+  const title = receiptId ? "借阅提交回执" : "确认借书"
+  const step = receiptId ? "receipt" : "review"
 
   useLayoutEffect(() => {
     if (bodyRef.current) bodyRef.current.scrollTop = 0
@@ -188,11 +177,12 @@ export function CheckoutPage({
     }
   }, [returnFocus])
 
-  async function prepare() {
+  async function submitOrder() {
     if (!ready || !address || preparingRef.current) return
     preparingRef.current = true
     setPreparing(true)
     setError("")
+    let submitted = false
     try {
       const result = await api.post<PrepareResult>("checkout/prepare", {
         items,
@@ -203,12 +193,17 @@ export function CheckoutPage({
       if ("receipt" in result) {
         receipts.record(result.receipt)
         setReceiptId(result.receipt.id)
-      } else {
-        setExpired(false)
-        setQuote(result.quote)
+        return
       }
+      const quote = result.quote
+      setReceiptId(quote.id)
+      submitted = true
+      const actualId = await receipts.submit(quote, () => {
+        void operations.findConflicts({ cart: items, addresses: [{ id: quote.address.id }] })
+      })
+      if (actualId && api.isCurrent()) setReceiptId(actualId)
     } catch (cause) {
-      if (!api.isCurrent()) return
+      if (!api.isCurrent() || submitted) return
       const linkedId = existingReceiptId(cause)
       if (linkedId) {
         setReceiptId(linkedId)
@@ -222,25 +217,6 @@ export function CheckoutPage({
     } finally {
       preparingRef.current = false
       if (api.isCurrent()) setPreparing(false)
-    }
-  }
-
-  async function confirm() {
-    if (!quote || expired || busy || !active || !canCheckout || confirmingRef.current) return
-    if (Date.parse(quote.expiresAt) <= Date.now()) {
-      setExpired(true)
-      return
-    }
-    confirmingRef.current = true
-    try {
-      setReceiptId(quote.id)
-      setQuote(undefined)
-      const actualId = await receipts.submit(quote, () => {
-        void operations.findConflicts({ cart: items, addresses: [{ id: quote.address.id }] })
-      })
-      if (actualId && api.isCurrent()) setReceiptId(actualId)
-    } finally {
-      confirmingRef.current = false
     }
   }
 
@@ -262,19 +238,17 @@ export function CheckoutPage({
       <section className="zsd-checkout-page" aria-busy={busy}>
         <header className="zsd-checkout-heading">
           <div className="zsd-checkout-heading-row">
-            {!quote && (
-              <Button
-                variant="outline"
-                size="icon"
-                className="zsd-checkout-back"
-                aria-label="返回借书车"
-                title="返回借书车"
-                disabled={busy}
-                onClick={onClose}
-              >
-                <ArrowLeft aria-hidden="true" />
-              </Button>
-            )}
+            <Button
+              variant="outline"
+              size="icon"
+              className="zsd-checkout-back"
+              aria-label="返回借书车"
+              title="返回借书车"
+              disabled={busy}
+              onClick={onClose}
+            >
+              <ArrowLeft aria-hidden="true" />
+            </Button>
             <h2 tabIndex={-1} ref={headingRef}>
               {title}
             </h2>
@@ -293,33 +267,6 @@ export function CheckoutPage({
               onRetry={() => void receipts.lookup(receiptId)}
             />
           )
-        ) : quote ? (
-          <div className="zsd-checkout-confirm">
-            {expired && <Notice error>本次确认已过期，请返回重新核对。</Notice>}
-            <AddressChoice address={quote.address} />
-            {quote.groups.map((group) => (
-              <section key={group.libraryCode}>
-                <div className="zsd-checkout-pair">
-                  <span>
-                    {group.libraryName} · {group.items.length} 册
-                  </span>
-                  <strong>{group.coupon.title}</strong>
-                </div>
-                {group.items.map((item) => (
-                  <p className="zsd-muted" key={cartKey(cartItem(item))}>
-                    {item.book.title} · {item.volumeLabel || item.volume}
-                  </p>
-                ))}
-              </section>
-            ))}
-            <div className="zsd-checkout-pair zsd-checkout-total">
-              <span>共 {quote.count} 册，应付金额</span>
-              <strong>¥0.00</strong>
-            </div>
-            <p className="zsd-muted">
-              确认后将向佛山图书馆提交借阅订单，成功后移出本次选中的借书车记录。
-            </p>
-          </div>
         ) : (
           <>
             {data.loading && !data.data && <CheckoutSkeleton count={items.length} />}
@@ -419,30 +366,9 @@ export function CheckoutPage({
         </div>
         {!receiptId && (
           <footer className="zsd-checkout-actions">
-            {quote ? (
-              <>
-                <Button
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => {
-                    setQuote(undefined)
-                    data.refresh()
-                  }}
-                >
-                  返回修改
-                </Button>
-                <Button
-                  disabled={!active || expired || busy || !canCheckout}
-                  onClick={() => void confirm()}
-                >
-                  确认提交
-                </Button>
-              </>
-            ) : (
-              <Button disabled={!ready} onClick={() => void prepare()}>
-                {preparing ? "正在核对…" : "提交订单"}
-              </Button>
-            )}
+            <Button disabled={!ready} onClick={() => void submitOrder()}>
+              {preparing ? "正在提交…" : "提交订单"}
+            </Button>
           </footer>
         )}
       </section>

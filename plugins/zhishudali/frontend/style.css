@@ -1486,7 +1486,6 @@
 .zsd-checkout-main,
 .zsd-checkout-card,
 .zsd-checkout-summary,
-.zsd-checkout-confirm,
 .zsd-checkout-fees {
   display: grid;
   gap: 12px;
@@ -1584,14 +1583,6 @@
 .zsd-checkout-summary {
   position: sticky;
   top: 0;
-}
-.zsd-checkout-confirm {
-  gap: 16px;
-}
-.zsd-checkout-confirm > section {
-  display: grid;
-  gap: 6px;
-  min-width: 0;
 }
 .zsd-address-options {
   display: grid;
