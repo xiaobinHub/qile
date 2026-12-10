@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "id": "zhishudali",
-  "version": "1.0.85",
+  "version": "1.0.86",
   "type": "page",
   "name": "知书达里",
   "description": "查询佛山图书馆馆藏，收藏图书、免邮借阅、续借、预约上门还书和查看订单物流。",
