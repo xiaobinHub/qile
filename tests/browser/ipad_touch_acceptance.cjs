@@ -103,6 +103,7 @@ async function exerciseMisonTouch({ page, browserContext, origin, entryUrl, out,
     await page.goto(entryUrl || `${origin}/parent-assets/`)
     await page.locator('[data-view="plugin:mison-booking"]').waitFor()
     await page.locator('[data-view="plugin:mison-booking"]').click()
+    await page.getByRole("tab", { name: "教师与约课", exact: true }).click()
     await page.getByRole("heading", { name: "可约老师 · 60" }).waitFor()
   }
   if (process.env.IPAD_CORE_ONLY !== "1") {

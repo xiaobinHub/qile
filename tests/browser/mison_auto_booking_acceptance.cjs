@@ -72,6 +72,7 @@ exports.createAutoBookingFixture = function () {
       weekdaySlots: { ...weekdays(), ...(empty ? {} : { 3: ["09:30", "10:00"], 4: ["18:00"] }) },
       minNoticeHours,
       dailyLessons: 1,
+      weeklyLessons: 0,
       rebookCancelled: true,
       checkInterval: { minMinutes: 4, maxMinutes: 6 },
       notifications: structuredClone(notifications),
@@ -409,6 +410,7 @@ exports.createAutoBookingFixture = function () {
                 "weekdaySlots",
                 "minNoticeHours",
                 "dailyLessons",
+                "weeklyLessons",
                 "rebookCancelled",
                 "checkInterval",
                 "notifications",
@@ -763,12 +765,16 @@ exports.exerciseAutoBooking = async function ({
     await page.setViewportSize(options.viewport ?? { width: 1440, height: 1000 })
     await page.goto(entryUrl)
     await page.locator('[data-view="plugin:mison-booking"]').click()
-    await page.getByRole("heading", { name: "可约老师 · 6", exact: true }).waitFor()
+    await page.getByRole("region", { name: "课程日历", exact: true }).waitFor()
     assert.deepEqual(await tabs.getByRole("tab").allTextContents(), [
-      "教师与约课",
       "课程日历",
+      "教师与约课",
       "自动约课",
     ])
+    assert.equal(
+      await tabs.getByRole("tab", { name: "课程日历", exact: true }).getAttribute("aria-selected"),
+      "true",
+    )
     await tabs.getByRole("tab", { name: "自动约课", exact: true }).click()
     await auto.waitFor()
     if (options.settings) await internalTab("预约设置").click()
@@ -1110,6 +1116,13 @@ exports.exerciseAutoBooking = async function ({
       await daily.evaluate((el) => el.scrollIntoView({ block: "center" }))
       await daily.press("ArrowRight")
       assert.equal(await daily.getAttribute("aria-valuenow"), "2")
+      const weekly = editor.getByRole("slider", { name: "每周最多预约", exact: true })
+      assert.equal(await weekly.getAttribute("aria-valuenow"), "0")
+      await weekly.press("ArrowRight")
+      await weekly.press("ArrowRight")
+      await weekly.press("ArrowRight")
+      assert.equal(await weekly.getAttribute("aria-valuenow"), "3")
+      assert.match(await weekly.getAttribute("aria-valuetext"), /^3/)
       const rebook = editor.getByRole("switch", { name: "取消课程后自动补约", exact: true })
       await rebook.click()
       assert.equal(await rebook.isChecked(), false)
@@ -1156,6 +1169,7 @@ exports.exerciseAutoBooking = async function ({
       assert.deepEqual(fixture.config.weekdaySlots["4"], ["18:00"])
       assert.equal(fixture.config.minNoticeHours, 26)
       assert.equal(fixture.config.dailyLessons, 2)
+      assert.equal(fixture.config.weeklyLessons, 3)
       assert.equal(fixture.config.rebookCancelled, false)
       assert.deepEqual(fixture.config.sleep, { enabled: true, start: "22:00", end: "07:00" })
       await ready()
