@@ -304,7 +304,7 @@ async function main() {
           if (scheduleRequestMode === "failure")
             return json({
               ok: false,
-              error: { code: "UPSTREAM_UNAVAILABLE", message: "模拟时段查询失败" },
+              error: { code: "UPSTREAM_UNAVAILABLE", message: "该老师由于断电暂时无法预约" },
             })
         }
         const response = await fixtureApi(relative, options)
@@ -897,8 +897,6 @@ async function main() {
       return
     }
     if (process.env.SCHEDULE_TRANSITION_ACCEPTANCE === "1") {
-      await page.locator('[data-book-teacher="demo-0"]').click()
-      await slot("10:00").waitFor()
       await require("./mison_schedule_transition.cjs")({
         page,
         stage: page.getByRole("region", { name: "约课区" }),

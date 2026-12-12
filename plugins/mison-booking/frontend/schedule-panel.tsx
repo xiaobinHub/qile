@@ -1,4 +1,12 @@
-import { Check, ChevronLeft, ChevronRight, ChevronsUp, FileText, Info } from "lucide-react"
+import {
+  CalendarOff,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsUp,
+  FileText,
+  Info,
+} from "lucide-react"
 import { Switch } from "@shared/components/ui/switch"
 import { Field, FieldLabel } from "@shared/components/ui/field"
 import { Badge } from "@shared/components/ui/badge"
@@ -89,8 +97,12 @@ export function SchedulePanel({
     const timer = setTimeout(() => setLoadingVisible(true), 120)
     return () => clearTimeout(timer)
   }, [loading, staleTeacher])
-  const showSkeleton = (loading && (!schedule || loadingVisible)) || (!!loadError && staleTeacher)
+  const showSkeleton = loading && (!schedule || loadingVisible)
+  const showLoadError = !loading && !!loadError
+  const scheduleUnavailable = showLoadError && (!schedule || staleTeacher)
+  const hideStaleDates = showLoadError && staleTeacher
   const activeDate = requestedDate ?? schedule?.date ?? ""
+  const headingDate = hideStaleDates ? requestedDate : activeDate
   const filteredDays = schedule?.days.filter((day) => !onlyAvailable || day.available) ?? []
   const slotMap = new Map(schedule?.slots.map((slot) => [slot.start, slot]) ?? [])
   const allSlots = Array.from(new Set([...slotTimes, ...slotMap.keys()]))
@@ -135,6 +147,7 @@ export function SchedulePanel({
       operation.state,
     )
   const scheduleBlocked = blocked || loading || staleTeacher || !!unresolved
+  const datesBlocked = scheduleBlocked || !schedule
   useEffect(() => {
     if (
       !onlyAvailable ||
@@ -168,7 +181,12 @@ export function SchedulePanel({
           ? `每次最多预约${limit}课时`
           : ""
   return (
-    <section className="mison-stage" aria-label="约课区" aria-busy={loading || busy}>
+    <section
+      className="mison-stage"
+      aria-label="约课区"
+      aria-busy={loading || busy}
+      data-schedule-unavailable={(step === "schedule" && scheduleUnavailable) || undefined}
+    >
       <header className="mison-stage-header">
         <div className="mison-person">
           <Button
@@ -313,8 +331,8 @@ export function SchedulePanel({
                 <div className="mison-date-heading">
                   <h3 className="mison-schedule-month">
                     <span>
-                      {activeDate
-                        ? `${activeDate.slice(0, 4)}年${Number(activeDate.slice(5, 7))}月`
+                      {headingDate
+                        ? `${headingDate.slice(0, 4)}年${Number(headingDate.slice(5, 7))}月`
                         : "选择上课日期"}
                     </span>
                     {showSkeleton ? (
@@ -324,13 +342,13 @@ export function SchedulePanel({
                   <Field
                     orientation="horizontal"
                     className="mison-available-dates"
-                    data-disabled={scheduleBlocked || undefined}
+                    data-disabled={datesBlocked || undefined}
                   >
                     <Switch
                       id={onlyAvailableId}
                       className="after:-inset-y-3.5"
                       checked={onlyAvailable}
-                      disabled={scheduleBlocked}
+                      disabled={datesBlocked}
                       onCheckedChange={(checked) => {
                         setOnlyAvailable(checked === true)
                         if (
@@ -350,7 +368,7 @@ export function SchedulePanel({
                     variant="outline"
                     size="icon"
                     aria-label="上一组日期"
-                    disabled={scheduleBlocked || page === 0}
+                    disabled={datesBlocked || page === 0}
                     onClick={() => setPage(page - 1)}
                   >
                     <ChevronLeft />
@@ -359,11 +377,7 @@ export function SchedulePanel({
                     variant="outline"
                     size="icon"
                     aria-label="下一组日期"
-                    disabled={
-                      scheduleBlocked ||
-                      !schedule ||
-                      (page + 1) * datesPerPage >= filteredDays.length
-                    }
+                    disabled={datesBlocked || (page + 1) * datesPerPage >= filteredDays.length}
                     onClick={() => setPage(page + 1)}
                   >
                     <ChevronRight />
@@ -381,11 +395,12 @@ export function SchedulePanel({
                 ref={dateStrip}
                 style={{
                   gridTemplateColumns: `repeat(${datesPerPage}, 64px)`,
+                  visibility: hideStaleDates ? "hidden" : undefined,
                 }}
-                disabled={scheduleBlocked}
+                disabled={datesBlocked}
                 aria-label="上课日期"
               >
-                {onlyAvailable && !dates.length && !loading && !showSkeleton ? (
+                {onlyAvailable && !dates.length && !loading && !showLoadError ? (
                   <small className="mison-no-dates">暂无可约日期</small>
                 ) : null}
                 {showSkeleton && !dates.length
@@ -410,7 +425,11 @@ export function SchedulePanel({
                   </ToggleGroupItem>
                 ))}
               </ToggleGroup>
-              <div className="mison-slots-region" aria-busy={loading}>
+              <div
+                className="mison-slots-region"
+                data-load-error={showLoadError || undefined}
+                aria-busy={loading}
+              >
                 {slots.length ? (
                   <ToggleGroup
                     type="multiple"
@@ -449,22 +468,25 @@ export function SchedulePanel({
                       <Skeleton key={index} className="mison-slot-skeleton" />
                     ))}
                   </div>
-                ) : (
+                ) : !showLoadError ? (
                   <Empty title="当天暂无可约时段">
                     <p>试试其他日期，或选择另一位老师。</p>
                   </Empty>
-                )}
+                ) : null}
                 {loading ? (
                   <span className="sr-only" role="status">
                     正在加载时段…
                   </span>
-                ) : loadError ? (
-                  <div className="mison-slots-overlay" role="alert">
-                    <span>{loadError}</span>
+                ) : showLoadError ? (
+                  <Empty
+                    className="mison-schedule-error"
+                    title={<span role="alert">{loadError}</span>}
+                    icon={<CalendarOff aria-hidden="true" />}
+                  >
                     <Button variant="outline" onClick={onRetry}>
                       重试
                     </Button>
-                  </div>
+                  </Empty>
                 ) : null}
               </div>
               {disabledReason && selected.length && contiguous ? (
