@@ -262,13 +262,15 @@ export function Empty({
   title,
   children,
   icon = <UserRound />,
+  className,
 }: {
-  title: string
+  title: ReactNode
   children?: ReactNode
   icon?: ReactNode
+  className?: string
 }) {
   return (
-    <SharedEmpty className="mison-empty">
+    <SharedEmpty className={cn("mison-empty", className)}>
       <EmptyHeader>
         <EmptyMedia variant="icon">{icon}</EmptyMedia>
         <EmptyTitle role="heading" aria-level={3}>

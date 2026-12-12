@@ -6,7 +6,21 @@ module.exports = async function exerciseScheduleTransition({ page, stage, out, s
   const evidence = []
   const loading = stage.getByText("正在加载时段…", { exact: true })
   const skeleton = stage.locator("[data-schedule-loading]")
+  const error = stage.getByRole("alert")
+  const retry = stage.getByRole("button", { name: "重试", exact: true })
+  const firstSlot = stage.getByRole("button", { name: "10:00", exact: true })
+  const available = stage.getByRole("switch", { name: "只看可约日期/时段" })
   const choose = (id) => page.locator(`[data-book-teacher="demo-${id}"]`).click()
+  const checkLoadError = async () => {
+    await error.waitFor()
+    assert.equal(await error.innerText(), "该老师由于断电暂时无法预约")
+    assert.equal(await stage.getByText("当天暂无可约时段", { exact: true }).count(), 0)
+    assert.equal(await stage.getByText("暂无可约日期", { exact: true }).count(), 0)
+    assert.equal(await skeleton.count(), 0)
+    assert.equal(await firstSlot.count(), 0, "Previous slots are hidden from the user")
+    assert.equal(await stage.getByRole("button", { name: "下一步：确认课件" }).isDisabled(), true)
+    assert.equal(await retry.isEnabled(), true)
+  }
   const settled = async () => {
     await loading.waitFor({ state: "hidden" })
     await page.evaluate(
@@ -61,6 +75,31 @@ module.exports = async function exerciseScheduleTransition({ page, stage, out, s
     evidence.push({ name, ...result })
   }
 
+  await page.setViewportSize({ width: 1079, height: 955 })
+  setMode("failure")
+  await choose(0)
+  await checkLoadError()
+  assert.equal(await available.isDisabled(), true)
+  await page.screenshot({ path: path.join(out, "schedule-error-desktop.png") })
+  await page.setViewportSize({ width: 390, height: 844 })
+  assert.equal(
+    await retry.evaluate((button) => {
+      const { top, bottom } = button.getBoundingClientRect()
+      const scroll = button.closest(".mison-stage-scroll").getBoundingClientRect()
+      return top >= scroll.top && bottom <= scroll.bottom
+    }),
+    true,
+    "Retry fits above the fold on a narrow screen",
+  )
+  await page.screenshot({ path: path.join(out, "schedule-error-mobile.png") })
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+  setMode("normal")
+  await retry.press("Enter")
+  await firstSlot.waitFor()
+  await settled()
+  assert.equal(await error.count(), 0)
+  assert.equal(await firstSlot.isEnabled(), true)
+
   for (const [width, height] of [
     [1440, 1000],
     [1180, 820],
@@ -80,9 +119,9 @@ module.exports = async function exerciseScheduleTransition({ page, stage, out, s
       true,
       "Skeletons do not expose the previous teacher's availability through opacity",
     )
-    assert.equal(await stage.getByRole("switch", { name: "只看可约日期/时段" }).isDisabled(), true)
+    assert.equal(await available.isDisabled(), true)
     assert.equal(await stage.getByRole("button", { name: "下一组日期" }).isDisabled(), true)
-    assert.equal(await stage.getByRole("button", { name: "10:00", exact: true }).isDisabled(), true)
+    assert.equal(await firstSlot.isDisabled(), true)
     await page.screenshot({ path: path.join(out, `schedule-loading-${width}.png`) })
     await settled()
     await finishProbe(`teacher switch ${width}x${height}`)
@@ -103,17 +142,16 @@ module.exports = async function exerciseScheduleTransition({ page, stage, out, s
   // The older teacher's slow response must not replace the newest selection.
   await page.waitForTimeout(850)
   assert.match(await stage.locator("h2").innerText(), /Rina/)
-  assert.equal(await stage.getByRole("button", { name: "10:00", exact: true }).isEnabled(), true)
+  assert.equal(await firstSlot.isEnabled(), true)
   await finishProbe("rapid teacher switching with out-of-order responses")
 
   await startProbe()
   setMode("failure")
   await choose(1)
-  await stage.getByText("模拟时段查询失败", { exact: true }).waitFor()
-  assert.equal(await skeleton.count(), 1, "Failed new teacher never exposes the old schedule")
-  assert.equal(await stage.getByRole("button", { name: "下一步：确认课件" }).isDisabled(), true)
+  await checkLoadError()
+  assert.equal(await stage.getByRole("radio").count(), 0, "Previous teacher's dates are hidden")
   setMode("normal")
-  await stage.getByRole("button", { name: "重试", exact: true }).click()
+  await retry.click()
   await settled()
   await skeleton.waitFor({ state: "hidden" })
   await finishProbe("teacher switch failure and retry")
