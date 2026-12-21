@@ -1011,8 +1011,21 @@ async function run() {
   const openid = login.getByLabel("OpenID", { exact: true })
   await openid.fill(editedOpenid)
   await login.getByLabel("图片验证码", { exact: true }).fill("旧值")
-  await login.getByRole("button", { name: "刷新验证码", exact: true }).click()
+  const refreshCaptcha = login.getByRole("button", { name: "刷新验证码", exact: true })
+  const captchaError = "图书馆的验证码服务暂不可用，请稍后刷新验证码。"
+  await page.route("**/plugins/zhishudali/runtime/auth/captcha", (route) =>
+    route.fulfill({ json: { ok: false, error: { code: "CAPTCHA_ENDPOINT_UNAVAILABLE", message: captchaError } } }),
+    { times: 1 },
+  )
+  await refreshCaptcha.click()
+  await page.getByText(captchaError).waitFor()
+  assert.equal(await login.getByRole("img", { name: "图书馆图片验证码" }).count(), 0)
+  assert.equal(await login.getByLabel("图片验证码", { exact: true }).inputValue(), "")
+  assert.equal(await openid.inputValue(), editedOpenid)
+  assert.equal(await page.getByRole("button", { name: "登录", exact: true }).isEnabled(), false)
+  await refreshCaptcha.click()
   await login.getByRole("img", { name: "图书馆图片验证码" }).waitFor()
+  assert.equal(await page.getByText(captchaError).count(), 0)
   assert.equal(mock.seen.filter((path) => path === "auth/captcha").length, 2)
   assert.equal(await login.getByLabel("图片验证码", { exact: true }).inputValue(), "")
   assert.equal(await openid.inputValue(), editedOpenid)

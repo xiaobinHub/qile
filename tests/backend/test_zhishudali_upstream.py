@@ -385,6 +385,26 @@ class LibraryAuthAndTransportTests(LibraryCase):
         self.error("LOGIN_CAPTCHA_REJECTED", self.client.login, "MOCK0001", "ENCODED", "Ab12", openid=BINDING["openid"])
         self.assertEqual(self.fake.count("/reader/insertOrQuery"), 0)
 
+    def test_missing_captcha_endpoint_is_not_a_login_failure_and_manual_refresh_recovers(self):
+        path = "/captchaImage"
+        self.fake.overrides[path] = lambda _: (404, f"<html>{PRIVATE}</html>".encode())
+        message = self.error("CAPTCHA_ENDPOINT_UNAVAILABLE", self.client.captcha)
+        self.assertIn("图书馆", message)
+        self.assertEqual(self.fake.count(path), 1)
+        del self.fake.overrides[path]
+        self.assertEqual(self.client.captcha(), "data:image/png;base64,iVBORw0KGgoA")
+        self.assertEqual([(call.method, call.path) for call in self.fake.calls], [("GET", path)] * 2)
+
+    def test_captcha_retries_a_transient_read_once_but_respects_rate_limits(self):
+        path = "/captchaImage"
+        self.fake.overrides[path] = Mock(side_effect=[
+            (503, PRIVATE.encode()), envelope({"img": "iVBORw0KGgoA"}), (429, PRIVATE.encode()),
+        ])
+        with patch.object(library_http, "sleep"):
+            self.assertEqual(self.client.captcha(), "data:image/png;base64,iVBORw0KGgoA")
+            self.error("UPSTREAM_RATE_LIMIT", self.client.captcha)
+        self.assertEqual(self.fake.count(path), 3)
+
     def test_transient_reads_retry_at_most_once_and_writes_and_login_never_retry(self):
         path = "/reader/queryCart/123"
         self.fake.overrides[path] = lambda _: (503, PRIVATE.encode())

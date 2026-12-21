@@ -142,12 +142,7 @@ class LibraryClient:
         return matches[0]
 
     def captcha(self):
-        try:
-            raw = self._http.request("/captchaImage", read=False)
-        except LibraryError as error:
-            if error.uncertain:
-                raise LibraryError("CAPTCHA_UNAVAILABLE", "验证码加载失败，请重试。") from None
-            raise
+        raw = self._http.request("/captchaImage")
         image = raw.get("img") if isinstance(raw, dict) else None
         error = malformed("图书馆返回的验证码图片格式异常。")
         if not isinstance(image, str) or not 0 < len(image) <= 300_000:

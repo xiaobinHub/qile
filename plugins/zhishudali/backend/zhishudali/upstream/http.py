@@ -167,6 +167,8 @@ def _response_data(status, raw, operation, read):
         raise expired()
     if status == 403:
         raise LibraryError("UPSTREAM_ACCESS_DENIED", "图书馆暂时拒绝此次访问。")
+    if status == 404 and operation == "captchaImage":
+        raise LibraryError("CAPTCHA_ENDPOINT_UNAVAILABLE", "图书馆的验证码服务暂不可用，请稍后刷新验证码。")
     if status == 429:
         raise LibraryError("UPSTREAM_RATE_LIMIT", "图书馆请求频繁，请稍后重试。")
     if 500 <= status <= 599:
