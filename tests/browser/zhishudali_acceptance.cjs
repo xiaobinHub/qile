@@ -818,6 +818,35 @@ async function loginPage(page, { openidPrefilled = true } = {}) {
   return form
 }
 
+async function verifyLiveCaptcha(browser, origin, childId) {
+  const page = await browser.newPage()
+  watch(page)
+  await signIn(page, origin, childId)
+  const image = page.getByRole("img", { name: "图书馆图片验证码" })
+  const load = async (trigger) => {
+    const [response] = await Promise.all([
+      page.waitForResponse("**/plugins/zhishudali/runtime/auth/captcha"),
+      trigger.click(),
+    ])
+    const { ok, data, error } = await response.json()
+    assert.ok(ok && data?.challengeId, error?.code || "Missing CAPTCHA challenge")
+    await image.waitFor()
+    const decoded = await image.evaluate(async (img, expected) => {
+      await img.decode()
+      return img.src === expected && img.naturalWidth > 0 && img.naturalHeight > 0
+    }, data.image)
+    assert.ok(decoded)
+    return data.challengeId
+  }
+  const first = await load(page.locator('[data-view="plugin:zhishudali"]'))
+  // The host permits one challenge every two seconds.
+  await new Promise((resolve) => setTimeout(resolve, 2100))
+  const next = await load(page.getByRole("button", { name: "刷新验证码" }))
+  assert.ok(first !== next, "Refresh must issue a new challenge")
+  await page.close()
+  checks.push("Installed worker loads and refreshes a real library CAPTCHA without submitting a login")
+}
+
 async function connectOnHomepage(page, form, { touch = false, openid } = {}) {
   await form.getByLabel("读者证号").fill("QA1234")
   await form.getByLabel("密码", { exact: true }).fill("fixture-library-password")
@@ -908,6 +937,9 @@ async function run() {
 
   const desktop = await chromium.launch()
   browsers.push(desktop)
+  if (process.env.LELE_ZHISHUDALI_LIVE_CAPTCHA === "1") {
+    await verifyLiveCaptcha(desktop, origin, fixture.childId)
+  }
   const firstLogin = await desktop.newPage({ viewport: { width: 1280, height: 800 } })
   watch(firstLogin)
   await mockCoverCdn(firstLogin)

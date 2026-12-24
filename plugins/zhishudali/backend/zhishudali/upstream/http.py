@@ -14,6 +14,7 @@ from .errors import LibraryError, expired, invalid, malformed, unconfirmed
 
 
 HOST = "s.fslib.com.cn"
+API_PREFIX = "/net_borrow_backend"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_BYTES = 128 * 1024
 _NO_PAYLOAD = object()
@@ -28,7 +29,7 @@ _HEADERS = {
     "Accept": "application/json",
     "Accept-Encoding": "identity",
     "Content-Type": "application/json",
-    "Referer": "https://servicewechat.com/wx2f71cc30cf86023f/53/page-frame.html",
+    "Referer": "https://servicewechat.com/wx2f71cc30cf86023f/54/page-frame.html",
     "User-Agent": _USER_AGENT,
     "xweb_xhr": "1",
 }
@@ -51,7 +52,9 @@ _AMBIGUOUS = {
     "UPSTREAM_EMPTY", "UPSTREAM_FORMAT", "UPSTREAM_HTTP",
 }
 _READ_RETRY = {"UPSTREAM_NETWORK", "UPSTREAM_SERVER"}
-_CATALOG_PATHS = frozenset({"/book/queryBiblios", "/bookType/queryByParentId", "/library/queryAll"})
+_CATALOG_PATHS = frozenset(
+    API_PREFIX + path for path in ("/book/queryBiblios", "/bookType/queryByParentId", "/library/queryAll")
+)
 
 
 def _timeout():
@@ -312,7 +315,7 @@ class LibraryHTTP:
         if token is not None:
             headers["Token"] = token
         request = Request(
-            "https://" + HOST + path, data=body, headers=headers,
+            "https://" + HOST + API_PREFIX + path, data=body, headers=headers,
             method=method or ("GET" if body is None else "POST"),
         )
         parts = path.split("?", 1)[0].lstrip("/").split("/")

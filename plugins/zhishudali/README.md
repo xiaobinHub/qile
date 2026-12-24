@@ -17,6 +17,8 @@ node_modules/.bin/tsc --noEmit -p plugins/zhishudali/tsconfig.json
 
 ## 连接图书馆
 
+馆方第 54 版小程序使用 `https://s.fslib.com.cn/net_borrow_backend`。插件在 HTTP 客户端统一添加路径前缀。读者资料、读者状态和当前借阅查询使用会话识别读者，URL 中不再传 OpenID 或证号。
+
 儿童负责人在插件首页使用读者证号、密码、图片验证码和该读者在佛山图书馆官方小程序使用的 OpenID 登录。表单可以修改预填值。馆方签发正式 Token 后，宿主加密保存会话，并优先采用馆方返回的 OpenID。馆方省略 OpenID 时，表单输入仅用于下次预填。有效 Token 可以继续使用，到期后重新登录。
 
 勾选「记住账号和密码」并成功登录后，宿主为当前负责人和孩子加密保存读者证号及馆方登录凭据。下次登录时表单预填证号，密码栏默认遮挡。负责人可点眼睛查看已记住的密码，也可直接填写验证码、输入新密码替换，或取消勾选清除保存内容。
@@ -60,3 +62,5 @@ TOUCH_BROWSER=webkit node --test tests/browser/zhishudali_return_address.mjs
 plugin_package=$(.venv/bin/python scripts/package_plugin.py --plugin zhishudali --allow-dirty)
 node tests/browser/zhishudali_acceptance.cjs "$plugin_package"
 ```
+
+需要核对馆方验证码服务时，为上面的浏览器命令设置 `LELE_ZHISHUDALI_LIVE_CAPTCHA=1`。它会先在隔离账号的登录页加载并刷新真实验证码，检查两张图片能否显示以及挑战编号是否更新。此步骤只向馆方请求验证码，不提交读者登录信息。默认不访问馆方接口。

@@ -130,7 +130,9 @@ class FakeLibrary:
         url = urlsplit(request.full_url)
         if url.scheme != "https" or url.netloc != "s.fslib.com.cn":
             raise AssertionError("Unexpected mock host")
-        path = url.path
+        if not url.path.startswith("/net_borrow_backend/"):
+            raise AssertionError("Missing library API prefix")
+        path = url.path.removeprefix("/net_borrow_backend")
         call = Call(
             path, request.get_method(), parse_qs(url.query),
             json.loads(request.data) if request.data else None,
@@ -145,9 +147,9 @@ class FakeLibrary:
             return envelope({"token": INITIAL, "data": LOGIN_PROFILE})
         if path == "/reader/insertOrQuery":
             return envelope({"token": TOKEN, "reader": self.profile})
-        if path == "/reader/queryByOpenid/" + BINDING["openid"]:
+        if path == "/reader/queryByOpenid":
             return envelope([self.profile])
-        if path == "/reader/getUserInfo/" + BINDING["openid"]:
+        if path == "/reader/getUserInfo":
             return envelope({"status": "n", "recno": 456, "cardNo": READER["cardNo"], "extra": PRIVATE})
         if path == "/bookType/queryByParentId":
             return envelope([{"id": 1, "code": "I", "name": "文学", "childList": [
@@ -277,6 +279,10 @@ class LibraryAuthAndTransportTests(LibraryCase):
         self.assertEqual([call.path for call in self.fake.calls], [
             "/captchaImage", "/reader/login", "/reader/insertOrQuery",
         ])
+        self.assertEqual([call.method for call in self.fake.calls], ["GET", "POST", "POST"])
+        for call in self.fake.calls:
+            self.assertEqual(call.headers["referer"], "https://servicewechat.com/wx2f71cc30cf86023f/54/page-frame.html")
+            self.assertEqual(call.query, {})
         self.assertNotIn("token", captcha.headers)
         self.assertNotIn("token", login.headers)
         self.assertEqual(login.body, {"username": "MOCK0001", "password": "HOST_ENCODED_FIXTURE", "code": "Test4"})
@@ -307,7 +313,8 @@ class LibraryAuthAndTransportTests(LibraryCase):
         reader = self.client.reader(binding, result["token"])
         self.assertEqual(reader["openId"], READER["openId"])
         self.assertEqual(self.client.member_info(final, reader["openId"])["recno"], 456)
-        self.assertEqual(self.fake.calls[-1].path, "/reader/getUserInfo/" + READER["openId"])
+        self.assertEqual(self.fake.calls[-1].path, "/reader/getUserInfo")
+        self.assertEqual(self.fake.calls[-1].query, {})
         self.assertEqual(self.fake.calls[-1].headers["token"], final)
 
     def test_login_accepts_a_formal_token_without_openid_and_runs_token_only_reads(self):
@@ -370,9 +377,12 @@ class LibraryAuthAndTransportTests(LibraryCase):
         self.assertEqual(len(self.fake.calls), 0)
         self.fake.overrides["/reader/insertOrQuery"] = lambda _: envelope({"token": jwt(readerNo=999), "reader": READER})
         self.error("LOGIN_SESSION_INVALID", self.client.login, "MOCK0001", "ENCODED", "Ab12", openid=BINDING["openid"])
-        self.assertEqual(self.fake.count("/reader/queryByOpenid/" + BINDING["openid"]), 0)
+        self.assertEqual(self.fake.count("/reader/queryByOpenid"), 0)
         self.fake.profile["cardNo"] = "DIFFERENT"
         self.error("AUTH_EXPIRED", self.client.available_coupons, TOKEN, None)
+        self.assertEqual(self.fake.calls[-1].path, "/reader/queryByOpenid")
+        self.assertEqual(self.fake.calls[-1].query, {})
+        self.assertEqual(self.fake.calls[-1].headers["token"], TOKEN)
         self.error("AUTH_EXPIRED", LibraryView, self.client, TOKEN, self.fake.profile)
 
     def test_captcha_must_be_bounded_png_or_jpeg_and_errors_stay_sanitized(self):
@@ -443,7 +453,7 @@ class LibraryAuthAndTransportTests(LibraryCase):
         self.assertTrue(https.call_args.kwargs["context"].check_hostname)
         self.assertEqual(https.call_args.kwargs["context"].verify_mode, ssl.CERT_REQUIRED)
         self.assertLessEqual(https.call_args.kwargs["timeout"], 4)
-        self.assertEqual(connection.request.call_args.args[:2], ("GET", "/reader/queryCart/123"))
+        self.assertEqual(connection.request.call_args.args[:2], ("GET", "/net_borrow_backend/reader/queryCart/123"))
         response.read1.assert_not_called()
         response.status = 200
         response.getheader.return_value = str(library_http.MAX_RESPONSE_BYTES + 1)
@@ -467,7 +477,10 @@ class LibraryAuthAndTransportTests(LibraryCase):
         reply = client.insert_order(TOKEN, "123", [{"libraryCode": A, "list": [{"bibRecno": "101"}]}])
         self.assertEqual(reply, {"officialReceipt": "FIXTURE_RECEIPT"})
         self.assertIsNone(client.remove_cart(TOKEN, [601]))
-        self.assertEqual(sequence[-5:], ["/book/queryBiblios", "guard", "/order/insert/123", "guard", "/reader/deleteCart"])
+        self.assertEqual(sequence[-5:], [
+            "/net_borrow_backend/book/queryBiblios", "guard", "/net_borrow_backend/order/insert/123",
+            "guard", "/net_borrow_backend/reader/deleteCart",
+        ])
         self.assertEqual(self.fake.calls[-1].body, [601])
 
     def test_catalog_transport_reuses_a_drained_connection_and_retires_a_closed_response(self):
@@ -499,7 +512,7 @@ class LibraryAuthAndTransportTests(LibraryCase):
 
 class LibraryCatalogTests(LibraryCase):
     def test_catalog_uses_the_current_token_and_drops_its_cache_on_expiry(self):
-        path = "/reader/queryByOpenid/" + BINDING["openid"]
+        path = "/reader/queryByOpenid"
         self.error("AUTH_EXPIRED", self.client.reader, {**BINDING, "readerId": "321"}, TOKEN)
         view = self.fake.view(self.client)
         self.assertTrue(view.read("catalog/find", {})["items"])
@@ -893,7 +906,7 @@ class LibraryMemberTests(LibraryCase):
         self.assertEqual(status_checks, [0, 1])
         self.assertEqual(len(requests), 2)
         for request in requests:
-            self.assertEqual(request.full_url, "https://s.fslib.com.cn/reader/addToMyCoupons?couponrecno=88")
+            self.assertEqual(request.full_url, "https://s.fslib.com.cn/net_borrow_backend/reader/addToMyCoupons?couponrecno=88")
             self.assertEqual(request.get_method(), "POST")
             self.assertEqual(request.data, b"null")
             self.assertEqual(request.get_header("Token"), TOKEN)

@@ -129,7 +129,7 @@ class LibraryClient:
         return _Identity(reader_id, reader_no, card_no, openid, datetime.fromtimestamp(exp, timezone.utc))
 
     def _reader_profile(self, token, identity):
-        rows = self._request(token, "/reader/queryByOpenid/" + identity.openid)
+        rows = self._request(token, "/reader/queryByOpenid")
         if not isinstance(rows, list):
             raise malformed("图书馆返回的读者身份信息格式异常。")
         matches = [
@@ -363,7 +363,7 @@ class LibraryClient:
         claimed = self._session(token).openid
         if claimed is not None and actual != claimed:
             raise expired()
-        return self._request(token, "/reader/getUserInfo/" + actual)
+        return self._request(token, "/reader/getUserInfo")
 
     def available_coupons(self, token, reader_type):
         identity = self._session(token)
@@ -380,7 +380,7 @@ class LibraryClient:
         return self._mutate(token, "/reader/addToMyCoupons?" + query, payload=None)
 
     def loan_page(self, token, page, size):
-        query = urlencode({"account": self._session(token).card_no, "startPage": page, "pageSize": size})
+        query = urlencode({"startPage": page, "pageSize": size})
         return self._request(token, "/reader/queryMyLoanBook?" + query)
 
     def renew_loan(self, token, barcode):

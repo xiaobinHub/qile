@@ -131,8 +131,9 @@ class MemberWriteTests(unittest.TestCase):
         self.assertNotIn(PRIVATE, json.dumps(data))
         for number, call in enumerate(self.fake.calls, 1):
             self.assertEqual((call.path, call.method, call.query), ('/reader/queryMyLoanBook', 'GET', {
-                'account': [READER['cardNo']], 'startPage': [str(number)], 'pageSize': ['10'],
+                'startPage': [str(number)], 'pageSize': ['10'],
             }))
+            self.assertEqual(call.headers['token'], TOKEN)
         self.assertEqual(len(self.fake.calls), 2)
         self.fake.loans[-1]['readerRecno'] = '999'
         with self.assertRaisesRegex(LibraryError, '归属'):
