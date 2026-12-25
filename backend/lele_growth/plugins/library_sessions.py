@@ -21,7 +21,6 @@ SESSIONS = 'login-session'
 CHALLENGE = 'library-login-challenge'
 REMEMBERED = 'library-remembered-login'
 REFRESH = 'library-refresh'
-OPENID = re.compile(r'[A-Za-z0-9_-]{10,80}')
 RESERVED_COLLECTIONS = frozenset({BINDING, SESSIONS, CHALLENGE, REMEMBERED, REFRESH})
 JOB_ACTIONS = frozenset({'library.get', 'library.refresh.begin', 'library.invalidate'})
 MANAGE_ACTIONS = frozenset({'library.challenge', 'library.login.begin', 'library.login.finish', 'library.login.fail',
@@ -91,18 +90,18 @@ WHERE child_id=%s AND plugin_id=%s AND provider=%s AND state='active'""",
 
 
 def validate_binding(binding):
-    require(isinstance(binding, dict) and set(binding) == {'readerId', 'openid'},
-            400, '请提供已核实的读者 ID 和微信绑定。', 'VALIDATION_ERROR')
-    require(isinstance(binding['readerId'], str) and re.fullmatch(r'[1-9][0-9]{0,11}', binding['readerId'])
-            and isinstance(binding['openid'], str) and OPENID.fullmatch(binding['openid']),
-            400, '读者 ID 或微信绑定格式不正确。', 'VALIDATION_ERROR')
+    # Older operator exports have an additional WeChat identifier. Never persist it.
+    require(isinstance(binding, dict) and set(binding) in ({'readerId'}, {'readerId', 'openid'})
+            and isinstance(binding['readerId'], str) and re.fullmatch(r'[1-9][0-9]{0,11}', binding['readerId']),
+            400, '请提供已核实的读者 ID。', 'VALIDATION_ERROR')
+    return {'readerId': binding['readerId']}
 
 
 def configure(cur, scope, binding):
     require(scope['plugin_id'] == PLUGIN_ID, 403)
-    validate_binding(binding)
+    binding = validate_binding(binding)
     previous = _record(cur, scope, BINDING)
-    if _data(previous) == binding:
+    if _data(previous).get('readerId') == binding['readerId']:
         return False
     saved = _record(cur, scope, SESSIONS)
     _revoke(cur, scope)
@@ -119,6 +118,11 @@ def current(cur, scope, vault, owner, saved, binding):
     credential_id = session.get('credentialId')
     if not credential_id:
         return data
+    # Only direct reader logins carry a status scoped to this credential.
+    # Leave the previous binding intact for the owner's encrypted remembered login.
+    if not session.get('readerStatus') or not session.get('readerType'):
+        data['status'] = 'reconnect_required'
+        return data
     cur.execute("""SELECT expires_at,state,revision FROM lele.plugin_credentials
 WHERE id=%s AND child_id=%s AND plugin_id=%s AND provider=%s""",
                 (credential_id, scope['child_id'], PLUGIN_ID, PROVIDER))
@@ -131,16 +135,14 @@ WHERE id=%s AND child_id=%s AND plugin_id=%s AND provider=%s""",
     key_id = session.get('referenceKeyId')
     key = vault.keys.get(key_id) or vault.keys[vault.active_key_id()]
     reference_scope = f'book-reference:{PLUGIN_ID}:{scope["child_id"]}:{credential_id}'.encode()
-    reader = {'readerId': binding.get('readerId'), 'openid': binding.get('openid')}
-    if session.get('readerType'):
-        reader['readerType'] = session['readerType']
+    reader = {'readerId': binding.get('readerId'), 'readerNo': session['readerNo'],
+              'receiptOwner': session['receiptOwner'], 'readerType': session['readerType'],
+              'readerStatus': session['readerStatus']}
     data.update(status='connected', credentialId=credential_id, credentialRevision=cred['revision'],
                 expiresAt=cred['expires_at'].isoformat(), readerNo=session['readerNo'], binding=reader,
                 receiptOwner=session['receiptOwner'],
                 referenceKey=hmac.digest(key, reference_scope, 'sha256').hex(),
                 token=credential_vault.token(cur, scope, credential_id, vault))
-    if session.get('wechatUnbound'):
-        data['wechatUnbound'] = True
     return data
 
 
@@ -231,9 +233,6 @@ def _manage(cur, scope, context, action, payload, vault, owner, saved, binding_r
                      state='ready', issuedAt=now.timestamp())
         _put(cur, scope, CHALLENGE, state, challenge, expires_at=now + timedelta(minutes=2))
         response = {'challengeId': state['challengeId']}
-        prefill = binding.get('openid') or binding.get('prefillOpenid')
-        if prefill:
-            response['openid'] = prefill
         remembered = _remembered_login(cur, scope, vault, actor, binding)
         if remembered:
             response['rememberedUsername'] = remembered['username']
@@ -242,11 +241,6 @@ def _manage(cur, scope, context, action, payload, vault, owner, saved, binding_r
             and state.get('actorId') == actor, 409, '验证码已过期，请刷新。', 'CAPTCHA_EXPIRED')
     if action == 'library.login.begin':
         require(state.get('state') == 'ready', 409, '请刷新验证码后重新登录。', 'CAPTCHA_EXPIRED')
-        supplied = payload.get('openid')
-        require(supplied is None or isinstance(supplied, str), 400, 'OpenID 格式不正确，请核对后重试。', 'LOGIN_OPENID_INVALID')
-        openid = (supplied or '').strip()
-        require(openid, 400, '请输入此读者证绑定的 OpenID。', 'LOGIN_OPENID_REQUIRED')
-        require(OPENID.fullmatch(openid), 400, 'OpenID 格式不正确，请核对后重试。', 'LOGIN_OPENID_INVALID')
         remember, use_saved = payload.get('rememberLogin'), payload.get('useSavedPassword', False)
         require((remember is None or type(remember) is bool) and type(use_saved) is bool
                 and (not use_saved or remember is True and payload.get('password') is None),
@@ -263,7 +257,7 @@ def _manage(cur, scope, context, action, payload, vault, owner, saved, binding_r
             encoded = remembered['encodedPassword']
         else:
             encoded = _password(payload.get('password'))
-        response = {'binding': binding if binding.get('openid') else {}, 'encodedPassword': encoded, 'openid': openid}
+        response = {'encodedPassword': encoded}
         if remember:
             sealed = _seal_login(vault, scope, actor, username, encoded)
             state['rememberDigest'] = _sealed_digest(sealed)
@@ -273,7 +267,6 @@ def _manage(cur, scope, context, action, payload, vault, owner, saved, binding_r
         _put(cur, scope, CHALLENGE, state | {'state': 'dispatching'}, challenge, expires_at=now + timedelta(seconds=50))
         return response
     require(state.get('state') == 'dispatching', 409, '登录状态已改变。', 'BINDING_CHANGED')
-    state.pop('openidDigest', None)
     remembered_digest = state.pop('rememberDigest', None)
     forget_after_login = state.pop('forgetAfterLogin', False)
     if action == 'library.login.fail':
@@ -281,13 +274,11 @@ def _manage(cur, scope, context, action, payload, vault, owner, saved, binding_r
         return {}
     require(action == 'library.login.finish', 400, '图书馆登录动作不正确。', 'VALIDATION_ERROR')
     token, expiry, reader_no, masked, receipt_owner = _login_credential(payload)
-    openid = payload.get('openid', payload.get('verifiedOpenid', binding.get('openid')))
-    require(openid is None or (isinstance(openid, str) and OPENID.fullmatch(openid)),
-            400, '图书馆返回的 OpenID 格式异常。', 'UPSTREAM_FORMAT')
-    next_binding = {'readerId': payload['readerId'], 'openid': openid}
-    prefill = payload.get('prefillOpenid')
-    if openid is None and isinstance(prefill, str) and OPENID.fullmatch(prefill):
-        next_binding['prefillOpenid'] = prefill
+    reader_type, reader_status = payload.get('readerType'), payload.get('readerStatus')
+    require(isinstance(reader_type, str) and 0 < len(reader_type) <= 80 and reader_type.strip()
+            and isinstance(reader_status, str) and 0 < len(reader_status) <= 40 and reader_status.strip(),
+            400, '图书馆返回的读者类型或状态不正确。', 'UPSTREAM_FORMAT')
+    next_binding = {'readerId': payload['readerId']}
     if remembered_digest:
         sealed = payload.get('sealedLogin')
         require(hmac.compare_digest(_sealed_digest(sealed), remembered_digest),
@@ -307,12 +298,8 @@ VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'active')""",
     if next_binding != binding:
         _put(cur, scope, BINDING, next_binding, binding_record)
     session = dict(credentialId=credential_id, userid=next_binding['readerId'], readerNo=reader_no,
-                   bindingRevision=revision + 1, maskedAccount=masked, receiptOwner=receipt_owner, referenceKeyId=key)
-    reader_type = payload.get('readerType')
-    if isinstance(reader_type, str) and 0 < len(reader_type) <= 80:
-        session['readerType'] = reader_type
-    if openid is None and payload.get('wechatUnbound') is True:
-        session['wechatUnbound'] = True
+                   bindingRevision=revision + 1, maskedAccount=masked, receiptOwner=receipt_owner, referenceKeyId=key,
+                   readerType=reader_type, readerStatus=reader_status)
     record = _put(cur, scope, SESSIONS, session, saved)
     _put(cur, scope, CHALLENGE, state | {'state': 'used'}, challenge, expires_at=now + timedelta(seconds=10))
     return current(cur, scope, vault, owner, record, next_binding)

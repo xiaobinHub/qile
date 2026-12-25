@@ -5,7 +5,7 @@ from lele_plugin_sdk.bridge import BridgeError
 from .upstream import LibraryError
 
 STAMP_FIELDS = ('bindingRevision', 'credentialId', 'credentialRevision')
-PUBLIC_FIELDS = ('status', 'configured', 'canManageConnection', 'bindingRevision', 'maskedAccount', 'expiresAt', 'wechatUnbound')
+PUBLIC_FIELDS = ('status', 'configured', 'canManageConnection', 'bindingRevision', 'maskedAccount', 'expiresAt')
 
 
 def public(session):
@@ -22,7 +22,7 @@ def handle(call, client, path, body):
     request = {'bindingRevision': body.get('bindingRevision')}
     if path == 'auth/captcha':
         challenge = call('library.challenge', request)
-        return {**{key: challenge[key] for key in ('challengeId', 'openid', 'rememberedUsername') if key in challenge},
+        return {**{key: challenge[key] for key in ('challengeId', 'rememberedUsername') if key in challenge},
                 'image': client.captcha()}
     if path == 'auth/disconnect':
         return public(call('library.disconnect', request))
@@ -37,13 +37,12 @@ def handle(call, client, path, body):
     request['challengeId'] = challenge_id
     username = username.strip()
     login = call('library.login.begin', {
-        **request, 'username': username, 'password': body.get('password'), 'openid': body.get('openid'),
+        **request, 'username': username, 'password': body.get('password'),
         'rememberLogin': body.get('rememberLogin'), 'useSavedPassword': body.get('useSavedPassword', False),
     })
     try:
-        identity = client.login(username, login['encodedPassword'], code.strip(), openid=login['openid'])
-        result = call('library.login.finish', {**request, **identity, 'prefillOpenid': login['openid'],
-                                               'sealedLogin': login.get('sealedLogin')})
+        identity = client.login(username, login['encodedPassword'], code.strip())
+        result = call('library.login.finish', {**request, **identity, 'sealedLogin': login.get('sealedLogin')})
         return public(result)
     except (LibraryError, BridgeError):
         try:

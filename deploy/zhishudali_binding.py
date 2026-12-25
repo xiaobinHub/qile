@@ -14,12 +14,12 @@ from lele_growth.plugins.policy import active_context
 
 
 def configure(service, child_id, binding, *, apply=False):
-    library_sessions.validate_binding(binding)
+    binding = library_sessions.validate_binding(binding)
 
     def work(cur):
         scope = active_context(cur, library_sessions.PLUGIN_ID, child_id, require_enabled=False)
         previous = private_store.get(cur, scope, library_sessions.BINDING, 'current')
-        change = previous is None or previous['payload'] != binding
+        change = previous is None or previous['payload'].get('readerId') != binding['readerId']
         if apply and change:
             library_sessions.configure(cur, scope, binding)
         return {'childId': child_id, 'change': change, 'applied': bool(apply and change)}
@@ -28,7 +28,7 @@ def configure(service, child_id, binding, *, apply=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='为知书达里登记已核实的读者与微信绑定。')
+    parser = argparse.ArgumentParser(description='为知书达里登记已核实的读者 ID。')
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--child-id', required=True)
     parser.add_argument('--binding-file', required=True, type=Path)

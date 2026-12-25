@@ -154,7 +154,7 @@ class LibraryView:
 
     def __init__(self, client, token, reader, *, reference_key=None):
         identity = client._session(token)
-        if not _same_reader(reader, identity) or (identity.openid and identity.openid != reader.get("openId")):
+        if not _same_reader(reader, identity):
             raise expired()
         self.client = client
         self.token = token
@@ -162,7 +162,7 @@ class LibraryView:
         self.readerId = identity.reader_id
         self.readerNo = identity.reader_no
         self.cardNo = identity.card_no
-        self._openid = reader.get("openId")
+        self._reader_status = reader.get("status")
         self._reader_type = reader.get("readerType")
 
     def read(self, path, body):
@@ -505,14 +505,8 @@ class LibraryView:
                 pending.append((action, item))
         if not pending:
             return result
-        info = self.client.member_info(self.token, self._openid)
-        if not isinstance(info, dict) or info.get("status") != "n":
+        if self._reader_status != "n":
             raise LibraryError("READER_RESTRICTED", "当前读者状态无法加入借书车，请在官方小程序核对。")
-        if (
-            ("recno" in info and identifier(info["recno"], READER_ID) != self.readerNo)
-            or ("cardNo" in info and info["cardNo"] != self.client._session(self.token).card_no)
-        ):
-            raise expired()
         holdings, books = {}, {}
         submissions = []
         for action, item in pending:

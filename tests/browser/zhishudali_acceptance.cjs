@@ -26,7 +26,6 @@ const checks = []
 const failures = []
 const image =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAE0lEQVR4nGM8cfsUAwwwwVl4OQB6TAJ1n4pjKgAAAABJRU5ErkJggg=="
-const fixtureOpenid = "fixture-browser-openid"
 
 const PUB = "FS001FG001"
 const SMART = "FS001FG053"
@@ -194,11 +193,9 @@ function mockLibrary(initial = true, {
   const operationResults = new Map()
   let revision = initial ? 2 : 1
   let captchaCount = 0
-  let savedOpenid = fixtureOpenid
   let rememberedUsername
   let rememberedPassword
   let expired = false
-  const loginOpenids = []
   const seen = []
   const findRequests = []
   let releaseFavoriteAdd = () => {}
@@ -234,8 +231,7 @@ function mockLibrary(initial = true, {
         break
       case "auth/captcha":
         assert.equal(input.bindingRevision, revision)
-        result = { challengeId: "mock-challenge-" + ++captchaCount, image,
-          ...(configured ? { openid: savedOpenid } : {}), rememberedUsername }
+        result = { challengeId: "mock-challenge-" + ++captchaCount, image, rememberedUsername }
         break
       case "auth/login":
         assert.equal(input.bindingRevision, revision)
@@ -252,8 +248,10 @@ function mockLibrary(initial = true, {
         if (!input.rememberLogin) rememberedPassword = undefined
         else if (!input.useSavedPassword) rememberedPassword = input.password
         rememberedUsername = input.rememberLogin ? input.username : undefined
-        loginOpenids.push(input.openid)
-        if (input.openid) savedOpenid = input.openid
+        assert.deepEqual(Object.keys(input).sort(), [
+          "bindingRevision", "challengeId", "code", ...(input.useSavedPassword ? [] : ["password"]),
+          "rememberLogin", "useSavedPassword", "username",
+        ])
         connected = true
         expired = false
         configured = true
@@ -498,7 +496,7 @@ function mockLibrary(initial = true, {
     await route.fulfill({ json: ok(result) })
   }
   return {
-    respond, seen, findRequests, loginOpenids, releaseFavoriteAdd,
+    respond, seen, findRequests, releaseFavoriteAdd,
     expireSession: () => { connected = false; expired = true },
     rememberedPassword: () => rememberedPassword,
     submits: () => submits,
@@ -776,11 +774,11 @@ async function verifyFindPagination(page, mock, { retry = false } = {}) {
   )
 }
 
-async function loginPage(page, { openidPrefilled = true } = {}) {
+async function loginPage(page) {
   await page.getByRole("heading", { name: "登录佛山图书馆", exact: true }).waitFor()
   const form = page.getByRole("form", { name: "佛山图书馆登录", exact: true })
   assert.deepEqual(await form.locator("label").allTextContents(), [
-    "OpenID", "读者证号", "密码", "图片验证码", "记住账号和密码",
+    "读者证号", "密码", "图片验证码", "记住账号和密码",
   ])
   await form.getByRole("img", { name: "图书馆图片验证码" }).waitFor()
   const captcha = await form.locator(".zsd-captcha").evaluate((row) => {
@@ -806,10 +804,7 @@ async function loginPage(page, { openidPrefilled = true } = {}) {
   assert.equal(await page.getByText("再由管理员登记").count(), 0)
   assert.ok(await form.getByLabel("读者证号").isEditable())
   assert.ok(await form.getByLabel("密码", { exact: true }).isEditable())
-  const openid = form.getByLabel("OpenID", { exact: true })
-  assert.ok(await openid.isEditable())
-  assert.equal(await openid.evaluate((input) => input.required), true)
-  assert.equal(await openid.inputValue(), openidPrefilled ? fixtureOpenid : "")
+  assert.equal(await form.getByText(/OpenID/i).count(), 0)
   assert.equal(await page.getByRole("tab", { name: "找书", exact: true }).count(), 0)
   assert.equal(await page.getByRole("tab", { name: "全库搜索", exact: true }).count(), 0)
   assert.equal(await page.getByRole("tab", { name: "我的", exact: true }).count(), 0)
@@ -830,6 +825,7 @@ async function verifyLiveCaptcha(browser, origin, childId) {
     ])
     const { ok, data, error } = await response.json()
     assert.ok(ok && data?.challengeId, error?.code || "Missing CAPTCHA challenge")
+    assert.ok(!Object.hasOwn(data, "openid"))
     await image.waitFor()
     const decoded = await image.evaluate(async (img, expected) => {
       await img.decode()
@@ -843,11 +839,12 @@ async function verifyLiveCaptcha(browser, origin, childId) {
   await new Promise((resolve) => setTimeout(resolve, 2100))
   const next = await load(page.getByRole("button", { name: "刷新验证码" }))
   assert.ok(first !== next, "Refresh must issue a new challenge")
+  await screenshot(page, "pc-login-captcha")
   await page.close()
   checks.push("Installed worker loads and refreshes a real library CAPTCHA without submitting a login")
 }
 
-async function connectOnHomepage(page, form, { touch = false, openid } = {}) {
+async function connectOnHomepage(page, form, { touch = false } = {}) {
   await form.getByLabel("读者证号").fill("QA1234")
   await form.getByLabel("密码", { exact: true }).fill("fixture-library-password")
   const password = form.getByLabel("密码", { exact: true })
@@ -862,11 +859,7 @@ async function connectOnHomepage(page, form, { touch = false, openid } = {}) {
   }
   await form.getByLabel("图片验证码", { exact: true }).fill("AB123")
   const login = page.getByRole("button", { name: "登录", exact: true })
-  const openidInput = form.getByLabel("OpenID", { exact: true })
-  assert.equal(await login.isEnabled(), Boolean((await openidInput.inputValue()).trim()))
-  if (openid !== undefined) {
-    await openidInput.fill(openid)
-  }
+  assert.ok(await login.isEnabled())
   if (touch) await login.tap()
   else await login.click()
   await page.getByRole("button", { name: /南风古灶的故事/ }).waitFor()
@@ -947,14 +940,13 @@ async function run() {
   await firstLogin.route("**/plugins/zhishudali/runtime/**", unconfigured.respond)
   await signIn(firstLogin, origin, fixture.childId)
   await firstLogin.locator('[data-view="plugin:zhishudali"]').click()
-  const firstLoginForm = await loginPage(firstLogin, { openidPrefilled: false })
+  const firstLoginForm = await loginPage(firstLogin)
   assert.ok(unconfigured.seen.includes("auth/captcha"))
   await noOverflow(firstLogin)
   const rememberOption = firstLoginForm.getByRole("checkbox", { name: "记住账号和密码" })
   assert.equal(await rememberOption.getAttribute("aria-checked"), "false")
   await rememberOption.check()
-  await connectOnHomepage(firstLogin, firstLoginForm, { openid: " " + fixtureOpenid + " " })
-  assert.deepEqual(unconfigured.loginOpenids, [fixtureOpenid])
+  await connectOnHomepage(firstLogin, firstLoginForm)
   const signOutRememberedLogin = async () => {
     await firstLogin.getByRole("button", { name: "图书馆账号，尾号 1234", exact: true }).click()
     await firstLogin.getByRole("button", { name: "退出登录", exact: true }).click()
@@ -989,6 +981,23 @@ async function run() {
   await savedAccount.fill("QA1234")
   const savedCode = savedForm.getByLabel("图片验证码", { exact: true })
   assert.equal(await savedCode.inputValue(), "")
+  const savedLogin = firstLogin.getByRole("button", { name: "登录", exact: true })
+  const badCaptcha = "验证码不正确或已失效，请重新输入。"
+  const beforeReject = unconfigured.seen.filter((key) => key === "auth/captcha").length
+  await firstLogin.route("**/plugins/zhishudali/runtime/auth/login", (route) =>
+    route.fulfill({ json: { ok: false, error: { code: "LOGIN_CAPTCHA_REJECTED", message: badCaptcha } } }),
+    { times: 1 },
+  )
+  await savedCode.fill("WRONG")
+  await savedLogin.click()
+  await firstLogin.getByText(badCaptcha).waitFor()
+  await savedForm.getByRole("img", { name: "图书馆图片验证码" }).waitFor()
+  assert.equal(unconfigured.seen.filter((key) => key === "auth/captcha").length, beforeReject + 1)
+  assert.equal(await savedCode.inputValue(), "")
+  assert.equal(await savedAccount.inputValue(), "QA1234")
+  assert.equal(await savedPassword.getAttribute("placeholder"), "••••••••")
+  assert.equal(await savedLogin.isEnabled(), false)
+  checks.push("A rejected CAPTCHA loads a fresh challenge and preserves the saved login without resubmitting")
   await savedCode.fill("AB123")
   await showPassword.click()
   await hidePassword.waitFor()
@@ -1005,7 +1014,7 @@ async function run() {
   assert.equal(await savedForm.getByLabel("读者证号", { exact: true }).inputValue(), "")
   assert.equal(await rememberOption.getAttribute("aria-checked"), "false")
   await firstLogin.close()
-  checks.push("First login requires and submits OpenID, then opens the library workspace")
+  checks.push("First login uses card, password and CAPTCHA only, then opens the library workspace")
   checks.push("Remembered library passwords reveal on demand, hide again, clear when the card changes, and use the saved credential at login")
   checks.push("An expired library session opens the login form without the redundant notice; unchecking still clears the remembered login")
 
@@ -1039,9 +1048,8 @@ async function run() {
   await page.route("**/plugins/zhishudali/runtime/**", mock.respond)
   const login = await loginPage(page)
   assert.equal(mock.seen.filter((path) => path === "auth/captcha").length, 1)
-  const editedOpenid = "edited-fixture-openid"
-  const openid = login.getByLabel("OpenID", { exact: true })
-  await openid.fill(editedOpenid)
+  const cardInput = login.getByLabel("读者证号", { exact: true })
+  await cardInput.fill("QA1234")
   await login.getByLabel("图片验证码", { exact: true }).fill("旧值")
   const refreshCaptcha = login.getByRole("button", { name: "刷新验证码", exact: true })
   const captchaError = "图书馆的验证码服务暂不可用，请稍后刷新验证码。"
@@ -1053,20 +1061,19 @@ async function run() {
   await page.getByText(captchaError).waitFor()
   assert.equal(await login.getByRole("img", { name: "图书馆图片验证码" }).count(), 0)
   assert.equal(await login.getByLabel("图片验证码", { exact: true }).inputValue(), "")
-  assert.equal(await openid.inputValue(), editedOpenid)
+  assert.equal(await cardInput.inputValue(), "QA1234")
   assert.equal(await page.getByRole("button", { name: "登录", exact: true }).isEnabled(), false)
   await refreshCaptcha.click()
   await login.getByRole("img", { name: "图书馆图片验证码" }).waitFor()
   assert.equal(await page.getByText(captchaError).count(), 0)
   assert.equal(mock.seen.filter((path) => path === "auth/captcha").length, 2)
   assert.equal(await login.getByLabel("图片验证码", { exact: true }).inputValue(), "")
-  assert.equal(await openid.inputValue(), editedOpenid)
+  assert.equal(await cardInput.inputValue(), "QA1234")
   await noOverflow(page)
   await screenshot(page, "pc-login")
   await page.setViewportSize({ width: 1024, height: 768 })
   await connectOnHomepage(page, login)
-  assert.deepEqual(mock.loginOpenids, [editedOpenid])
-  checks.push("Saved OpenID is prefilled and an edit survives CAPTCHA refresh and is sent with login")
+  checks.push("CAPTCHA errors and refresh preserve the entered reader card")
   await verifyDirectCover(page, mock)
   const initialCategory = page.getByRole("button", { name: "文学", exact: true })
   await initialCategory.waitFor()
@@ -1160,9 +1167,7 @@ async function run() {
   await noOverflow(ipad)
   await screenshot(ipad, "ipad-login-landscape")
   await ipad.setViewportSize({ width: 1024, height: 768 })
-  await ipadLogin.getByLabel("OpenID", { exact: true }).fill("")
-  await connectOnHomepage(ipad, ipadLogin, { touch: true, openid: fixtureOpenid })
-  assert.deepEqual(ipadMock.loginOpenids, [fixtureOpenid])
+  await connectOnHomepage(ipad, ipadLogin, { touch: true })
   await verifyDirectCover(ipad, ipadMock)
   await verifyFindPagination(ipad, ipadMock)
   await verifyFindLayout(ipad)

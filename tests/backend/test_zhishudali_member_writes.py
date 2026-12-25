@@ -431,9 +431,9 @@ class MemberWriteTests(unittest.TestCase):
         self.assertEqual(self.status()['pendingTargets'], [target])
         for malformed in (None, [{'readerId': 999, 'libraryCode': A, 'list': []}],
                           [{'readerId': 123, 'libraryCode': A}], [{'readerId': 123, 'libraryCode': A, 'list': [{}]}]):
-            self.fake.overrides['/reader/queryCart/123'] = lambda _, raw=malformed: envelope(raw)
+            self.fake.overrides['/reader/queryCart'] = lambda _, raw=malformed: envelope(raw)
             self.assertEqual(self.status()['state'], 'uncertain')
-        del self.fake.overrides['/reader/queryCart/123']
+        del self.fake.overrides['/reader/queryCart']
         # The captured ID is still in use, even though the original tuple is gone.
         self.fake.cart = [{**original, 'libraryCode': B, 'volinfo': '2:2'}]
         self.assertEqual(self.status()['state'], 'uncertain')
@@ -588,7 +588,7 @@ class MemberWriteTests(unittest.TestCase):
         self.fake.cart.clear()
         self.id = str(uuid.uuid4())
         self.assertTrue(self.write('cart/remove', **target)['alreadyAbsent'])
-        self.fake.overrides['/reader/queryCart/123'] = lambda _: envelope({'list': [], 'total': 1})
+        self.fake.overrides['/reader/queryCart'] = lambda _: envelope({'list': [], 'total': 1})
         self.id = str(uuid.uuid4())
         with self.assertRaises(LibraryError) as incomplete:
             self.write('cart/remove', **target)
@@ -604,7 +604,7 @@ class MemberWriteTests(unittest.TestCase):
         pending_id = self.id
         for rows in ([], [book], [{**book, 'readerId': 123}]):
             with self.subTest(rows=len(rows)):
-                self.fake.overrides['/reader/queryCollect/123'] = lambda _, rows=rows: envelope({'readerId': 999, 'list': rows})
+                self.fake.overrides['/reader/queryCollect'] = lambda _, rows=rows: envelope({'readerId': 999, 'list': rows})
                 with self.assertRaises(LibraryError) as foreign:
                     self.request('member/favorites')
                 self.assertEqual(foreign.exception.code, 'UPSTREAM_FORMAT')
@@ -614,7 +614,7 @@ class MemberWriteTests(unittest.TestCase):
                 self.assertEqual(foreign.exception.code, 'UPSTREAM_FORMAT')
                 self.id = pending_id
                 self.assertEqual(self.status()['state'], 'uncertain')
-        self.fake.overrides['/reader/queryCollect/123'] = lambda _: envelope({'readerId': '123', 'list': []})
+        self.fake.overrides['/reader/queryCollect'] = lambda _: envelope({'readerId': '123', 'list': []})
         self.assertEqual(self.status()['state'], 'succeeded')
         self.assertEqual(self.fake.count('/reader/deleteCollect/80'), 1)
 
@@ -676,7 +676,7 @@ class MemberWriteTests(unittest.TestCase):
         def add(call):
             self.fake.add_cart(call)
             if call.body['volinfo'] == duplicate['volume']:
-                self.fake.overrides['/reader/queryCart/123'] = lambda _: envelope(None)
+                self.fake.overrides['/reader/queryCart'] = lambda _: envelope(None)
                 return envelope(None, code=0, success=False, message='书车中已存在 ' + PRIVATE)
             return envelope(None)
         self.fake.overrides['/reader/addToCart/123'] = add
@@ -693,7 +693,7 @@ class MemberWriteTests(unittest.TestCase):
         self.assertNotIn(PRIVATE, json.dumps(row['result']))
         row['leaseActive'] = False
         self.assertEqual(self.status()['pendingTargets'], [duplicate])
-        del self.fake.overrides['/reader/queryCart/123']
+        del self.fake.overrides['/reader/queryCart']
         recovered = self.status()
         self.assertEqual((recovered['added'], recovered['alreadyPresent'], recovered['notSubmitted']),
                          ([first], [duplicate], [third]))
@@ -730,7 +730,7 @@ class MemberWriteTests(unittest.TestCase):
 
     def test_favorite_add_requires_unique_membership_and_remove_requires_complete_list(self):
         ref = self.request('catalog/find', {})['items'][0]['catalogRef']
-        self.fake.overrides['/reader/addToCollect/123'] = lambda _: envelope(None)
+        self.fake.overrides['/reader/addToCollect'] = lambda _: envelope(None)
         self.pending('favorites/add', recordId='101', libraryCode=A, catalogRef=ref)
         self.assertEqual(self.bridge.rows[self.id]['resourceKeys'], ['favorite:' + digest('101')])
         self.fake.favorites = [{**BOOK}]
@@ -741,11 +741,11 @@ class MemberWriteTests(unittest.TestCase):
         self.id = str(uuid.uuid4())
         self.fake.overrides['/reader/deleteCollect/80'] = lambda _: envelope(None)
         self.pending('favorites/remove', recordId='101')
-        self.fake.overrides['/reader/queryCollect/123'] = lambda _: envelope({'list': [], 'total': 1})
+        self.fake.overrides['/reader/queryCollect'] = lambda _: envelope({'list': [], 'total': 1})
         self.assertEqual(self.status()['state'], 'uncertain')
-        self.fake.overrides['/reader/queryCollect/123'] = lambda _: envelope(None)
+        self.fake.overrides['/reader/queryCollect'] = lambda _: envelope(None)
         self.assertEqual(self.status()['state'], 'uncertain')
-        del self.fake.overrides['/reader/queryCollect/123']
+        del self.fake.overrides['/reader/queryCollect']
         self.fake.favorites = []
         self.assertEqual(self.status()['state'], 'succeeded')
         self.assertEqual(self.fake.count('/reader/deleteCollect/80'), 1)

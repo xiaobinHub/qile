@@ -5,7 +5,6 @@ from urllib.parse import urlsplit
 RECORD_ID = re.compile(r"[0-9]{1,12}")
 READER_ID = re.compile(r"[1-9][0-9]{0,11}")
 ORDER_ID = re.compile(r"[1-9][0-9]{0,15}")
-OPENID = re.compile(r"[A-Za-z0-9_-]{10,80}")
 LIBRARY_CODE = re.compile(r"[A-Za-z0-9_-]{1,40}")
 WAYBILL = re.compile(r"[A-Za-z0-9-]{1,80}")
 LOAN_BARCODE = re.compile(r"[A-Za-z0-9-]{1,80}")

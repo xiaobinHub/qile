@@ -34,7 +34,6 @@ _HEADERS = {
     "xweb_xhr": "1",
 }
 _REJECTIONS = {
-    "queryByOpenid": "图书馆未能完成读者身份核验。",
     "queryCart": "图书馆未能读取借书车列表。",
     "queryCollect": "图书馆未能读取收藏列表。",
     "queryMyLoanBook": "图书馆未能读取当前借阅，请稍后重试。",
@@ -43,7 +42,6 @@ _REJECTIONS = {
     "queryTrace": "图书馆未能读取物流轨迹，请稍后重试。",
     "login": "登录未成功，请核对证号、密码和验证码。",
     "queryHoldings": "图书馆未能读取馆藏册次。",
-    "getUserInfo": "图书馆未能读取读者状态。",
     "addToCollect": "图书馆拒绝此次加入收藏。",
     "addToMyCoupons": "图书馆未能领取这张优惠券，请查看最新领取状态。",
 }
@@ -167,6 +165,8 @@ def _response_data(status, raw, operation, read):
     if type(status) is not int:
         raise malformed()
     if status == 401:
+        if operation == "login":
+            raise LibraryError("LOGIN_REJECTED", _REJECTIONS[operation])
         raise expired()
     if status == 403:
         raise LibraryError("UPSTREAM_ACCESS_DENIED", "图书馆暂时拒绝此次访问。")
@@ -194,22 +194,24 @@ def _response_data(status, raw, operation, read):
     if type(code) is float and code.is_integer() and abs(code) <= 999_999_999:
         code = int(code)
     success = value.get("success")
-    if operation in ("login", "insertOrQuery") and type(code) is int and code != 1 and success is False:
+    if type(code) is int and code != 1 and (operation == "login" or code in (401, 403)):
         reasons = (value.get(key) for key in ("message", "msg"))
         reason = " ".join(text[:500] for text in reasons if isinstance(text, str))
-        if re.search(r"请(?:先)?(?:在[^，。]{0,16}小程序(?:内|中)?)?(?:重新|完成)?(?:微信授权|微信绑定|绑定微信)", reason):
-            raise LibraryError("LOGIN_WECHAT_AUTH_REQUIRED", "图书馆要求微信授权，请在官方小程序完成后重新登录。")
-        if operation == "insertOrQuery" and re.search(r"openid.{0,32}(?:不匹配|不一致|与读者证无关)", reason, re.IGNORECASE):
-            raise LibraryError("LOGIN_OPENID_MISMATCH", "图书馆提示读者证与 OpenID 不匹配，请核对后重试。")
-        if operation == "login":
+        if operation == "login" and success is False:
+            if re.search(r"请(?:先)?(?:在[^，。]{0,16}小程序(?:内|中)?)?(?:重新|完成)?(?:微信授权|微信绑定|绑定微信)", reason):
+                raise LibraryError("LOGIN_WECHAT_AUTH_REQUIRED", "图书馆要求微信授权，请在官方小程序完成后重新登录。")
             if "验证码" in reason:
                 raise LibraryError("LOGIN_CAPTCHA_REJECTED", "验证码不正确或已失效，请重新输入。")
             if re.search("密码|证号|用户名|账号|读者不存在", reason):
                 raise LibraryError("LOGIN_CREDENTIALS_REJECTED", "证号或密码不正确，请核对后重试。")
-    if type(code) is int and code == 401:
-        if operation == "login":
-            raise LibraryError("LOGIN_REJECTED", _REJECTIONS[operation])
-        raise expired()
+        if code == 403:
+            raise LibraryError("UPSTREAM_ACCESS_DENIED", "图书馆暂时拒绝此次访问。")
+        if code == 401:
+            if operation == "login":
+                raise LibraryError("LOGIN_REJECTED", _REJECTIONS[operation])
+            if re.search(r"过期|失效|expired", reason, re.IGNORECASE):
+                raise expired()
+            raise LibraryError("UPSTREAM_AUTH_REJECTED", "图书馆拒绝了本次请求。")
     if type(code) is not int or type(success) is not bool:
         raise malformed()
     if (
@@ -239,8 +241,6 @@ def _response_data(status, raw, operation, read):
         raise LibraryError("LOAN_RENEW_REJECTED", "图书馆拒绝为本册续借。")
     if operation == "login":
         raise LibraryError("LOGIN_REJECTED", _REJECTIONS[operation])
-    if operation == "insertOrQuery":
-        raise LibraryError("LOGIN_EXCHANGE_REJECTED", "图书馆拒绝签发正式登录凭据，请核对登录信息后重试。")
     raise LibraryError("UPSTREAM_REJECTED", _REJECTIONS.get(operation, "图书馆未能完成此次操作。"))
 
 

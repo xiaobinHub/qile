@@ -22,13 +22,13 @@ class PluginManifestTests(unittest.TestCase):
             self.assertEqual(value,validated); validated['capabilities'].clear()
             self.assertEqual(len(value['capabilities']),2)
 
-    def test_platform_1_13_supports_return_rebooking_and_existing_plugins(self):
-        for minor in range(2, 14):
+    def test_platform_1_14_supports_reader_login_and_existing_plugins(self):
+        for minor in range(2, 15):
             with self.subTest(minor=minor):
                 value = {**manifest(), 'platformApi': {'major': 1, 'minMinor': minor}}
                 self.assertEqual(validate_manifest(value), value)
         with self.assertRaises(ApiError) as caught:
-            validate_manifest({**manifest(), 'platformApi': {'major': 1, 'minMinor': 14}})
+            validate_manifest({**manifest(), 'platformApi': {'major': 1, 'minMinor': 15}})
         self.assertEqual(caught.exception.kind, 'plugin_incompatible')
 
     def test_invalid_identity_version_api_capability_unknown_fields_and_entries(self):

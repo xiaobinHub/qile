@@ -30,9 +30,12 @@ with patch.object(sys, "path", [
 
 
 A, B = "FS001FG053", "FS001FG001"
-BINDING = {"readerId": "123", "openid": "synthetic_test_openid"}
+BINDING = {
+    "readerId": "123", "readerNo": "456", "readerType": "TEST_TYPE", "readerStatus": "n",
+    "receiptOwner": sha256(b'["123","456","MOCK0001"]').hexdigest(),
+}
 READER = {
-    "id": 123, "readerNo": "456", "cardNo": "MOCK0001", "openId": BINDING["openid"],
+    "id": 123, "readerNo": "456", "cardNo": "MOCK0001", "status": "n",
     "readerName": "测试读者", "readerType": "TEST_TYPE", "rawOnly": "profile field",
 }
 LOGIN_PROFILE = {
@@ -68,14 +71,13 @@ LOAN = {
 def jwt(**overrides):
     payload = {
         "type": "reader", "readerId": 123, "readerNo": "456", "cardNo": READER["cardNo"],
-        "openId": READER["openId"], "exp": EXP, **overrides,
+        "exp": EXP, **overrides,
     }
     encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
     return "eyJhbGciOiJIUzI1NiJ9." + encoded + ".FIXTURE_SIGNATURE"
 
 
 TOKEN = jwt()
-INITIAL = jwt(openId=None)
 
 
 def envelope(data, *, code=1, success=True, **extra):
@@ -113,7 +115,6 @@ class FakeLibrary:
         self.cart = []
         self.addresses = [dict(ADDRESS)]
         self.loans = []
-        self.profile = dict(READER)
         self.logistics_response_code = "0"
 
     def client(self, **options):
@@ -144,13 +145,9 @@ class FakeLibrary:
         if path == "/captchaImage":
             return envelope({"img": "iVBORw0KGgoA", "debug": PRIVATE})
         if path == "/reader/login":
-            return envelope({"token": INITIAL, "data": LOGIN_PROFILE})
-        if path == "/reader/insertOrQuery":
-            return envelope({"token": TOKEN, "reader": self.profile})
-        if path == "/reader/queryByOpenid":
-            return envelope([self.profile])
-        if path == "/reader/getUserInfo":
-            return envelope({"status": "n", "recno": 456, "cardNo": READER["cardNo"], "extra": PRIVATE})
+            return envelope({"token": TOKEN, "data": LOGIN_PROFILE})
+        if path == "/message/queryUnRead":
+            return envelope(0)
         if path == "/bookType/queryByParentId":
             return envelope([{"id": 1, "code": "I", "name": "文学", "childList": [
                 {"id": 2, "code": "I2", "name": "中国文学", "phone": PRIVATE},
@@ -170,16 +167,16 @@ class FakeLibrary:
             ])
         if path == "/book/queryBookContents/101":
             return envelope("实时简介")
-        if path == "/reader/queryCollect/123":
-            return envelope({"list": self.favorites})
-        if path == "/reader/addToCollect/123":
+        if path == "/reader/queryCollect":
+            return envelope(self.favorites)
+        if path == "/reader/addToCollect":
             self.favorites.append({**call.body, "deleteId": 501})
             return envelope(None)
         if path.startswith("/reader/deleteCollect/"):
             id_ = int(path.rsplit("/", 1)[1])
             self.favorites = [row for row in self.favorites if row["deleteId"] != id_]
             return envelope(None)
-        if path == "/reader/queryCart/123":
+        if path == "/reader/queryCart":
             return envelope([
                 {"readerId": 123, "libraryCode": lib, "libraryName": "测试书库 " + lib,
                  "list": [row for row in self.cart if row["libraryCode"] == lib]} for lib in (A, B)
@@ -190,7 +187,7 @@ class FakeLibrary:
         if path == "/reader/deleteCart":
             self.cart = [row for row in self.cart if row["deleteId"] not in call.body]
             return envelope(None)
-        if path == "/readeraddress/queryAll/456":
+        if path == "/readeraddress/queryAll":
             return envelope(self.addresses)
         if path == "/readeraddress/insert":
             self.addresses.append({"recno": 907, **call.body})
@@ -265,107 +262,98 @@ class LibraryCase(unittest.TestCase):
 
 
 class LibraryAuthAndTransportTests(LibraryCase):
-    def test_login_uses_only_the_official_login_and_exchange(self):
+    def test_login_keeps_the_direct_reader_token_and_session_bound_profile(self):
         self.client.before_write = Mock(side_effect=AssertionError("Auth called business guard"))
         self.assertEqual(self.client.captcha(), "data:image/png;base64,iVBORw0KGgoA")
-        result = self.client.login(" MOCK0001 ", "HOST_ENCODED_FIXTURE", " Test4 ", openid=BINDING["openid"])
+        result = self.client.login(" MOCK0001 ", "HOST_ENCODED_FIXTURE", " Test4 ")
         self.assertEqual(result, {
             "token": TOKEN, "readerId": "123", "readerNo": "456", "maskedAccount": "****0001",
             "expiresAt": datetime.fromtimestamp(EXP, timezone.utc).isoformat(),
             "receiptOwner": sha256(b'["123","456","MOCK0001"]').hexdigest(),
-            "openid": BINDING["openid"], "readerType": "TEST_TYPE", "wechatUnbound": False,
+            "readerType": "TEST_TYPE", "readerStatus": "n",
         })
-        captcha, login, exchange = self.fake.calls
+        captcha, login = self.fake.calls
         self.assertEqual([call.path for call in self.fake.calls], [
-            "/captchaImage", "/reader/login", "/reader/insertOrQuery",
+            "/captchaImage", "/reader/login",
         ])
-        self.assertEqual([call.method for call in self.fake.calls], ["GET", "POST", "POST"])
+        self.assertEqual([call.method for call in self.fake.calls], ["GET", "POST"])
         for call in self.fake.calls:
             self.assertEqual(call.headers["referer"], "https://servicewechat.com/wx2f71cc30cf86023f/54/page-frame.html")
             self.assertEqual(call.query, {})
         self.assertNotIn("token", captcha.headers)
         self.assertNotIn("token", login.headers)
         self.assertEqual(login.body, {"username": "MOCK0001", "password": "HOST_ENCODED_FIXTURE", "code": "Test4"})
-        self.assertEqual(exchange.headers["token"], INITIAL)
-        self.assertEqual(exchange.body, {
-            "allowBorrowNum": 20, "alreadyBorrowNum": 5, "cardNo": "MOCK0001", "readerNo": "456",
-            "readerName": "测试读者", "readerType": "TEST_TYPE", "openId": BINDING["openid"],
-            "status": "n", "phone": "", "address": "",
-        })
-        self.assertFalse({"authorization", "cookie", "origin", "time"} & set(exchange.headers))
-        self.client.before_write.assert_not_called()
+        self.assertFalse({"authorization", "cookie", "origin", "time"} & set(login.headers))
+        self.assertNotIn("cardNo", result)
 
-    def test_login_submits_the_form_openid_and_uses_the_returned_openid(self):
-        submitted = "fixture-submitted-openid"
-        temp = jwt(openId="fixture-initial-openid")
-        self.fake.overrides["/reader/login"] = lambda _: envelope({"token": temp, "data": LOGIN_PROFILE})
-        self.fake.overrides["/reader/insertOrQuery"] = lambda _: envelope({"token": TOKEN})
-        result = self.client.login("MOCK0001", "ENCODED", "Ab12", openid=submitted)
-        self.assertEqual(result["openid"], BINDING["openid"])
-        self.assertEqual([call.path for call in self.fake.calls], ["/reader/login", "/reader/insertOrQuery"])
-        self.assertEqual(self.fake.calls[-1].body["openId"], submitted)
+    def test_session_uses_an_identical_token_for_all_business_requests(self):
+        issued = jwt(jti="one-step")
+        self.fake.overrides["/reader/login"] = lambda _: envelope({"token": issued, "data": LOGIN_PROFILE})
+        session = self.client.login("MOCK0001", "ENCODED", "Ab12")
+        token = session["token"]
+        reader = self.client.reader(session, token)
+        self.assertEqual(reader["status"], "n")
+        self.assertEqual(reader["readerType"], "TEST_TYPE")
+        self.client.cart(token, reader["id"])
+        self.client.favorites(token, reader["id"])
+        self.client.addresses(token, reader["readerNo"])
+        self.client.coupons_mine(token, reader["readerNo"])
+        self.client.available_coupons(token, reader["readerType"])
+        self.assertEqual([(call.path, call.query) for call in self.fake.calls[1:]], [
+            ("/reader/queryCart", {}), ("/reader/queryCollect", {}), ("/readeraddress/queryAll", {}),
+            ("/reader/queryMyCoupons", {}), ("/reader/queryAllCoupons", {"readerType": ["TEST_TYPE"]}),
+        ])
+        self.client.categories(token)
+        self.client.loan_page(token, 1, 10)
+        self.client.order_history(token, reader["readerNo"], {"page": 1, "pageSize": 10, "status": "all", "type": "1"})
+        self.client._order_logistics(token, WAYBILL)
+        self.client._add_book(token, reader["id"], BOOK, cart=False)
+        self.client._remove_favorite(token, "501")
+        self.client._add_book(token, reader["id"], {**BOOK, "volinfo": "2:1"}, cart=True)
+        self.client.remove_cart(token, [601])
+        for call in self.fake.calls[1:]:
+            self.assertEqual(call.headers["token"], issued)
+            self.assertFalse({"authorization", "cookie"} & set(call.headers))
+            self.assertNotIn("openid", json.dumps([call.path, call.query, call.body]).lower())
 
-    def test_official_openid_from_the_reader_response_works_without_a_token_claim(self):
-        final = jwt(openId=None, jti="formal")
-        self.fake.overrides["/reader/insertOrQuery"] = lambda _: envelope({"token": final, "reader": READER})
-        result = self.client.login("MOCK0001", "ENCODED", "Ab12", openid="fixture-submitted-openid")
-        binding = {"readerId": result["readerId"], "openid": result["openid"]}
-        reader = self.client.reader(binding, result["token"])
-        self.assertEqual(reader["openId"], READER["openId"])
-        self.assertEqual(self.client.member_info(final, reader["openId"])["recno"], 456)
-        self.assertEqual(self.fake.calls[-1].path, "/reader/getUserInfo")
-        self.assertEqual(self.fake.calls[-1].query, {})
-        self.assertEqual(self.fake.calls[-1].headers["token"], final)
-
-    def test_login_accepts_a_formal_token_without_openid_and_runs_token_only_reads(self):
-        final = jwt(openId=None, jti="formal")
-        for record, unbound in (({}, False), ({**READER, "openId": "已解绑"}, True)):
-            with self.subTest(unbound=unbound):
-                self.fake.calls.clear()
-                self.fake.overrides["/reader/insertOrQuery"] = lambda _: envelope({"token": final, "reader": record})
-                result = self.client.login("MOCK0001", "ENCODED", "Ab12", openid="fixture-prefill-openid")
-                self.assertIsNone(result["openid"])
-                self.assertEqual(result["wechatUnbound"], unbound)
-                reader = self.client.reader({"readerId": result["readerId"], "openid": None}, final)
-                view = LibraryView(self.client, final, reader)
-                self.assertEqual(view.read("member/cart", {})["items"], [])
-                self.error("OPENID_UNAVAILABLE", self.client.member_info, final, reader["openId"])
-                self.assertEqual([call.path for call in self.fake.calls], [
-                    "/reader/login", "/reader/insertOrQuery", "/reader/queryCart/123",
-                ])
+    def test_invalid_login_profile_never_creates_a_reader_session(self):
+        for token, profile in (
+            (None, LOGIN_PROFILE), (jwt(exp=1), LOGIN_PROFILE), (jwt(type="guest"), LOGIN_PROFILE),
+            (jwt(readerNo=999), LOGIN_PROFILE), (jwt(readerId=None), LOGIN_PROFILE),
+            (jwt(cardNo="DIFFERENT"), {**LOGIN_PROFILE, "cardNo": "DIFFERENT"}),
+            (TOKEN, {**LOGIN_PROFILE, "cardNo": "OTHER"}), (TOKEN, {**LOGIN_PROFILE, "status": ""}),
+            (TOKEN, {**LOGIN_PROFILE, "rdrCirType": None}), (TOKEN, None),
+        ):
+            self.fake.calls.clear()
+            self.fake.overrides["/reader/login"] = lambda _: envelope({"token": token, "data": profile})
+            self.error("LOGIN_SESSION_INVALID", self.client.login, "MOCK0001", "ENCODED", "Ab12")
+            self.assertEqual([call.path for call in self.fake.calls], ["/reader/login"])
 
     def test_receipt_owner_hashes_compact_utf8_json_for_both_identities(self):
         card = "样例证0002"
-        self.fake.profile["cardNo"] = card
         self.fake.overrides["/reader/login"] = lambda _: envelope({
-            "token": jwt(cardNo=card, openId=None), "data": {**LOGIN_PROFILE, "cardNo": card},
+            "token": jwt(cardNo=card), "data": {**LOGIN_PROFILE, "cardNo": card},
         })
-        self.fake.overrides["/reader/insertOrQuery"] = lambda call: envelope({
-            "token": jwt(cardNo=card, jti="issued"),
-            "reader": self.fake.profile,
-        })
-        logged_in = self.client.login(card, "ENCODED", "Ab12", openid=BINDING["openid"])
+        logged_in = self.client.login(card, "ENCODED", "Ab12")
         expected = sha256('["123","456","样例证0002"]'.encode("utf-8")).hexdigest()
         self.assertEqual(logged_in["receiptOwner"], expected)
         self.assertEqual(logged_in["maskedAccount"], "****0002")
         self.assertNotIn("cardNo", logged_in)
 
-    def test_exchange_rejections_are_reported_without_follow_up_requests(self):
-        exchange = "/reader/insertOrQuery"
+    def test_login_rejections_are_reported_without_follow_up_requests(self):
         for response, code in (
-            ((401, b""), "LOGIN_EXCHANGE_REJECTED"),
-            (envelope(None, code="401", success=False, message=PRIVATE), "LOGIN_EXCHANGE_REJECTED"),
-            (envelope(None, code=0, success=False, message="OpenID 与该读者证不匹配"), "LOGIN_OPENID_MISMATCH"),
+            ((401, b""), "LOGIN_REJECTED"),
+            (envelope(None, code="401", success=False, message=PRIVATE), "LOGIN_REJECTED"),
+            (envelope(None, code=0, success=False, message="读者证号或密码错误"), "LOGIN_CREDENTIALS_REJECTED"),
             (envelope(None, code=0, success=False, message="请先在官方小程序完成微信授权"), "LOGIN_WECHAT_AUTH_REQUIRED"),
             (envelope({}, code=1), "LOGIN_SESSION_INVALID"),
             ((503, b""), "LOGIN_UNCONFIRMED"),
         ):
             with self.subTest(code=code):
                 self.fake.calls.clear()
-                self.fake.overrides[exchange] = lambda _: response
-                self.error(code, self.client.login, "MOCK0001", "ENCODED", "Ab12", openid=BINDING["openid"],
-                           uncertain=code == "LOGIN_UNCONFIRMED")
-                self.assertEqual([call.path for call in self.fake.calls], ["/reader/login", exchange])
+                self.fake.overrides["/reader/login"] = lambda _: response
+                self.error(code, self.client.login, "MOCK0001", "ENCODED", "Ab12", uncertain=code == "LOGIN_UNCONFIRMED")
+                self.assertEqual([call.path for call in self.fake.calls], ["/reader/login"])
 
     def test_auth_boundaries_fail_before_the_next_stage(self):
         mismatch = {**BINDING, "readerId": "321"}
@@ -373,17 +361,14 @@ class LibraryAuthAndTransportTests(LibraryCase):
         self.error("AUTH_EXPIRED", self.client.reader, mismatch, TOKEN)
         self.error("AUTH_EXPIRED", self.client.cart, TOKEN, "321")
         self.error("AUTH_EXPIRED", self.client.addresses, TOKEN, "321")
-        self.error("AUTH_EXPIRED", self.client.member_info, TOKEN, "other_test_user")
-        self.assertEqual(len(self.fake.calls), 0)
-        self.fake.overrides["/reader/insertOrQuery"] = lambda _: envelope({"token": jwt(readerNo=999), "reader": READER})
-        self.error("LOGIN_SESSION_INVALID", self.client.login, "MOCK0001", "ENCODED", "Ab12", openid=BINDING["openid"])
-        self.assertEqual(self.fake.count("/reader/queryByOpenid"), 0)
-        self.fake.profile["cardNo"] = "DIFFERENT"
-        self.error("AUTH_EXPIRED", self.client.available_coupons, TOKEN, None)
-        self.assertEqual(self.fake.calls[-1].path, "/reader/queryByOpenid")
-        self.assertEqual(self.fake.calls[-1].query, {})
-        self.assertEqual(self.fake.calls[-1].headers["token"], TOKEN)
-        self.error("AUTH_EXPIRED", LibraryView, self.client, TOKEN, self.fake.profile)
+        self.error("AUTH_EXPIRED", self.client.reader, BINDING, jwt(readerNo=999))
+        self.error("AUTH_EXPIRED", self.client.reader, BINDING, jwt(cardNo="OTHER"))
+        self.error("AUTH_EXPIRED", self.client.favorites, TOKEN, "321")
+        self.error("AUTH_EXPIRED", self.client.coupons_mine, TOKEN, "321")
+        self.error("AUTH_EXPIRED", self.client._add_book, TOKEN, "321", BOOK, cart=False)
+        self.error("COUPON_IDENTITY_UNAVAILABLE", self.client.available_coupons, TOKEN, None)
+        self.error("AUTH_EXPIRED", LibraryView, self.client, TOKEN, {**READER, "cardNo": "DIFFERENT"})
+        self.assertEqual(self.fake.calls, [])
 
     def test_captcha_must_be_bounded_png_or_jpeg_and_errors_stay_sanitized(self):
         for image in ("data:text/html;base64,iVBORw0KGgoA", "data:image/jpeg;base64,iVBORw0KGgoA", "%%%%", "a" * 300_001):
@@ -392,7 +377,7 @@ class LibraryAuthAndTransportTests(LibraryCase):
                 self.error("UPSTREAM_FORMAT", self.client.captcha)
         captcha_failure = lambda _: envelope(None, code=0, success=False, msg="验证码错误 " + PRIVATE)
         self.fake.overrides["/reader/login"] = captcha_failure
-        self.error("LOGIN_CAPTCHA_REJECTED", self.client.login, "MOCK0001", "ENCODED", "Ab12", openid=BINDING["openid"])
+        self.error("LOGIN_CAPTCHA_REJECTED", self.client.login, "MOCK0001", "ENCODED", "Ab12")
         self.assertEqual(self.fake.count("/reader/insertOrQuery"), 0)
 
     def test_missing_captcha_endpoint_is_not_a_login_failure_and_manual_refresh_recovers(self):
@@ -416,12 +401,12 @@ class LibraryAuthAndTransportTests(LibraryCase):
         self.assertEqual(self.fake.count(path), 3)
 
     def test_transient_reads_retry_at_most_once_and_writes_and_login_never_retry(self):
-        path = "/reader/queryCart/123"
+        path = "/reader/queryCart"
         self.fake.overrides[path] = lambda _: (503, PRIVATE.encode())
         with patch.object(library_http, "sleep"):
             self.error("UPSTREAM_SERVER", self.client.cart, TOKEN, "123")
         self.assertEqual(self.fake.count(path), 2)
-        for response in ((401, b""), envelope(None, code="401", success=False)):
+        for response in ((401, b""), envelope(None, code="401", success=False, message="会话已失效")):
             self.fake.overrides[path] = lambda _: response
             before = self.fake.count(path)
             self.error("AUTH_EXPIRED", self.client.cart, TOKEN, "123")
@@ -430,14 +415,31 @@ class LibraryAuthAndTransportTests(LibraryCase):
         self.fake.overrides[delete] = lambda _: (503, PRIVATE.encode())
         self.error("ACTION_UNCONFIRMED", self.client.remove_cart, TOKEN, [3], uncertain=True)
         self.assertEqual(self.fake.count(delete), 1)
-        self.fake.overrides[delete] = lambda _: envelope(None, code=401, success=False)
+        self.fake.overrides[delete] = lambda _: envelope(None, code=401, success=False, message="登录过期")
         self.error("AUTH_EXPIRED", self.client.remove_cart, TOKEN, [3])
         self.assertEqual(self.fake.count(delete), 2)
         self.assertEqual(self.fake.count("/reader/insertOrQuery"), 0)
         self.fake.overrides["/reader/login"] = lambda _: (503, b"")
         self.error("LOGIN_UNCONFIRMED", self.client.login, "MOCK0001", "ENCODED", "Ab12",
-                   openid=BINDING["openid"], uncertain=True)
+                   uncertain=True)
         self.assertEqual(self.fake.count("/reader/login"), 1)
+
+    def test_scoped_denials_do_not_revoke_the_reader_or_repeat_a_write(self):
+        rejected = envelope(None, code="401", success=False, message=PRIVATE)
+        self.fake.overrides["/reader/deleteCart"] = lambda _: rejected
+        self.error("UPSTREAM_ACCESS_DENIED", self.client.remove_cart, TOKEN, [601])
+        self.assertEqual([call.path for call in self.fake.calls], ["/reader/deleteCart", "/message/queryUnRead"])
+        self.assertEqual(self.fake.calls[-1].method, "GET")
+        self.assertEqual(self.fake.calls[-1].headers["token"], TOKEN)
+        self.fake.overrides["/message/queryUnRead"] = lambda _: (503, b"")
+        self.error("UPSTREAM_ACCESS_DENIED", self.client.remove_cart, TOKEN, [601])
+        self.fake.overrides["/message/queryUnRead"] = lambda _: rejected
+        self.error("AUTH_EXPIRED", self.client.remove_cart, TOKEN, [601])
+        self.assertEqual(self.fake.count("/reader/deleteCart"), 3)
+        self.fake.calls.clear()
+        self.fake.overrides["/reader/queryCart"] = lambda _: envelope(None, code="403", success=False)
+        self.error("UPSTREAM_ACCESS_DENIED", self.client.cart, TOKEN, "123")
+        self.assertEqual(len(self.fake.calls), 1)
 
     def test_default_wire_checks_tls_no_redirects_and_bounded_payloads(self):
         default = LibraryClient(now=NOW.timestamp)
@@ -453,7 +455,7 @@ class LibraryAuthAndTransportTests(LibraryCase):
         self.assertTrue(https.call_args.kwargs["context"].check_hostname)
         self.assertEqual(https.call_args.kwargs["context"].verify_mode, ssl.CERT_REQUIRED)
         self.assertLessEqual(https.call_args.kwargs["timeout"], 4)
-        self.assertEqual(connection.request.call_args.args[:2], ("GET", "/net_borrow_backend/reader/queryCart/123"))
+        self.assertEqual(connection.request.call_args.args[:2], ("GET", "/net_borrow_backend/reader/queryCart"))
         response.read1.assert_not_called()
         response.status = 200
         response.getheader.return_value = str(library_http.MAX_RESPONSE_BYTES + 1)
@@ -911,6 +913,15 @@ class LibraryMemberTests(LibraryCase):
             self.assertEqual(request.data, b"null")
             self.assertEqual(request.get_header("Token"), TOKEN)
 
+    def test_cart_add_requires_normal_reader_status_from_the_login_session(self):
+        for status in ("restricted", None):
+            reader = self.client.reader({**BINDING, "readerStatus": status}, TOKEN)
+            view = LibraryView(self.client, TOKEN, reader)
+            item = selection(catalogRef=self.book(view)["catalogRef"])
+            self.error("READER_RESTRICTED", view.write, "member/cart/add", {"items": [item]})
+        self.assertEqual(self.fake.count("/reader/addToCart/123"), 0)
+        self.assertEqual(self.fake.count("/reader/getUserInfo"), 0)
+
     def test_favorite_writes_use_current_canonical_book_and_owned_delete_id(self):
         view = self.fake.view(self.client)
         book = self.book(view)
@@ -919,12 +930,12 @@ class LibraryMemberTests(LibraryCase):
         self.error("INVALID_QUERY", view.write, "member/favorites/add", {**args, "title": "伪造书名"})
         self.fake.stock.pop(A)
         self.assertTrue(view.write("member/favorites/add", args)["ok"])
-        add = next(call for call in self.fake.calls if call.path == "/reader/addToCollect/123")
+        add = next(call for call in self.fake.calls if call.path == "/reader/addToCollect")
         self.assertEqual(add.body["title"], BOOK["title"])
         self.assertEqual(add.body["canLoanCount"], BOOK["canLoanCount"])
         self.assertNotIn("phone", add.body)
         self.assertTrue(view.write("member/favorites/add", args)["alreadyPresent"])
-        self.assertEqual(self.fake.count("/reader/addToCollect/123"), 1)
+        self.assertEqual(self.fake.count("/reader/addToCollect"), 1)
         self.error("INVALID_QUERY", view.write, "member/favorites/remove", {"recordId": "101", "deleteId": 700})
         removed = view.write("member/favorites/remove", {"recordId": "101"})
         self.assertFalse(removed["alreadyAbsent"])
@@ -1043,7 +1054,7 @@ class LibraryMemberTests(LibraryCase):
         self.assertEqual(result["added"], [selection()])
         self.assertEqual(result["failed"]["code"], "CART_NOT_SUBMITTED")
         self.assertEqual(self.fake.count(path), 1)
-        self.fake.overrides[path] = lambda _: envelope(None, code="401", success=False)
+        self.fake.overrides[path] = lambda _: envelope(None, code="401", success=False, message="登录过期")
         result = view.write("member/cart/add", {"items": actions[1:]})
         self.assertEqual(result["failed"]["code"], "AUTH_EXPIRED")
         self.assertFalse(result["failed"]["uncertain"])

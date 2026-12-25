@@ -77,16 +77,13 @@ class Snapshot:
 
 def _snapshot(client, token, reader):
     reader_id, reader_no, card = str(reader['id']), str(reader['readerNo']), reader['cardNo']
+    if reader.get('status') != 'n':
+        raise LibraryError('ORDER_READER_BLOCKED', '借阅卡当前不可借阅，请在官方小程序核对。')
     with ThreadPoolExecutor(max_workers=2) as pool:
         cart = pool.submit(client.cart, token, reader_id)
         addresses = pool.submit(client.addresses, token, reader_no)
         coupons = pool.submit(client.coupons_mine, token, reader_no)
-        member = pool.submit(client.member_info, token, reader['openId'])
-        raw_cart, raw_addresses, raw_coupons, info = (future.result() for future in (cart, addresses, coupons, member))
-    if not isinstance(info, dict) or str(info.get('recno')) != reader_no or info.get('cardNo') != card:
-        raise LibraryError('READER_IDENTITY_MISMATCH', '借阅卡身份不一致，请重新连接图书馆。')
-    if info.get('status') != 'n':
-        raise LibraryError('ORDER_READER_BLOCKED', '借阅卡当前不可借阅，请在官方小程序核对。')
+        raw_cart, raw_addresses, raw_coupons = (future.result() for future in (cart, addresses, coupons))
     entries = _owned_cart(raw_cart, reader_id)
     coupons_public = map_coupons([], raw_coupons, reader_no)['mine']
     free = {str(raw['couponrecno']) for raw in raw_coupons

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react"
 import { LogOut, RefreshCw, UserRound } from "lucide-react"
 import { PasswordInput } from "@shared/components/password-input"
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@shared/components/ui/field"
+import { Field, FieldGroup, FieldLabel } from "@shared/components/ui/field"
 import { Input } from "@shared/components/ui/input"
 import { errorText, RequestError, type LibraryApi } from "./api"
 import type { Captcha, SessionStatus } from "./types"
@@ -28,7 +28,6 @@ export function LibraryAccount(
   const [rememberLogin, setRememberLogin] = useState(false)
   const [rememberedUsername, setRememberedUsername] = useState<string>()
   const [enteredNewPassword, setEnteredNewPassword] = useState(false)
-  const [openid, setOpenid] = useState("")
   const [code, setCode] = useState("")
   const [challenge, setChallenge] = useState<Captcha>()
   const [error, setError] = useState("")
@@ -36,15 +35,13 @@ export function LibraryAccount(
   const lock = useRef(false)
   const revealRequest = useRef(0)
   const autoLoaded = useRef(false)
-  const openidEdited = useRef(false)
   const usernameEdited = useRef(false)
   const rememberEdited = useRef(false)
   const id = useId()
-  const enteredOpenid = openid.trim()
   const image = imageSource(challenge?.image)
   const useSavedPassword = rememberLogin && username.trim() === rememberedUsername && !enteredNewPassword
   const canSubmit =
-    canManageConnection && challenge && image && username.trim() && (password || useSavedPassword) && code.trim() && enteredOpenid
+    canManageConnection && challenge && image && username.trim() && (password || useSavedPassword) && code.trim()
   const inputsDisabled = !active || !canManageConnection || busy === "login" || busy === "forget"
   const visibleSavedPassword = !inputsDisabled && useSavedPassword && passwordDisplay.state === "saved"
     ? passwordDisplay.value
@@ -92,19 +89,18 @@ export function LibraryAccount(
     }
   }
 
-  const fetchCaptcha = useCallback(async () => {
+  const fetchCaptcha = useCallback(async (loginError = "") => {
     if (!active || !canManageConnection || lock.current) return
     lock.current = true
     setBusy("captcha")
     hidePassword()
     setChallenge(undefined)
     setCode("")
-    setError("")
+    setError(loginError)
     try {
-      const { openid: savedOpenid, rememberedUsername: savedUsername, ...next } = await api.post<Captcha>(
+      const { rememberedUsername: savedUsername, ...next } = await api.post<Captcha>(
         "auth/captcha", { bindingRevision },
       )
-      if (!openidEdited.current && savedOpenid) setOpenid(savedOpenid)
       setRememberedUsername(savedUsername)
       if (!rememberEdited.current) setRememberLogin(Boolean(savedUsername))
       if (savedUsername && !usernameEdited.current) setUsername(savedUsername)
@@ -161,6 +157,7 @@ export function LibraryAccount(
     event?.preventDefault()
     if (!active || !canManageConnection || lock.current || (loginPage && !canSubmit)) return
     lock.current = true
+    let captchaError = ""
     setBusy(loginPage ? "login" : "disconnect")
     setError("")
     hidePassword()
@@ -177,16 +174,19 @@ export function LibraryAccount(
               rememberLogin,
               useSavedPassword,
               code: code.trim(),
-              openid: enteredOpenid,
             }
           : { bindingRevision },
       )
-      setOpenid("")
       onUpdate(next)
     } catch (cause) {
       setError(errorText(cause))
       setChallenge(undefined)
       setCode("")
+      if (
+        loginPage && cause instanceof RequestError &&
+        ["LOGIN_CAPTCHA_REJECTED", "CAPTCHA_EXPIRED", "LOGIN_CREDENTIALS_REJECTED"].includes(cause.code)
+      )
+        captchaError = errorText(cause)
       if (useSavedPassword && cause instanceof RequestError) {
         if (cause.code === "SAVED_LOGIN_UNAVAILABLE") setRememberedUsername(undefined)
         if (cause.code === "LOGIN_CREDENTIALS_REJECTED") setEnteredNewPassword(true)
@@ -199,6 +199,7 @@ export function LibraryAccount(
     } finally {
       lock.current = false
       setBusy(undefined)
+      if (captchaError) void fetchCaptcha(captchaError)
     }
   }
 
@@ -215,28 +216,6 @@ export function LibraryAccount(
       autoComplete="off"
     >
       <FieldGroup className="zsd-form-fields">
-        <Field>
-          <FieldLabel htmlFor={id + "-openid"}>OpenID</FieldLabel>
-          <Input
-            id={id + "-openid"}
-            aria-describedby={id + "-openid-help"}
-            required
-            maxLength={80}
-            value={openid}
-            autoComplete="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            disabled={inputsDisabled}
-            onChange={(event) => {
-              openidEdited.current = true
-              hidePassword()
-              setOpenid(event.target.value)
-            }}
-          />
-          <FieldDescription id={id + "-openid-help"}>
-            填写此读者证在佛山图书馆官方小程序绑定的 OpenID。
-          </FieldDescription>
-        </Field>
         <Field>
           <FieldLabel htmlFor={id + "-username"}>读者证号</FieldLabel>
           <Input
@@ -382,7 +361,6 @@ export function LibraryAccount(
         </div>
       </div>
       {connectionNotice}
-      {session.wechatUnbound && <Notice>图书馆显示该读者证的微信绑定已解除。</Notice>}
       {errorNotice}
     </Overlay>
   )

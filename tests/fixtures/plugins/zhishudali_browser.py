@@ -62,7 +62,7 @@ VALUES(%s,'zhifamily','验收家长',%s,'parent','active',false)''', (owner, PAS
         cur.execute("UPDATE lele.plugin_catalog SET publication_status='published' WHERE id='zhishudali'")
         cur.execute("INSERT INTO lele.child_plugins(child_id,plugin_id,installed,enabled) VALUES(%s,'zhishudali',true,true)", (child['id'],))
         cur.execute("INSERT INTO lele.child_plugin_configs(child_id,plugin_id,config) VALUES(%s,'zhishudali',%s)", (child['id'], Jsonb({})))
-        library_sessions.configure(cur, active_context(cur, 'zhishudali', child['id']), {'readerId': '881', 'openid': 'fixture-browser-openid'})
+        library_sessions.configure(cur, active_context(cur, 'zhishudali', child['id']), {'readerId': '881'})
         return release['release_id']
 
     release = service.transaction(publish)

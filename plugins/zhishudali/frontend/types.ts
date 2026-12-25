@@ -8,10 +8,9 @@ export type SessionStatus = {
   bindingRevision: number
   maskedAccount?: string | null
   expiresAt?: string
-  wechatUnbound?: boolean
 }
 
-export type Captcha = { challengeId: string; image: string; openid?: string; rememberedUsername?: string }
+export type Captcha = { challengeId: string; image: string; rememberedUsername?: string }
 export type Category = { id: string; code: string; name: string; children: Category[] }
 export type Library = { code: string; name: string; available?: boolean }
 export type Sort = "new" | "hot"

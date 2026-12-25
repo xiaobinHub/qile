@@ -51,14 +51,14 @@ def membership(record, membership_id, volume='1:1'):
 class Library:
     def __init__(self, reader_id):
         self.reader_id = reader_id
-        self.binding = {'readerId': reader_id, 'openid': f'fixture-openid-{reader_id}'}
+        self.binding = {'readerId': reader_id}
         self.card = 'test-card'
         self.after_insert = lambda: None
         self.before_write = None
         self._http = SimpleNamespace(budget=lambda _: nullcontext())
         self.cover_hosts = COVER_HOSTS
         self.orders, self.removals = [], []
-        self.submitted_openid = None
+        self.reader_status = 'n'
         self.offline = self.submit_unknown = self.cleanup_fails = False
         self.cart_memberships = [
             {'readerId': reader_id, 'libraryCode': LIB_A, 'libraryName': '预借书库', 'list': [membership(101, 701), membership(103, 703)]},
@@ -71,31 +71,31 @@ class Library:
 
     def identity(self, token='fixture.jwt.signed'):
         return {'token': token, 'readerId': self.reader_id, 'readerNo': '501', 'maskedAccount': '****1234',
+                'readerType': 'TEST_TYPE', 'readerStatus': self.reader_status,
                 'expiresAt': (datetime.now(timezone.utc) + timedelta(minutes=55)).isoformat(),
                 'receiptOwner': legacy_digest([self.reader_id, '501', self.card])}
 
-    def login(self, username, password, code, *, openid):
+    def login(self, username, password, code):
         assert username == self.card and password != 'test-password' and code == 'ABCDE'
-        if openid != (self.submitted_openid or self.binding['openid']):
-            raise LibraryError('LOGIN_OPENID_MISMATCH', '图书馆提示读者证与 OpenID 不匹配。')
-        return self.identity() | {'openid': self.binding['openid']}
+        return self.identity()
+
+    def session_binding(self):
+        data = self.identity()
+        return {key: data[key] for key in ('readerId', 'readerNo', 'readerType', 'readerStatus', 'receiptOwner')}
 
     def reader(self, binding, token):
         if self.offline:
             raise LibraryError('UPSTREAM_NETWORK', '图书馆暂时离线。')
-        assert binding == self.binding
-        return {'id': self.reader_id, 'readerNo': '501', 'cardNo': self.card, 'openId': self.binding['openid']}
+        assert binding == self.session_binding()
+        return {'id': self.reader_id, 'readerNo': '501', 'cardNo': self.card, 'status': binding['readerStatus']}
 
     def _session(self, token):
         assert token == 'fixture.jwt.signed'
-        return SimpleNamespace(reader_id=self.reader_id, reader_no='501', card_no=self.card, openid=self.binding['openid'])
+        return SimpleNamespace(reader_id=self.reader_id, reader_no='501', card_no=self.card)
 
     def favorites(self, token, reader_id):
         assert reader_id == self.reader_id
         return []
-
-    def member_info(self, token, openid):
-        return {'recno': 501, 'cardNo': self.card, 'status': 'n'}
 
     def cart(self, token, reader_id):
         assert reader_id == self.reader_id
@@ -178,7 +178,7 @@ class LibraryRuntimeTests(DatabaseFixture):
         return revision | {'challengeId': challenge['challengeId'], 'username': self.client.card, 'password': 'test-password', 'code': 'ABCDE'}
 
     def login(self):
-        request = self.login_request() | {'openid': self.client.binding['openid']}
+        request = self.login_request()
         return request, self.request('auth/login', request)
 
     def remove_fixture_binding(self):
@@ -305,8 +305,49 @@ class LibraryRuntimeTests(DatabaseFixture):
             self.call('private.get', {'collection': 'library-binding', 'recordId': 'current'})
         self.assertEqual(self.request('auth/disconnect', {'bindingRevision': active['bindingRevision']})['status'], 'unbound')
 
+    def test_direct_login_through_vault_and_business_requests_uses_only_the_issued_token(self):
+        from tests.backend.test_zhishudali_upstream import FakeLibrary, LOGIN_PROFILE, envelope, jwt
+
+        library = FakeLibrary()
+        client = library.client()
+        token = jwt(jti="login-only")
+        library.overrides['/reader/login'] = lambda _: envelope({'token': token, 'data': LOGIN_PROFILE})
+        revision = {'bindingRevision': self.request('auth/status')['bindingRevision']}
+        challenge = handle(self.call, client, 'auth/captcha', 'POST', revision)
+        self.assertEqual(set(challenge), {'challengeId', 'image'})
+        login = revision | {'username': LOGIN_PROFILE['cardNo'], 'password': 'test-password', 'code': 'ABCDE',
+                            'challengeId': challenge['challengeId'], 'rememberLogin': True}
+        connected = handle(self.call, client, 'auth/login', 'POST', login)
+        self.assertEqual(connected['status'], 'connected')
+        self.assertNotIn(token, json.dumps(connected))
+        self.assertEqual(self.call('library.get', {})['token'], token)
+        self.assertEqual([call.path for call in library.calls], ['/captchaImage', '/reader/login'])
+        self.assertNotIn('token', library.calls[-1].headers)
+        self.assertEqual(library.calls[-1].body, {'username': login['username'], 'code': 'ABCDE',
+                                                'password': library_sessions._password(login['password'])})
+        prefix = f"binding/{connected['bindingRevision']}/"
+        for path in ('member/loans', 'member/cart', 'member/favorites', 'member/coupons', 'checkout/context'):
+            handle(self.call, client, prefix + path, 'GET', {})
+        self.assertTrue(all(call.headers.get('token') == token for call in library.calls[2:]))
+        self.assertFalse({'/reader/insertOrQuery', '/reader/queryByOpenid', '/reader/getUserInfo'} &
+                         {call.path for call in library.calls})
+
+        denied = lambda _: envelope(None, code=401, success=False)
+        library.overrides['/reader/queryCart'] = denied
+        with self.assertRaises(LibraryError) as caught:
+            handle(self.call, client, prefix + 'member/cart', 'GET', {})
+        self.assertEqual(caught.exception.code, 'UPSTREAM_ACCESS_DENIED')
+        self.assertEqual(self.request('auth/status')['status'], 'connected')
+        library.overrides['/message/queryUnRead'] = denied
+        with self.assertRaises(LibraryError) as caught:
+            handle(self.call, client, prefix + 'member/cart', 'GET', {})
+        self.assertEqual(caught.exception.code, 'RECONNECT_REQUIRED')
+        self.assertEqual(self.request('auth/status')['status'], 'reconnect_required')
+        refreshed = handle(self.call, client, 'auth/captcha', 'POST', {'bindingRevision': connected['bindingRevision']})
+        self.assertEqual(refreshed['rememberedUsername'], login['username'])
+
     def test_remembered_login_saves_only_after_success_and_refills_for_the_owner(self):
-        request = self.login_request() | {'openid': self.client.binding['openid'], 'rememberLogin': True}
+        request = self.login_request() | {'rememberLogin': True}
         records = lambda: self.sql('SELECT payload FROM lele.plugin_private_records WHERE child_id=%s AND collection=%s',
                                    (self.child_id, library_sessions.REMEMBERED))
         with patch.object(self.client, 'login', side_effect=LibraryError('LOGIN_CAPTCHA_REJECTED', '验证码不正确。')):
@@ -315,7 +356,7 @@ class LibraryRuntimeTests(DatabaseFixture):
         self.assertEqual(records(), [])
         self.sql('UPDATE lele.plugin_private_records SET expires_at=now() WHERE child_id=%s AND collection=%s',
                  (self.child_id, library_sessions.CHALLENGE))
-        request = self.login_request() | {'openid': request['openid'], 'rememberLogin': True}
+        request = self.login_request() | {'rememberLogin': True}
         connected = self.request('auth/login', request)
         encoded = library_sessions._password(request['password'])
         stored, = records()
@@ -363,15 +404,15 @@ class LibraryRuntimeTests(DatabaseFixture):
         self.assertEqual(caught.exception.code, 'SAVED_LOGIN_UNAVAILABLE')
 
     def test_remembered_login_is_private_and_replaced_only_after_success(self):
-        request = self.login_request() | {'openid': self.client.binding['openid'], 'rememberLogin': True}
+        request = self.login_request() | {'rememberLogin': True}
         self.request('auth/login', request)
-        request = self.login_request() | {'openid': self.client.binding['openid'], 'rememberLogin': True,
+        request = self.login_request() | {'rememberLogin': True,
                                           'password': 'replacement-fixture-password'}
         replacement = library_sessions._password(request['password'])
         with patch.object(self.client, 'login', wraps=self.client.login) as upstream:
             self.request('auth/login', request)
             self.assertEqual(upstream.call_args.args[1], replacement)
-        request = self.login_request() | {'openid': self.client.binding['openid'], 'rememberLogin': True,
+        request = self.login_request() | {'rememberLogin': True,
                                           'useSavedPassword': True}
         request.pop('password')
         with patch.object(self.client, 'login', wraps=self.client.login) as upstream:
@@ -390,96 +431,112 @@ class LibraryRuntimeTests(DatabaseFixture):
             self.call('library.reveal-password', {'bindingRevision': sibling_status['bindingRevision'],
                                                  'username': request['username']}, context=sibling_context)
         self.assertEqual(caught.exception.code, 'SAVED_LOGIN_UNAVAILABLE')
-        self.assertTrue(configure_binding(self.service, self.child_id, {'readerId': '123', 'openid': 'operator-fixture-openid'}, apply=True)['applied'])
+        self.assertTrue(configure_binding(self.service, self.child_id, {'readerId': '123'}, apply=True)['applied'])
         self.assertEqual(self.sql('SELECT 1 FROM lele.plugin_private_records WHERE child_id=%s AND collection=%s',
                                   (self.child_id, library_sessions.REMEMBERED)), [])
 
-    def test_first_login_saves_the_official_binding_and_reuses_it_on_reconnect(self):
+    def test_first_login_connects_without_binding_and_never_exposes_the_private_identity(self):
         self.remove_fixture_binding()
         self.assertFalse(self.request('auth/status')['configured'])
-        request = self.login_request()
-        with patch.object(self.client, 'login', wraps=self.client.login) as upstream:
-            for fields, code in (({}, 'LOGIN_OPENID_REQUIRED'), ({'openid': 'bad/id'}, 'LOGIN_OPENID_INVALID')):
-                with self.assertRaises(BridgeError) as caught:
-                    self.request('auth/login', request | fields)
-                self.assertEqual(caught.exception.code, code)
-            upstream.assert_not_called()
-
-        connected = self.request('auth/login', request | {'openid': ' ' + self.client.binding['openid'] + ' '})
+        request, connected = self.login()
         self.assertTrue(connected['configured'])
         self.assertEqual(connected['status'], 'connected')
         self.assertEqual(connected['bindingRevision'], request['bindingRevision'] + 1)
-        self.assertNotIn(self.client.binding['openid'], json.dumps(connected))
-        self.assertNotIn('token', connected)
-        self.assertEqual(self.call('library.get', {})['binding'], self.client.binding)
+        for field in ('openid', 'wechatUnbound', 'readerId', 'readerNo', 'readerStatus', 'token', 'receiptOwner'):
+            self.assertNotIn(field, connected)
+        self.assertEqual(self.call('library.get', {})['binding'], self.client.session_binding())
         self.request('auth/disconnect', {'bindingRevision': connected['bindingRevision']})
         _, reconnected = self.login()
         self.assertEqual(reconnected['status'], 'connected')
 
-    def test_saved_binding_requires_the_submitted_openid(self):
-        request = self.login_request()
-        openid = self.client.binding['openid']
+    def test_login_cannot_override_token_profile_or_binding_with_browser_fields(self):
+        request = self.login_request() | {'openid': 'ignored', 'readerStatus': 'n', 'token': 'untrusted'}
+        self.client.reader_status = 'restricted'
         with patch.object(self.client, 'login', wraps=self.client.login) as upstream:
-            for fields in ({}, {'openid': '   '}):
-                with self.assertRaises(BridgeError) as caught:
-                    self.request('auth/login', request | fields)
-                self.assertEqual(caught.exception.code, 'LOGIN_OPENID_REQUIRED')
-            upstream.assert_not_called()
-            connected = self.request('auth/login', request | {'openid': f' {openid} '})
-        self.assertEqual(connected['status'], 'connected')
-        self.assertEqual(upstream.call_args.kwargs['openid'], openid)
+            self.request('auth/login', request)
+        self.assertEqual(upstream.call_args.kwargs, {})
+        self.assertEqual(len(upstream.call_args.args), 3)
+        private = self.call('library.get', {})
+        self.assertEqual(private['binding'], self.client.session_binding())
+        self.assertEqual(private['token'], self.client.identity()['token'])
+        self.assertNotIn('openid', json.dumps(private).lower())
+        with self.assertRaises(LibraryError) as caught:
+            self.request('checkout/context')
+        self.assertEqual(caught.exception.code, 'ORDER_READER_BLOCKED')
+        self.assertEqual(self.client.orders, [])
 
     def test_rejected_first_login_preserves_unbound_state_and_consumes_challenge(self):
         self.remove_fixture_binding()
-        request = self.login_request() | {'openid': 'wrong-fixture-openid'}
-        with self.assertRaises(LibraryError) as caught:
-            self.request('auth/login', request)
-        self.assertEqual(caught.exception.code, 'LOGIN_OPENID_MISMATCH')
+        request = self.login_request()
+        with patch.object(self.client, 'login', side_effect=LibraryError('LOGIN_CREDENTIALS_REJECTED', '证号或密码不正确。')):
+            with self.assertRaises(LibraryError) as caught:
+                self.request('auth/login', request)
+        self.assertEqual(caught.exception.code, 'LOGIN_CREDENTIALS_REJECTED')
         self.assertFalse(self.request('auth/status')['configured'])
-        self.assertEqual(self.sql("SELECT state FROM lele.plugin_credentials WHERE child_id=%s", (self.child_id,)), [])
         with self.assertRaises(BridgeError) as caught:
-            self.request('auth/login', request | {'openid': self.client.binding['openid']})
+            self.request('auth/login', request)
         self.assertEqual(caught.exception.code, 'CAPTCHA_EXPIRED')
 
-    def test_owner_can_edit_prefill_and_save_the_openid_returned_by_the_library(self):
-        self.login()
-        request = self.login_request()
-        updated_openid = 'updated-fixture-openid'
-        self.client.submitted_openid = 'fixture-form-openid'
-        self.client.binding = self.client.binding | {'openid': updated_openid}
-        connected = self.request('auth/login', request | {'openid': self.client.submitted_openid})
-        self.assertEqual(connected['status'], 'connected')
-        self.assertEqual(self.call('library.get', {})['binding'], self.client.binding)
-        self.assertNotIn(updated_openid, json.dumps(connected))
-        captcha = self.request('auth/captcha', {'bindingRevision': connected['bindingRevision']})
-        self.assertEqual(captcha['openid'], updated_openid)
-
-    def test_form_openid_is_only_prefill_if_the_library_does_not_return_one(self):
-        self.client.binding = self.client.binding | {'openid': None}
-        self.client.submitted_openid = 'fixture-prefill-openid'
-        request = self.login_request() | {'openid': self.client.submitted_openid}
+    def test_upgrade_requires_new_login_and_preserves_only_the_owners_remembered_credentials(self):
+        request = self.login_request() | {'rememberLogin': True}
         connected = self.request('auth/login', request)
-        self.assertEqual(connected['status'], 'connected')
-        self.assertNotIn('wechatUnbound', connected)
-        self.assertEqual(self.call('library.get', {})['binding'], self.client.binding)
-        self.assertEqual(len(self.request('member/cart')['items']), 3)
-        captcha = self.request('auth/captcha', {'bindingRevision': connected['bindingRevision']})
-        self.assertEqual(captcha['openid'], self.client.submitted_openid)
+        prior = self.call('library.get', {})
+        legacy = self.client.binding | {'openid': 'fixture-legacy-openid', 'prefillOpenid': 'fixture-legacy-prefill'}
+        self.sql('UPDATE lele.plugin_private_records SET payload=%s WHERE child_id=%s AND collection=%s',
+                 (Jsonb(legacy), self.child_id, library_sessions.BINDING))
+        self.sql("UPDATE lele.plugin_private_records SET payload=jsonb_set(payload, '{binding}', %s) "
+                 "WHERE child_id=%s AND collection=%s", (Jsonb(legacy), self.child_id, library_sessions.REMEMBERED))
+        self.sql("UPDATE lele.plugin_private_records SET payload=payload-'readerStatus' "
+                 "WHERE child_id=%s AND collection=%s", (self.child_id, library_sessions.SESSIONS))
+        imported = {'readerId': self.client.reader_id, 'openid': 'legacy-operator-export'}
+        for binding in (self.client.binding, imported):
+            self.assertFalse(configure_binding(self.service, self.child_id, binding, apply=True)['change'])
+        session = self.call('library.get', {})
+        self.assertEqual(session['status'], 'reconnect_required')
+        self.assertNotIn('token', session)
+        with self.assertRaises(LibraryError) as denied:
+            self.request('member/cart')
+        self.assertEqual(denied.exception.code, 'RECONNECT_REQUIRED')
+        revision = {'bindingRevision': connected['bindingRevision']}
+        captcha = self.request('auth/captcha', revision)
+        self.assertEqual(set(captcha), {'image', 'challengeId', 'rememberedUsername'})
+        self.assertEqual(captcha['rememberedUsername'], self.client.card)
+        self.request('auth/login', revision | {'username': self.client.card, 'code': 'ABCDE',
+                     'challengeId': captcha['challengeId'], 'rememberLogin': True, 'useSavedPassword': True})
+        active = self.call('library.get', {})
+        self.assertNotEqual(active['credentialId'], prior['credentialId'])
+        self.assertEqual(active['receiptOwner'], prior['receiptOwner'])
+        self.assertEqual(active['binding'], self.client.session_binding())
+        records = self.sql('SELECT payload FROM lele.plugin_private_records WHERE child_id=%s AND collection IN (%s, %s)',
+                           (self.child_id, library_sessions.BINDING, library_sessions.REMEMBERED))
+        self.assertEqual(len(records), 2)
+        self.assertNotIn('openid', json.dumps(records).lower())
+        fresh = self.request('auth/captcha', {'bindingRevision': active['bindingRevision']})
+        self.assertEqual(fresh['rememberedUsername'], self.client.card)
 
-    def test_rejected_openid_edit_preserves_the_existing_session(self):
-        _, active = self.login()
-        saved = self.call('library.get', {})
-        request = self.login_request() | {'openid': 'wrong-fixture-openid'}
-        with self.assertRaises(LibraryError) as caught:
-            self.request('auth/login', request)
-        self.assertEqual(caught.exception.code, 'LOGIN_OPENID_MISMATCH')
-        self.assertEqual(self.request('auth/status'), active)
-        self.assertEqual(self.call('library.get', {}), saved)
+    def test_rejected_replacement_preserves_current_session(self):
+        self.login()
+        before = self.call('library.get', {})
+        request = self.login_request()
+        with patch.object(self.client, 'login', side_effect=LibraryError('LOGIN_SESSION_INVALID', '登录凭据不一致。')):
+            with self.assertRaises(LibraryError):
+                self.request('auth/login', request)
+        self.assertEqual(self.call('library.get', {}), before)
+
+    def test_incomplete_profile_cannot_replace_current_session(self):
+        self.login()
+        before = self.call('library.get', {})
+        request = self.login_request()
+        with patch.object(self.client, 'login', return_value=self.client.identity() | {'readerStatus': None}):
+            with self.assertRaises(BridgeError) as caught:
+                self.request('auth/login', request)
+        self.assertEqual(caught.exception.code, 'UPSTREAM_FORMAT')
+        self.assertEqual(self.call('library.get', {}), before)
 
     def test_operator_binding_supersedes_a_first_login_in_progress(self):
         self.remove_fixture_binding()
-        request = self.login_request() | {'openid': self.client.binding['openid']}
-        operator_binding = {'readerId': '123', 'openid': 'operator-fixture-openid'}
+        request = self.login_request()
+        operator_binding = {'readerId': '123'}
         login = self.client.login
 
         def complete_after_import(*args, **kwargs):
@@ -497,7 +554,7 @@ class LibraryRuntimeTests(DatabaseFixture):
         self.assertEqual(self.sql("SELECT state FROM lele.plugin_credentials WHERE child_id=%s", (self.child_id,)), [])
 
     def test_members_share_connection_while_only_owner_can_replace_it(self):
-        request = self.login_request() | {'openid': self.client.binding['openid'], 'rememberLogin': True}
+        request = self.login_request() | {'rememberLogin': True}
         self.request('auth/login', request)
         member = str(uuid.uuid4())
         self.sql("INSERT INTO lele.users(id,login_name,nickname,password_hash,role,status) VALUES(%s,%s,'成员','unused','parent','active')",
@@ -508,7 +565,7 @@ class LibraryRuntimeTests(DatabaseFixture):
         active = self.request('auth/status')
         self.assertEqual(active['status'], 'connected')
         self.assertFalse(active['canManageConnection'])
-        self.assertNotIn(self.client.binding['openid'], json.dumps(active))
+        self.assertNotIn('openid', json.dumps(active).lower())
         self.assertNotIn('rememberedUsername', active)
         for path in ('auth/captcha', 'auth/forget-login', 'auth/login', 'auth/reveal-password'):
             with self.assertRaises(BridgeError) as caught:
@@ -569,7 +626,7 @@ VALUES(%s,%s,%s,'renew-session',%s,now(),'running',now()+interval '1 minute',1,%
         self.assertEqual(caught.exception.code, 'BINDING_CHANGED')
         current = self.call('library.get', {})
         self.assertEqual(current['status'], 'connected')
-        self.assertEqual(current['binding'], self.client.binding)
+        self.assertEqual(current['binding'], self.client.session_binding())
         self.assertNotEqual(current['receiptOwner'], original['receiptOwner'])
 
     def test_quote_revalidates_address_and_only_returns_usable_zero_cost_coupons(self):
