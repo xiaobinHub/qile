@@ -279,6 +279,22 @@
 .english-learning .elw-table .elw-skill-column {
   width: 24%;
 }
+.english-learning .elw-table .elw-phonetic {
+  width: clamp(5.5rem, 13vw, 8.5rem);
+  color: var(--elw-dim);
+  font-size: 0.85rem;
+}
+.english-learning .elw-table .elw-gloss {
+  width: clamp(6.5rem, 17vw, 11rem);
+}
+.english-learning .elw-gloss-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.88rem;
+  color: var(--elw-dim);
+  white-space: nowrap;
+}
 .english-learning .elw-table .elw-print-count {
   width: clamp(4.25rem, 12vw, 8rem);
   padding-inline: 0.25rem;
@@ -341,10 +357,16 @@
     width: 2rem;
   }
   .english-learning .elw-table .elw-skill-column {
+    width: 2.75rem;
+  }
+  .english-learning .elw-table .elw-phonetic {
     width: 3.25rem;
   }
+  .english-learning .elw-table .elw-gloss {
+    width: 3.75rem;
+  }
   .english-learning .elw-table .elw-menu-column {
-    width: 2.5rem;
+    width: 2.25rem;
     padding-inline: 0;
   }
 }
@@ -354,6 +376,10 @@
   }
   .english-learning .elw-search {
     flex-basis: 100%;
+  }
+  /* Eight columns cannot share a phone-width table; print counts are the least useful here. */
+  .english-learning .elw-table .elw-print-count {
+    display: none;
   }
 }
 @media (max-width: 360px) {

@@ -178,11 +178,19 @@ async function main() {
         .filter({ has: page.getByText(source, { exact: true }) })
         .locator(".elw-print-count")
     assert.ok(await app.getByRole("columnheader", { name: "打印次数", exact: true }).isVisible())
+    assert.ok(await app.getByRole("columnheader", { name: "音标", exact: true }).isVisible())
+    assert.ok(await app.getByRole("columnheader", { name: "中文翻译", exact: true }).isVisible())
+    await app.getByRole("switch", { name: "显示中文翻译" }).click()
+    assert.equal(await app.getByRole("columnheader", { name: "中文翻译", exact: true }).count(), 0)
+    assert.equal(await app.locator(".elw-gloss").count(), 0)
+    await app.getByRole("switch", { name: "显示中文翻译" }).click()
+    assert.ok(await app.getByRole("columnheader", { name: "中文翻译", exact: true }).isVisible())
+    assert.ok((await app.locator(".elw-gloss").count()) > 0)
     assert.equal(await printCount("bat").textContent(), "0")
     assert.equal(await printCount("apple").textContent(), "0")
     const appleRead = skillSwitch("会读 apple")
     const appleWrite = skillSwitch("会写 apple")
-    assert.equal(await app.getByRole("switch").count(), 8)
+    assert.equal(await app.getByRole("switch").count(), 9)
     assert.equal(await appleRead.getAttribute("aria-checked"), "false")
     assert.equal(await appleWrite.getAttribute("aria-checked"), "false")
     assert.notEqual(
@@ -257,7 +265,10 @@ async function main() {
     await waitForSkill("会读 apple", false)
     assert.equal(await appleRead.getAttribute("aria-checked"), "false")
     assert.equal(await appleWrite.getAttribute("aria-checked"), "true")
-    assert.deepEqual(routes.slice(savedFrom), Array(5).fill("wordbook-mastery"))
+    assert.deepEqual(
+      routes.slice(savedFrom).filter((route) => route !== "wordbook"),
+      Array(5).fill("wordbook-mastery"),
+    )
     await readFilter.selectOption("yes")
     await writeFilter.selectOption("no")
     await input("选中 red pencil").waitFor()
@@ -807,7 +818,10 @@ async function main() {
     await markChoice(singleCard, "需加强").press("ArrowRight")
     await singleCard.locator('.eng-sentence-marks[aria-disabled="false"]').waitFor()
     assert.ok(await markChoice(singleCard, "已学会").isChecked())
-    assert.deepEqual(routes.slice(beforeMarks), Array(3).fill("sentence-mark"))
+    assert.deepEqual(
+      routes.slice(beforeMarks).filter((route) => route !== "wordbook"),
+      Array(3).fill("sentence-mark"),
+    )
     assert.deepEqual(await markStyle(singleCard, "已学会"), practiceMarkStyle)
     assert.ok(
       await markChoice(singleCard, "已学会").evaluate((node) => node === document.activeElement),

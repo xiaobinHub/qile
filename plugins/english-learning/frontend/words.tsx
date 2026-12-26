@@ -3,6 +3,7 @@ import {
   memo,
   Suspense,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -117,6 +118,32 @@ export function Words({
   const [sheetOptions, setSheetOptions] = useState(defaultSheet)
   const [operation, setOperation] = useState<EntryChange>()
   const [detailId, setDetailId] = useState<string>()
+  // Last choice persists so a child who hides answers for self-testing keeps them hidden.
+  const [showGloss, setShowGloss] = useState(
+    () => localStorage.getItem("english-learning:show-translation") !== "0",
+  )
+  const wordsRef = useRef(words)
+  wordsRef.current = words
+  const refreshRef = useRef(refresh)
+  refreshRef.current = refresh
+  useEffect(() => {
+    let ticks = 0
+    const timer = setInterval(() => {
+      ticks += 1
+      if (ticks > 60) {
+        clearInterval(timer)
+        return
+      }
+      if (document.hidden || context.signal.aborted) return
+      const rows = wordsRef.current
+      if (rows.length && rows.every((word) => word.phonetic && word.gloss)) {
+        clearInterval(timer)
+        return
+      }
+      void refreshRef.current()
+    }, 5000)
+    return () => clearInterval(timer)
+  }, [context.signal])
   const detail = detailId ? words.find((word) => word.id === detailId) : undefined
   const returnId = useRef("")
   const listViewport = useRef<HTMLDivElement>(null)
@@ -260,6 +287,18 @@ export function Words({
                   ))}
                 </div>
               </div>
+              <label className="elw-gloss-toggle">
+                <Switch
+                  className="cursor-pointer"
+                  aria-label="显示中文翻译"
+                  checked={showGloss}
+                  onCheckedChange={(value) => {
+                    setShowGloss(value)
+                    localStorage.setItem("english-learning:show-translation", value ? "1" : "0")
+                  }}
+                />
+                <span>显示中文翻译</span>
+              </label>
               <div className="elw-actions">
                 {chosen.length > 0 && <span className="elw-muted">已选 {chosen.length} 个</span>}
                 {chosen.length > 0 && (
@@ -308,6 +347,10 @@ export function Words({
                       />
                     </th>
                     <th scope="col">单词</th>
+                    <th scope="col" className="elw-phonetic">
+                      音标
+                    </th>
+                    {showGloss && <th scope="col" className="elw-gloss">中文翻译</th>}
                     {wordSkills.map(({ key, label }) => (
                       <th key={key} scope="col" className="elw-skill-column">
                         {label}
@@ -348,6 +391,10 @@ export function Words({
                           {word.source}
                         </button>
                       </td>
+                      <td className="elw-phonetic" lang="en">
+                        {word.phonetic}
+                      </td>
+                      {showGloss && <td className="elw-gloss">{word.gloss}</td>}
                       {wordSkills.map(({ key, label }) => {
                         const pending = skills.pendingValue(word.id, key)
                         return (
