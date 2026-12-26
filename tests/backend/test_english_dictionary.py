@@ -246,18 +246,11 @@ class DictionaryParserTests(unittest.TestCase):
             other.result()
             self.assertEqual(fetch.call_count, 2)
 
-    def test_list_display_phonetic_and_compact_gloss(self):
+    def test_list_display_compact_gloss(self):
         school = fake_fetch('school', 'core', 0)
         self.assertEqual(dictionary.list_display(school),
-                         {'phonetic': '/skuːl/', 'gloss': 'n. 学校；学院，系；学业，上课'})
-        classroom = fake_fetch('classroom', 'core', 0)
-        self.assertEqual(dictionary.list_display(classroom)['phonetic'],
-                         '/ˈklɑːsruːm; ˈklɑːsrʊm/')
-        # 无词头音标时按读音合并派生；两样都没有则留空
-        legacy = {**classroom, 'headwordPhones': []}
-        self.assertEqual(dictionary.list_display(legacy)['phonetic'],
-                         '/ˈklɑːsruːm; ˈklɑːsrʊm/')
-        self.assertEqual(dictionary.list_display({}), {'phonetic': '', 'gloss': ''})
+                         {'gloss': 'n. 学校；学院，系；学业，上课'})
+        self.assertEqual(dictionary.list_display({}), {'gloss': ''})
         # 词性为空时只留中文；多词性用全角分号连接
         self.assertEqual(dictionary.list_display(
             {'commonMeanings': [{'pos': '', 'zh': '查阅，查找'}, {'pos': 'v.', 'zh': '喝，饮'}]})['gloss'],
@@ -403,11 +396,11 @@ class DictionaryStorageTests(PluginDatabaseCase):
             self.assertEqual(stored()['payload']['formatVersion'], 3)
             self.assertEqual(self.fetch.call_count, 1)
 
-    def test_wordbook_exposes_phonetic_and_gloss_from_cache(self):
+    def test_wordbook_exposes_gloss_from_cache(self):
         body = self.add()                      # school，导入后进预取队列
         dictionary.prefetch_one(self.service)  # 写入缓存（fake_fetch）
         row, = domain.handle(self.transact, 'wordbook', {})['words']
-        self.assertEqual(row['phonetic'], '/skuːl/')
+        self.assertNotIn('phonetic', row)
         self.assertEqual(row['gloss'], 'n. 学校；学院，系；学业，上课')
 
     def test_chunked_entry_still_exposes_brief(self):
@@ -420,9 +413,9 @@ class DictionaryStorageTests(PluginDatabaseCase):
             c, s, dictionary.CACHE['core'], body['id'] + ':0')))
         self.fetch.side_effect = fake_fetch
         row, = domain.handle(self.transact, 'wordbook', {})['words']
-        self.assertEqual(row['phonetic'], '/skuːl/')
+        self.assertEqual(row['gloss'], 'n. 学校；学院，系；学业，上课')
 
-    def test_legacy_record_derives_display(self):
+    def test_legacy_record_derives_gloss(self):
         # 旧版导入（domain 'import'，与打包测试 legacy_import 同路径，不进预取队列）
         domain.handle(self.transact, 'import', {'kind': 'word', 'entries': ['classroom'],
                                                'operationId': str(uuid4())})
@@ -433,7 +426,6 @@ class DictionaryStorageTests(PluginDatabaseCase):
             c, s, dictionary.CACHE['core'], word['id'],
             {'version': word['version'], 'formatVersion': 2, 'data': old}))
         row, = domain.handle(self.transact, 'wordbook', {})['words']
-        self.assertEqual(row['phonetic'], '/ˈklɑːsruːm; ˈklɑːsrʊm/')   # 从 phones 变体派生
         self.assertEqual(row['gloss'], 'n. 教室，课堂（教学环境）')
 
     def test_wordbook_backfills_legacy_words_once(self):
@@ -441,13 +433,12 @@ class DictionaryStorageTests(PluginDatabaseCase):
         domain.handle(self.transact, 'import', {'kind': 'word', 'entries': ['school'],
                                                'operationId': str(uuid4())})
         row, = domain.handle(self.transact, 'wordbook', {})['words']
-        self.assertEqual((row['phonetic'], row['gloss']), ('', ''))  # 未缓存留空
-        self.assertEqual(self.fetch.call_count, 0)                   # 列表只读，不查词
-        dictionary.prefetch_one(self.service)                       # 回填票据被预取消费
+        self.assertEqual(row['gloss'], '')           # 未缓存留空
+        self.assertEqual(self.fetch.call_count, 0)   # 列表只读，不查词
+        dictionary.prefetch_one(self.service)        # 回填票据被预取消费
         self.assertEqual(self.fetch.call_count, 1)
         row, = domain.handle(self.transact, 'wordbook', {})['words']
-        self.assertEqual((row['phonetic'], row['gloss']),
-                         ('/skuːl/', 'n. 学校；学院，系；学业，上课'))
+        self.assertEqual(row['gloss'], 'n. 学校；学院，系；学业，上课')
 
     def test_attempted_without_data_ticket_blocks_re_enqueue(self):
         domain.handle(self.transact, 'import', {'kind': 'word', 'entries': ['appple'],

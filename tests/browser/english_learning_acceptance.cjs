@@ -178,7 +178,7 @@ async function main() {
         .filter({ has: page.getByText(source, { exact: true }) })
         .locator(".elw-print-count")
     assert.ok(await app.getByRole("columnheader", { name: "打印次数", exact: true }).isVisible())
-    assert.ok(await app.getByRole("columnheader", { name: "音标", exact: true }).isVisible())
+    assert.equal(await app.getByRole("columnheader", { name: "音标", exact: true }).count(), 0)
     assert.ok(await app.getByRole("columnheader", { name: "中文翻译", exact: true }).isVisible())
     await app.getByRole("switch", { name: "显示中文翻译" }).click()
     assert.equal(await app.getByRole("columnheader", { name: "中文翻译", exact: true }).count(), 0)
@@ -208,15 +208,15 @@ async function main() {
     assert.ok(wordGap < originalViewport.width * 0.45, `Word-to-reading gap was ${wordGap}px`)
     assert.ok(readBox.x + readBox.width < writeBox.x)
     const wordColumn = await app.getByRole("columnheader", { name: "单词", exact: true }).boundingBox()
-    const phoneticColumn = await app.getByRole("columnheader", { name: "音标", exact: true }).boundingBox()
+    const glossColumn = await app.getByRole("columnheader", { name: "中文翻译", exact: true }).boundingBox()
     const skillColumn = await app.getByRole("columnheader", { name: "会读", exact: true }).boundingBox()
     assert.ok(
       skillColumn.width < wordColumn.width,
       `Skill column ${skillColumn.width}px should be narrower than word column ${wordColumn.width}px`,
     )
     assert.ok(
-      skillColumn.width < phoneticColumn.width,
-      `Skill column ${skillColumn.width}px should be narrower than phonetic column ${phoneticColumn.width}px`,
+      skillColumn.width < glossColumn.width,
+      `Skill column ${skillColumn.width}px should be narrower than gloss column ${glossColumn.width}px`,
     )
     const searchBox = await app.locator(".elw-search").boundingBox()
     const readFilter = input("按会读筛选")

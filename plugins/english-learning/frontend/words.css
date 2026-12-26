@@ -278,15 +278,9 @@
   background: transparent;
   text-decoration-color: var(--brand-ink);
 }
-.english-learning .elw-word-stack {
+.english-learning .elw-stack-gloss {
   display: none;
   text-align: start;
-}
-.english-learning .elw-stack-phonetic {
-  color: var(--elw-dim);
-  font-size: 0.85rem;
-}
-.english-learning .elw-stack-gloss {
   font-size: 0.92rem;
 }
 /* Column widths are percentages summing to 100% so nothing is crushed
@@ -296,19 +290,14 @@
   width: 5%;
 }
 .english-learning .elw-table .elw-word-column {
-  width: 26%;
+  width: 30%;
 }
 .english-learning .elw-table .elw-skill-column {
   width: 9%;
   padding-inline: 0.25rem;
 }
-.english-learning .elw-table .elw-phonetic {
-  width: 10%;
-  color: var(--elw-dim);
-  font-size: 0.85rem;
-}
 .english-learning .elw-table .elw-gloss {
-  width: 28%;
+  width: 32%;
 }
 .english-learning .elw-gloss-toggle {
   display: flex;
@@ -319,7 +308,7 @@
   white-space: nowrap;
 }
 .english-learning .elw-table .elw-print-count {
-  width: 7%;
+  width: 8%;
   padding-inline: 0.25rem;
   text-align: center;
   white-space: nowrap;
@@ -330,7 +319,7 @@
   white-space: normal;
 }
 .english-learning .elw-table .elw-menu-column {
-  width: 6%;
+  width: 7%;
   padding-inline: 0.25rem;
   text-align: end;
 }
@@ -359,15 +348,13 @@
   }
 }
 @media (max-width: 820px) {
-  /* Eight columns cannot fit a phone-width table; fold the phonetic and
-     gloss into the word cell instead of crushing them to unreadable slivers. */
-  .english-learning .elw-table .elw-phonetic,
+  /* A phone-width table cannot fit every column; fold the gloss into the
+     word cell instead of crushing it to an unreadable sliver. */
   .english-learning .elw-table .elw-gloss {
     display: none;
   }
-  .english-learning .elw-word-stack {
-    display: grid;
-    gap: 0.15rem;
+  .english-learning .elw-stack-gloss {
+    display: block;
     margin-block-start: 0.3rem;
   }
   .english-learning .elw-table th:first-child {

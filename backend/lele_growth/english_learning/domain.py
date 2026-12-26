@@ -137,13 +137,11 @@ def word_skills(mark, can_read, can_write):
             'canWrite': can_write if type(can_write) is bool else mastered}
 
 
-def _row_display(brief, headword_phones, common, phones):
+def _row_display(brief, common):
     # Cached rows carry the stamped projection; older rows derive it from stored data.
     if isinstance(brief, dict):
-        return brief.get('phonetic') or '', brief.get('gloss') or ''
-    display = dictionary.list_display(
-        {'headwordPhones': headword_phones, 'commonMeanings': common, 'phones': phones})
-    return display['phonetic'], display['gloss']
+        return brief.get('gloss') or ''
+    return dictionary.list_display({'commonMeanings': common})['gloss']
 
 
 def wordbook(cur, scope, body):
@@ -161,8 +159,7 @@ def wordbook(cur, scope, body):
                    FROM jsonb_array_elements_text(batch.payload->'createdIds') WITH ORDINALITY AS entry(id)
                    WHERE entry.id=word.record_id
                ), 0),
-               dict.record_id, dict.payload->'brief', dict.payload->'data'->'headwordPhones',
-               dict.payload->'data'->'commonMeanings', dict.payload->'data'->'phones'
+               dict.record_id, dict.payload->'brief', dict.payload->'data'->'commonMeanings'
         FROM lele.plugin_private_records word
         LEFT JOIN lele.plugin_private_records batch
           ON batch.child_id=word.child_id AND batch.plugin_id=word.plugin_id
@@ -179,13 +176,13 @@ def wordbook(cur, scope, body):
     words = []
     missing = []
     for (key, source, mark, version, can_read, can_write, printed, imported_at, import_id, import_index,
-         cache_id, brief, headword_phones, common, phones) in rows[:WORD_BOOK_PAGE_SIZE]:
-        phonetic, gloss = _row_display(brief, headword_phones, common, phones)
+         cache_id, brief, common) in rows[:WORD_BOOK_PAGE_SIZE]:
+        gloss = _row_display(brief, common)
         if cache_id is None:
             missing.append({'id': key, 'version': version})
         words.append({'id': key, 'source': source, 'mark': mark if mark in WORD_MARKS else WORD_MARKS[0],
                       'version': version, **word_skills(mark, can_read, can_write), 'printed': printed or 0,
-                      'phonetic': phonetic, 'gloss': gloss,
+                      'gloss': gloss,
                       'importOrder': {'at': imported_at.astimezone(timezone.utc).isoformat(timespec='microseconds'),
                                       'batchId': import_id, 'index': import_index}})
     dictionary.enqueue_missing(cur, scope, missing)

@@ -188,17 +188,15 @@ async function run() {
     assert.ok((await page.title()).length > 0 && page.url().startsWith(config.origin))
     const rowFor = (name) =>
       app.locator("tbody tr").filter({ has: page.getByRole("button", { name, exact: true }) })
-    assert.equal(await rowFor("school").locator(".elw-phonetic").textContent(), "/skuːl/")
     assert.equal(
       await rowFor("school").locator(".elw-gloss").textContent(),
       "n. 学校；学院，系；学业，上课",
     )
-    assert.match(await rowFor("classroom").locator(".elw-phonetic").textContent(), /ˈklɑːsruːm/)
     assert.equal(
       await rowFor("classroom").locator(".elw-gloss").textContent(),
       "n. 教室，课堂（教学环境）",
     )
-    assert.equal(await rowFor("appple").locator(".elw-phonetic").textContent(), "")
+    assert.equal(await rowFor("appple").locator(".elw-gloss").textContent(), "")
     await app.getByRole("switch", { name: "显示中文翻译" }).click()
     assert.equal(await app.locator(".elw-gloss").count(), 0)
     await app.getByRole("switch", { name: "显示中文翻译" }).click()

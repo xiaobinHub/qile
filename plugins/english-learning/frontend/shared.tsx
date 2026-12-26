@@ -10,7 +10,6 @@ export function wordMarkLabel(mark: WordMark | "待练习") {
 export type Word = {
   id: string
   source: string
-  phonetic: string
   gloss: string
   canRead: boolean
   canWrite: boolean

@@ -136,7 +136,7 @@ export function Words({
       }
       if (document.hidden || context.signal.aborted) return
       const rows = wordsRef.current
-      if (rows.length && rows.every((word) => word.phonetic && word.gloss)) {
+      if (rows.length && rows.every((word) => word.gloss)) {
         clearInterval(timer)
         return
       }
@@ -347,9 +347,6 @@ export function Words({
                       />
                     </th>
                     <th scope="col" className="elw-word-column">单词</th>
-                    <th scope="col" className="elw-phonetic">
-                      音标
-                    </th>
                     {showGloss && <th scope="col" className="elw-gloss">中文翻译</th>}
                     {wordSkills.map(({ key, label }) => (
                       <th key={key} scope="col" className="elw-skill-column">
@@ -390,17 +387,9 @@ export function Words({
                         >
                           {word.source}
                         </button>
-                        <div className="elw-word-stack">
-                          {word.phonetic && (
-                            <span className="elw-stack-phonetic" lang="en">{word.phonetic}</span>
-                          )}
-                          {showGloss && word.gloss && (
-                            <span className="elw-stack-gloss">{word.gloss}</span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="elw-phonetic" lang="en">
-                        {word.phonetic}
+                        {showGloss && word.gloss && (
+                          <div className="elw-stack-gloss">{word.gloss}</div>
+                        )}
                       </td>
                       {showGloss && <td className="elw-gloss">{word.gloss}</td>}
                       {wordSkills.map(({ key, label }) => {

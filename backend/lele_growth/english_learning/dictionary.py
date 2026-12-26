@@ -38,23 +38,12 @@ def save_enabled():
 
 
 def list_display(data):
-    """Narrow list projection: headword phonetic and compact gloss. Never raises."""
+    """Narrow list projection: compact gloss. Never raises."""
     data = data if isinstance(data, dict) else {}
-    head = {p.get('locale'): p.get('ipa') or '' for p in (data.get('headwordPhones') or [])
-            if isinstance(p, dict) and (p.get('ipa') or '')}
-    joined = {}
-    for p in data.get('phones') or []:
-        if not isinstance(p, dict):
-            continue
-        locale, ipa = p.get('locale'), p.get('ipa') or ''
-        if locale in ('uk', 'us') and ipa:
-            joined[locale] = '; '.join(x for x in (joined.get(locale, ''), ipa) if x)
-    phonetic = next((c for c in (head.get('uk'), head.get('us'),
-                                 joined.get('uk'), joined.get('us')) if c), '')
     gloss = '；'.join(f"{m.get('pos') or ''} {m.get('zh') or ''}".strip()
                       for m in (data.get('commonMeanings') or [])
                       if isinstance(m, dict) and (m.get('zh') or '').strip())
-    return {'phonetic': f'/{phonetic}/' if phonetic else '', 'gloss': gloss}
+    return {'gloss': gloss}
 
 
 def _pause(seconds):
