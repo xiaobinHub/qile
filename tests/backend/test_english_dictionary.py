@@ -31,6 +31,11 @@ def sample(word, section='core'):
     if section == 'more':
         data['ee'] = {'word': {'return-phrase': {'l': {'i': word}},
                                'trs': [{'pos': 'n.', 'tr': [{'l': {'i': 'a place for learning'}}]}]}}
+        data['syno'] = {'word': word, 'synos': [{'syno': {'pos': 'n.', 'ws': [{'w': 'academy'}], 'tran': '近义示例'}}]}
+        data['individual'] = {'return-phrase': word,
+                              'idiomatic': [{'colloc': {'en': word + ' time', 'zh': '搭配示例'}}]}
+        data['special'] = {'entries': [{'entry': [{'major': '计算机', 'trs': [{'tr': {'nat': '专业释义示例'}}]}]}]}
+        data['web_trans'] = {'web-translation': [{'key': word, 'trans': [{'value': '网络释义示例'}]}]}
         return data
     if ' ' in word:
         data['ec'] = {'word': [{'return-phrase': {'l': {'i': word}}, 'trs': [{'tr': [{'l': {
@@ -197,6 +202,28 @@ class DictionaryParserTests(unittest.TestCase):
         raw = sample('school', 'more')
         raw['syno'] = {'word': 'stool', 'synos': [{'syno': {'ws': [{'w': 'other'}]}}]}
         self.assertEqual([v['title'] for v in youdao.parse(raw, 'school', 'more')['sections']], ['英英释义'])
+
+    def test_more_sections_put_word_links_before_glosses(self):
+        raw = sample('school', 'more')
+        raw['anto'] = {'word': 'school', 'antos': [{'anto': {'ws': [{'w': 'workplace'}], 'tran': '反义示例'}}]}
+        raw['rel_word'] = {'word': 'school', 'rels': [
+            {'rel': {'pos': 'n.', 'words': [{'word': 'schooling', 'tran': '学校教育'}]}}]}
+        raw['discriminate'] = {'return-phrase': 'school', 'data': [{'usages': [
+            {'headword': 'school', 'usage': '指教育机构。'}]}]}
+        self.assertEqual([v['title'] for v in youdao.parse(raw, 'school', 'more')['sections']],
+                         ['同近义词', '反义词', '同根词', '易混词辨析', '英英释义'])
+
+    def test_more_returns_no_sections_when_only_dropped_blocks_remain(self):
+        raw = sample('school', 'more')
+        del raw['ee'], raw['syno']
+        self.assertEqual(youdao.parse(raw, 'school', 'more'), {'sections': []})
+
+    def test_more_still_rejects_responses_whose_content_never_matches(self):
+        raw = sample('school', 'more')
+        raw['ee'] = {'word': {'return-phrase': {'l': {'i': 'stool'}}, 'trs': []}}
+        del raw['syno'], raw['individual']
+        with self.assertRaises(youdao.InvalidResponse):
+            youdao.parse(raw, 'school', 'more')
 
     def test_transport_form_retry_budget_and_backoff(self):
         requests = []
@@ -395,6 +422,21 @@ class DictionaryStorageTests(PluginDatabaseCase):
                 self.assertEqual(dictionary.detail(self.transact, body), original)
             self.assertEqual(stored()['payload']['formatVersion'], 3)
             self.assertEqual(self.fetch.call_count, 1)
+
+    def test_stale_more_cache_refetches_with_new_layout(self):
+        body = self.add()
+        dictionary.prefetch_one(self.service)
+        self.fetch.reset_mock()
+        stale = {'sections': [{'title': '专业释义', 'items': [{'label': '计算机', 'text': '专业释义示例'}]},
+                              {'title': '网络释义', 'items': [{'label': 'school', 'text': '网络释义示例'}]}]}
+        self.transact(lambda cur, scope: private_store.put(
+            cur, scope, dictionary.CACHE['more'], body['id'],
+            dict(version=body['version'], formatVersion=2, data=stale)))
+        fresh = dictionary.detail(self.transact, dict(body, section='more'))
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertEqual([v['title'] for v in fresh['sections']], ['同近义词', '英英释义'])
+        saved = self.transact(lambda cur, scope: private_store.get(cur, scope, dictionary.CACHE['more'], body['id']))
+        self.assertEqual(saved['payload']['formatVersion'], 3)
 
     def test_wordbook_exposes_gloss_from_cache(self):
         body = self.add()                      # school，导入后进预取队列

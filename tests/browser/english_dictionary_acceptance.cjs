@@ -121,6 +121,24 @@ async function run() {
       0,
     )
     assert.ok(await app.locator(".eld-more > details:first-child").isVisible())
+    const summaries = await app.locator(".eld-more > details > summary").allTextContents()
+    const at = (title) => summaries.findIndex((text) => text.startsWith(title))
+    assert.ok(
+      at("同近义词") >= 0 && at("同近义词") < at("英英释义"),
+      `word links should precede glosses: ${summaries.join(" | ")}`,
+    )
+    assert.equal(
+      summaries.filter((text) => text.startsWith("常用搭配")).length,
+      0,
+      `collocations should be gone: ${summaries.join(" | ")}`,
+    )
+    for (const title of ["专业释义", "网络释义"]) {
+      assert.equal(
+        summaries.filter((text) => text.startsWith(title)).length,
+        0,
+        `${title} should be gone: ${summaries.join(" | ")}`,
+      )
+    }
   }
   async function checkVoice(button, expected) {
     const count = await page.evaluate(

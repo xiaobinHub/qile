@@ -21,7 +21,7 @@ DICTIONARY_MINOR = 15
 QUEUE = 'english-dict-queue'
 CACHE = {'core': 'english-dict-core', 'more': 'english-dict-more'}
 # Bump only the section whose stored representation has changed, independently of plugin releases.
-CACHE_FORMAT = {CACHE['core']: 2, CACHE['more']: 1}
+CACHE_FORMAT = {CACHE['core']: 2, CACHE['more']: 3}
 _retry_upgrade: dict[tuple, float] = {}
 FENCES = ('child_id', 'plugin_id', 'generation', 'config_revision', 'release_epoch', 'release_id')
 LIMIT = 1024 * 1024

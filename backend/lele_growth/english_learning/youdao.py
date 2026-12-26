@@ -7,7 +7,7 @@ from .domain_items import source_key
 
 SECTIONS = {
     'core': ('simple', 'ec', 'expand_ec', 'blng_sents_part', 'phrs', 'typos', 'individual'),
-    'more': ('ee', 'syno', 'rel_word', 'etym', 'special', 'discriminate', 'web_trans', 'collins', 'individual'),
+    'more': ('ee', 'syno', 'rel_word', 'etym', 'discriminate', 'collins', 'individual'),
 }
 POS = re.compile(r'^(n|v|vt|vi|adj|adv|prep|conj|pron|num|art|aux|int|interj|det|abbr|modal|phr)\.\s*(.+)$', re.S)
 EMPHASIS = re.compile(r'</?(?:b|em|strong|i)>', re.I)
@@ -267,7 +267,7 @@ def core(d, query, echoed):
                 readings=reading_groups(query, phones, senses))
 
 
-def more(d, query, echoed):
+def more(d, query):
     sections = {}
 
     def add(title, label, text, note=''):
@@ -278,19 +278,6 @@ def more(d, query, echoed):
         return head(d.get(key), field) == query
 
     exact = any(head(w) == query for w in rows(d, 'simple', 'word'))
-    for w in rows(d, 'ee', 'word'):
-        if head(w) != query:
-            continue
-        for group in rows(w, 'trs'):
-            for tr in rows(group, 'tr'):
-                add('英英释义', group.get('pos'), clean(get(tr, 'l', 'i')),
-                    join(*(r.get('i') for r in rows(tr, 'exam', 'i', 'f', 'l'))))
-    for entry in rows(d, 'collins', 'collins_entries'):
-        if head(entry, 'headword') == query:
-            for group in rows(entry, 'entries', 'entry'):
-                for row in rows(group, 'tran_entry'):
-                    add('柯林斯英汉双解', get(row, 'pos_entry', 'pos_tips'), clean(row.get('tran')),
-                        '\n'.join(join(s.get('eng_sent'), s.get('chn_sent')) for s in rows(row, 'exam_sents', 'sent')))
     for key, title in [('syno', '同近义词'), ('anto', '反义词')]:
         if matches(key):
             for row in rows(d, key, key + 's'):
@@ -306,26 +293,28 @@ def more(d, query, echoed):
         for row in rows(d, 'discriminate', 'data'):
             for w in rows(row, 'usages'):
                 add('易混词辨析', w.get('headword'), clean(w.get('usage')))
+    for w in rows(d, 'ee', 'word'):
+        if head(w) != query:
+            continue
+        for group in rows(w, 'trs'):
+            for tr in rows(group, 'tr'):
+                add('英英释义', group.get('pos'), clean(get(tr, 'l', 'i')),
+                    join(*(r.get('i') for r in rows(tr, 'exam', 'i', 'f', 'l'))))
+    for entry in rows(d, 'collins', 'collins_entries'):
+        if head(entry, 'headword') == query:
+            for group in rows(entry, 'entries', 'entry'):
+                for row in rows(group, 'tran_entry'):
+                    add('柯林斯英汉双解', get(row, 'pos_entry', 'pos_tips'), clean(row.get('tran')),
+                        '\n'.join(join(s.get('eng_sent'), s.get('chn_sent')) for s in rows(row, 'exam_sents', 'sent')))
     if matches('etym'):
         for lang in ('zh', 'en'):
             for row in rows(d, 'etym', 'etyms', lang):
                 add('词源', row.get('source'), clean(row.get('value')))
     if matches('individual', 'return-phrase'):
-        for row in rows(d, 'individual', 'idiomatic'):
-            add('常用搭配', get(row, 'colloc', 'en'), clean(get(row, 'colloc', 'zh')))
         for row in rows(d, 'individual', 'pastExamSents'):
             add('真题例句', row.get('source'), join(row.get('en'), row.get('zh')))
-    if exact and echoed:
-        for row in rows(d, 'special', 'entries'):
-            for entry in rows(row, 'entry'):
-                for tr in rows(entry, 'trs'):
-                    add('专业释义', entry.get('major'), clean(get(tr, 'tr', 'nat')),
-                        join(get(tr, 'tr', 'engSent'), get(tr, 'tr', 'chnSent'), get(tr, 'tr', 'docTitle')))
-        for row in rows(d, 'web_trans', 'web-translation'):
-            key = clean(row.get('key'))
-            if key and (query == source_key(key) or query in source_key(key)):
-                add('网络释义', key, '；'.join(clean(tr.get('value')) for tr in rows(row, 'trans') if clean(tr.get('value'))))
-    if not sections and (not exact or any(d.get(k) for k in SECTIONS['more'])):
+    if not sections and (not exact or any(d.get(k) for k in SECTIONS['more'] if k != 'individual')
+                         or rows(d, 'individual', 'pastExamSents')):
         raise InvalidResponse()
     return {'sections': [{'title': title, 'items': items} for title, items in sections.items()]}
 
@@ -340,4 +329,4 @@ def parse(d, word, section):
     languages = [v for v in (d.get('le'), get(d, 'meta', 'le')) if v is not None]
     if any(source_key(clean(v)) != query for v in inputs) or any(clean(v).lower() != 'en' for v in languages):
         raise InvalidResponse()
-    return (core if section == 'core' else more)(d, query, bool(inputs))
+    return core(d, query, bool(inputs)) if section == 'core' else more(d, query)
