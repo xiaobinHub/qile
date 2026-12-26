@@ -170,6 +170,26 @@ def enqueue(cur, scope, item):
     private_store.put(cur, scope, QUEUE, item['id'], ticket, expires_at=datetime.now(timezone.utc))
 
 
+def enqueue_missing(cur, scope, items):
+    """Backfill one ticket per uncached word. Insert-only: an existing ticket or
+    an attempted-without-data marker keeps its row and is never overwritten.
+    Only a parent's visit arms the worker — a ticket any other actor creates
+    would be rejected at prefetch time and just churn."""
+    if (not save_enabled() or scope['plugin_id'] != PLUGIN or not scope.get('actorId')
+            or scope['manifest']['platformApi']['minMinor'] < DICTIONARY_MINOR):
+        return 0
+    if not _is_parent(cur, scope['child_id'], scope['actorId']):
+        return 0
+    created = 0
+    for item in items:
+        ticket = {k: scope[k] for k in FENCES}
+        ticket.update(actorId=scope['actorId'], version=item['version'])
+        if private_store.put_if_absent(cur, scope, QUEUE, item['id'], ticket,
+                                       expires_at=datetime.now(timezone.utc)):
+            created += 1
+    return created
+
+
 def _saved(cur, scope, collection, key, version):
     record = private_store.get(cur, scope, collection, key)
     if not record or record['payload'].get('version') != version:
@@ -304,11 +324,15 @@ def detail(transact, body):
 
 
 def require_parent(cur, child, actor):
+    require(_is_parent(cur, child, actor), 403, '没有此孩子的访问权限。', 'membership_revoked')
+
+
+def _is_parent(cur, child, actor):
     cur.execute("""SELECT 1 FROM lele.memberships m JOIN lele.users u ON u.id=m.user_id
         WHERE m.child_id=%s AND m.user_id=%s AND u.status='active' AND u.role='parent'
         AND NOT u.must_change_password
         FOR SHARE OF m,u""", (child, actor))
-    require(cur.fetchone() is not None, 403, '没有此孩子的访问权限。', 'membership_revoked')
+    return cur.fetchone() is not None
 
 
 def prefetch_one(service):
@@ -340,14 +364,31 @@ def prefetch_one(service):
             return callback(cur, scope)
         return service.transaction(work)
 
+    completed = False
     try:
         detail(transact, dict(id=identifier, version=ticket['version'], section='core'))
+        completed = True
     except ApiError as error:
         # Keep the ticket if the provider asked us to wait. Revoked contexts are discarded.
         if error.kind == 'dictionary_unavailable' and time.monotonic() < _resume_at:
             return
-    # If the process stops before acknowledgement the lease becomes claimable again.
-    # An intervening edit replaced this ticket and must not be acknowledged here.
-    service.transaction(lambda cur: cur.execute("""DELETE FROM lele.plugin_private_records
-        WHERE child_id=%s AND plugin_id=%s AND collection=%s AND record_id=%s AND expires_at=%s""",
-        (child, PLUGIN, QUEUE, identifier, lease)))
+
+    def ack(cur):
+        # If the process stops before acknowledgement the lease becomes claimable again.
+        # An intervening edit replaced this ticket and must not be acknowledged here.
+        if completed:
+            cur.execute("""SELECT 1 FROM lele.plugin_private_records
+                WHERE child_id=%s AND plugin_id=%s AND collection=%s AND record_id=%s""",
+                (child, PLUGIN, CACHE['core'], identifier))
+            if not cur.fetchone():
+                # Attempted with nothing savable. Typos and misses are never cached;
+                # the done marker keeps backfill from re-queueing them every visit.
+                cur.execute("""UPDATE lele.plugin_private_records
+                    SET expires_at=NULL, revision=revision+1, updated_at=now()
+                    WHERE child_id=%s AND plugin_id=%s AND collection=%s AND record_id=%s AND expires_at=%s""",
+                    (child, PLUGIN, QUEUE, identifier, lease))
+                return
+        cur.execute("""DELETE FROM lele.plugin_private_records
+            WHERE child_id=%s AND plugin_id=%s AND collection=%s AND record_id=%s AND expires_at=%s""",
+            (child, PLUGIN, QUEUE, identifier, lease))
+    service.transaction(ack)

@@ -232,7 +232,7 @@ class PackagedEnglishTests(PluginDatabaseCase):
                 while time.monotonic() < deadline:
                     cached = transact(lambda cur, scope: [private_store.get(
                         cur, scope, dictionary.CACHE['core'], word['id']) for word in words.values()])
-                    if sum(bool(record) for record in cached) == 2:
+                    if sum(bool(record) for record in cached) == 3:
                         break
                     time.sleep(.1)
             finally:
@@ -240,13 +240,15 @@ class PackagedEnglishTests(PluginDatabaseCase):
                 runtime.thread.join(3)
                 if runtime.dictionary_lookup:
                     runtime.dictionary_lookup.result(timeout=7)
-            self.assertCountEqual([call.args[0] for call in fetch.call_args_list], ['green apple', 'red pencil'])
-            self.assertIsNone(transact(lambda cur, scope: private_store.get(cur, scope, dictionary.CACHE['core'], bat)))
+            self.assertCountEqual([call.args[0] for call in fetch.call_args_list],
+                                  ['bat', 'green apple', 'red pencil'])
+            self.assertIsNotNone(transact(lambda cur, scope: private_store.get(
+                cur, scope, dictionary.CACHE['core'], bat)))
             saved = words['green apple']
             entry = request('wordbook-detail', dict(id=saved['id'], version=saved['version'], section='core'),
                             actor='member')
             self.assertEqual(entry['data']['state'], 'matched')
-            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(fetch.call_count, 3)
 
         if os.getenv('ENGLISH_LEARNING_BROWSER') == '1' or os.getenv('ENGLISH_DICTIONARY_BROWSER') == '1':
             live = os.getenv('ENGLISH_DICTIONARY_LIVE') == '1'

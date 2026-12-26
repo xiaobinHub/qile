@@ -435,3 +435,41 @@ class DictionaryStorageTests(PluginDatabaseCase):
         row, = domain.handle(self.transact, 'wordbook', {})['words']
         self.assertEqual(row['phonetic'], '/ˈklɑːsruːm; ˈklɑːsrʊm/')   # 从 phones 变体派生
         self.assertEqual(row['gloss'], 'n. 教室，课堂（教学环境）')
+
+    def test_wordbook_backfills_legacy_words_once(self):
+        # 旧版导入（与打包测试 legacy_import 同路径）：无预取票据、无缓存
+        domain.handle(self.transact, 'import', {'kind': 'word', 'entries': ['school'],
+                                               'operationId': str(uuid4())})
+        row, = domain.handle(self.transact, 'wordbook', {})['words']
+        self.assertEqual((row['phonetic'], row['gloss']), ('', ''))  # 未缓存留空
+        self.assertEqual(self.fetch.call_count, 0)                   # 列表只读，不查词
+        dictionary.prefetch_one(self.service)                       # 回填票据被预取消费
+        self.assertEqual(self.fetch.call_count, 1)
+        row, = domain.handle(self.transact, 'wordbook', {})['words']
+        self.assertEqual((row['phonetic'], row['gloss']),
+                         ('/skuːl/', 'n. 学校；学院，系；学业，上课'))
+
+    def test_attempted_without_data_ticket_blocks_re_enqueue(self):
+        domain.handle(self.transact, 'import', {'kind': 'word', 'entries': ['appple'],
+                                               'operationId': str(uuid4())})
+        word, = domain.handle(self.transact, 'wordbook', {})['words']
+        dictionary.prefetch_one(self.service)                        # 查无结果：不缓存，票据标记已尝试
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertIsNone(self.transact(lambda c, s: private_store.get(
+            c, s, dictionary.CACHE['core'], word['id'])))
+        domain.handle(self.transact, 'wordbook', {})                  # 再开列表
+        dictionary.prefetch_one(self.service)
+        self.assertEqual(self.fetch.call_count, 1)                    # 不再重查
+
+    def test_non_parent_read_enqueues_nothing(self):
+        domain.handle(self.transact, 'import', {'kind': 'word', 'entries': ['school'],
+                                               'operationId': str(uuid4())})
+        def admin_transact(fn):
+            return self.service.transaction(lambda cur: fn(cur, dict(
+                active_context(cur, self.plugin_id, self.a['id']), actorId='admin')))
+        rows = domain.handle(admin_transact, 'wordbook', {})['words']  # admin 的 require_parent 不通过
+        for row in rows:
+            self.assertIsNone(self.transact(lambda c, s: private_store.get(
+                c, s, dictionary.QUEUE, row['id'], include_expired=True)))  # 不产生回填票据
+        dictionary.prefetch_one(self.service)
+        self.assertEqual(self.fetch.call_count, 0)                    # 非家长查看不产生查词

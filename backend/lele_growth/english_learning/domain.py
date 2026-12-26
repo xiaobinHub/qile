@@ -161,7 +161,7 @@ def wordbook(cur, scope, body):
                    FROM jsonb_array_elements_text(batch.payload->'createdIds') WITH ORDINALITY AS entry(id)
                    WHERE entry.id=word.record_id
                ), 0),
-               dict.payload->'brief', dict.payload->'data'->'headwordPhones',
+               dict.record_id, dict.payload->'brief', dict.payload->'data'->'headwordPhones',
                dict.payload->'data'->'commonMeanings', dict.payload->'data'->'phones'
         FROM lele.plugin_private_records word
         LEFT JOIN lele.plugin_private_records batch
@@ -177,14 +177,18 @@ def wordbook(cur, scope, body):
           WORD_BOOK_PAGE_SIZE + 1))
     rows = cur.fetchall()
     words = []
+    missing = []
     for (key, source, mark, version, can_read, can_write, printed, imported_at, import_id, import_index,
-         brief, headword_phones, common, phones) in rows[:WORD_BOOK_PAGE_SIZE]:
+         cache_id, brief, headword_phones, common, phones) in rows[:WORD_BOOK_PAGE_SIZE]:
         phonetic, gloss = _row_display(brief, headword_phones, common, phones)
+        if cache_id is None:
+            missing.append({'id': key, 'version': version})
         words.append({'id': key, 'source': source, 'mark': mark if mark in WORD_MARKS else WORD_MARKS[0],
                       'version': version, **word_skills(mark, can_read, can_write), 'printed': printed or 0,
                       'phonetic': phonetic, 'gloss': gloss,
                       'importOrder': {'at': imported_at.astimezone(timezone.utc).isoformat(timespec='microseconds'),
                                       'batchId': import_id, 'index': import_index}})
+    dictionary.enqueue_missing(cur, scope, missing)
     return {'words': words, 'nextCursor': words[-1]['id'] if len(rows) > WORD_BOOK_PAGE_SIZE else None}
 
 

@@ -65,6 +65,22 @@ SET payload=EXCLUDED.payload,revision=lele.plugin_private_records.revision+1,exp
     return public(row_dict(cur))
 
 
+def put_if_absent(cur, current, collection, record_id, payload, *, expires_at=None):
+    """Insert only; an existing row — including a done marker — is left untouched."""
+    namespace(collection), namespace(record_id)
+    require(isinstance(payload, dict), 400, '私有记录内容必须为对象。', 'plugin_invalid_private_record')
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, OverflowError):
+        raise require(False, 400, '私有记录必须为有效 JSON。', 'plugin_invalid_private_record')
+    require(len(encoded.encode()) <= MAX_RECORD_BYTES, 400, '私有记录过大。', 'plugin_private_record_too_large')
+    cur.execute('''INSERT INTO lele.plugin_private_records(child_id,plugin_id,collection,record_id,payload,expires_at)
+VALUES(%s,%s,%s,%s,%s,%s)
+ON CONFLICT(child_id,plugin_id,collection,record_id) DO NOTHING''',
+                (current['child_id'], current['plugin_id'], collection, record_id, Jsonb(payload), expires_at))
+    return cur.rowcount == 1
+
+
 def delete(cur, current, collection, record_id, *, expected_revision):
     namespace(collection), namespace(record_id)
     cur.execute('SELECT revision FROM lele.plugin_private_records WHERE child_id=%s AND plugin_id=%s AND collection=%s AND record_id=%s FOR UPDATE',
