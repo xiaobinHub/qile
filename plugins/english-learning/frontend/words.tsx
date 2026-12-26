@@ -346,7 +346,7 @@ export function Words({
                         }
                       />
                     </th>
-                    <th scope="col">单词</th>
+                    <th scope="col" className="elw-word-column">单词</th>
                     <th scope="col" className="elw-phonetic">
                       音标
                     </th>
@@ -390,6 +390,14 @@ export function Words({
                         >
                           {word.source}
                         </button>
+                        <div className="elw-word-stack">
+                          {word.phonetic && (
+                            <span className="elw-stack-phonetic" lang="en">{word.phonetic}</span>
+                          )}
+                          {showGloss && word.gloss && (
+                            <span className="elw-stack-gloss">{word.gloss}</span>
+                          )}
+                        </div>
                       </td>
                       <td className="elw-phonetic" lang="en">
                         {word.phonetic}

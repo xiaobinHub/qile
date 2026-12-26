@@ -207,6 +207,17 @@ async function main() {
     const wordGap = readBox.x - spelling.x - spelling.width
     assert.ok(wordGap < originalViewport.width * 0.45, `Word-to-reading gap was ${wordGap}px`)
     assert.ok(readBox.x + readBox.width < writeBox.x)
+    const wordColumn = await app.getByRole("columnheader", { name: "单词", exact: true }).boundingBox()
+    const phoneticColumn = await app.getByRole("columnheader", { name: "音标", exact: true }).boundingBox()
+    const skillColumn = await app.getByRole("columnheader", { name: "会读", exact: true }).boundingBox()
+    assert.ok(
+      skillColumn.width < wordColumn.width,
+      `Skill column ${skillColumn.width}px should be narrower than word column ${wordColumn.width}px`,
+    )
+    assert.ok(
+      skillColumn.width < phoneticColumn.width,
+      `Skill column ${skillColumn.width}px should be narrower than phonetic column ${phoneticColumn.width}px`,
+    )
     const searchBox = await app.locator(".elw-search").boundingBox()
     const readFilter = input("按会读筛选")
     const writeFilter = input("按会写筛选")
@@ -293,6 +304,11 @@ async function main() {
     const mobileSearch = await app.locator(".elw-search").boundingBox()
     const mobileTable = await app.getByRole("table").boundingBox()
     assert.ok(Math.abs(mobileSearch.width - mobileTable.width) < 2)
+    const mobileFirstRow = await app.locator("tbody tr").first().boundingBox()
+    assert.ok(
+      mobileFirstRow.height < 130,
+      `Mobile word row height was ${mobileFirstRow.height}px`,
+    )
     await checkHeader("返回英语学习", "单词书")
     assert.ok((await button("返回英语学习").boundingBox()).width >= 44)
     await page.screenshot({ path: path.join(dir, "word-book-mobile.png") })
