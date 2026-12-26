@@ -117,7 +117,8 @@ class PackagedEnglishTests(PluginDatabaseCase):
         saved_word, = request('wordbook', actor='member')['data']['words']
         self.assertEqual(saved_word.pop('importOrder')['index'], 0)
         self.assertEqual(saved_word, {'id':bat, 'source':'bat', 'mark':'已学会', 'version':1,
-                                     'canRead':True, 'canWrite':True, 'printed':0})
+                                     'canRead':True, 'canWrite':True, 'printed':0,
+                                     'phonetic':'', 'gloss':''})
         existing_sentence, = request('sentences', actor='member')['data']['sentences']
         self.assertEqual((existing_sentence['id'], existing_sentence['source'], existing_sentence['mark']),
                          (dialogue, "What color is it? It's red.", '待练习'))

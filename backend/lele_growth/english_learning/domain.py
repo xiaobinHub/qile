@@ -137,6 +137,15 @@ def word_skills(mark, can_read, can_write):
             'canWrite': can_write if type(can_write) is bool else mastered}
 
 
+def _row_display(brief, headword_phones, common, phones):
+    # Cached rows carry the stamped projection; older rows derive it from stored data.
+    if isinstance(brief, dict):
+        return brief.get('phonetic') or '', brief.get('gloss') or ''
+    display = dictionary.list_display(
+        {'headwordPhones': headword_phones, 'commonMeanings': common, 'phones': phones})
+    return display['phonetic'], display['gloss']
+
+
 def wordbook(cur, scope, body):
     cursor = body.get('cursor', '')
     if cursor != '':
@@ -151,22 +160,31 @@ def wordbook(cur, scope, body):
                    SELECT entry.ordinality - 1
                    FROM jsonb_array_elements_text(batch.payload->'createdIds') WITH ORDINALITY AS entry(id)
                    WHERE entry.id=word.record_id
-               ), 0)
+               ), 0),
+               dict.payload->'brief', dict.payload->'data'->'headwordPhones',
+               dict.payload->'data'->'commonMeanings', dict.payload->'data'->'phones'
         FROM lele.plugin_private_records word
         LEFT JOIN lele.plugin_private_records batch
           ON batch.child_id=word.child_id AND batch.plugin_id=word.plugin_id
           AND batch.collection=%s AND batch.record_id=word.payload->>'batchId'
+        LEFT JOIN lele.plugin_private_records dict
+          ON dict.child_id=word.child_id AND dict.plugin_id=word.plugin_id
+          AND dict.collection=%s AND dict.record_id=word.record_id
         WHERE word.child_id=%s AND word.plugin_id=%s AND word.collection=%s
           AND word.payload->>'kind'='word' AND word.record_id>%s
         ORDER BY word.record_id LIMIT %s
-    """, (BATCH, scope['child_id'], scope['plugin_id'], ITEM, cursor, WORD_BOOK_PAGE_SIZE + 1))
+    """, (BATCH, dictionary.CACHE['core'], scope['child_id'], scope['plugin_id'], ITEM, cursor,
+          WORD_BOOK_PAGE_SIZE + 1))
     rows = cur.fetchall()
-    words = [{'id': key, 'source': source, 'mark': mark if mark in WORD_MARKS else WORD_MARKS[0],
-              'version': version, **word_skills(mark, can_read, can_write), 'printed': printed or 0,
-              'importOrder': {'at': imported_at.astimezone(timezone.utc).isoformat(timespec='microseconds'),
-                              'batchId': import_id, 'index': import_index}}
-             for key, source, mark, version, can_read, can_write, printed, imported_at, import_id, import_index
-             in rows[:WORD_BOOK_PAGE_SIZE]]
+    words = []
+    for (key, source, mark, version, can_read, can_write, printed, imported_at, import_id, import_index,
+         brief, headword_phones, common, phones) in rows[:WORD_BOOK_PAGE_SIZE]:
+        phonetic, gloss = _row_display(brief, headword_phones, common, phones)
+        words.append({'id': key, 'source': source, 'mark': mark if mark in WORD_MARKS else WORD_MARKS[0],
+                      'version': version, **word_skills(mark, can_read, can_write), 'printed': printed or 0,
+                      'phonetic': phonetic, 'gloss': gloss,
+                      'importOrder': {'at': imported_at.astimezone(timezone.utc).isoformat(timespec='microseconds'),
+                                      'batchId': import_id, 'index': import_index}})
     return {'words': words, 'nextCursor': words[-1]['id'] if len(rows) > WORD_BOOK_PAGE_SIZE else None}
 
 

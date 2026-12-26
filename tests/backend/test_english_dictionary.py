@@ -402,3 +402,36 @@ class DictionaryStorageTests(PluginDatabaseCase):
                 self.assertEqual(dictionary.detail(self.transact, body), original)
             self.assertEqual(stored()['payload']['formatVersion'], 3)
             self.assertEqual(self.fetch.call_count, 1)
+
+    def test_wordbook_exposes_phonetic_and_gloss_from_cache(self):
+        body = self.add()                      # school，导入后进预取队列
+        dictionary.prefetch_one(self.service)  # 写入缓存（fake_fetch）
+        row, = domain.handle(self.transact, 'wordbook', {})['words']
+        self.assertEqual(row['phonetic'], '/skuːl/')
+        self.assertEqual(row['gloss'], 'n. 学校；学院，系；学业，上课')
+
+    def test_chunked_entry_still_exposes_brief(self):
+        body = self.add()
+        large = deepcopy(fake_fetch('school', 'core', 0))
+        large['senses'][0]['zh'] = '词义' * 12000     # 触发分块存储
+        self.fetch.side_effect = lambda *a: large
+        dictionary.prefetch_one(self.service)
+        self.assertIsNotNone(self.transact(lambda c, s: private_store.get(
+            c, s, dictionary.CACHE['core'], body['id'] + ':0')))
+        self.fetch.side_effect = fake_fetch
+        row, = domain.handle(self.transact, 'wordbook', {})['words']
+        self.assertEqual(row['phonetic'], '/skuːl/')
+
+    def test_legacy_record_derives_display(self):
+        # 旧版导入（domain 'import'，与打包测试 legacy_import 同路径，不进预取队列）
+        domain.handle(self.transact, 'import', {'kind': 'word', 'entries': ['classroom'],
+                                               'operationId': str(uuid4())})
+        word, = domain.handle(self.transact, 'wordbook', {})['words']
+        old = fake_fetch('classroom', 'core', 0)
+        old.pop('headwordPhones')                    # 1.0.42 形态：无 brief、无 headwordPhones
+        self.transact(lambda c, s: private_store.put(
+            c, s, dictionary.CACHE['core'], word['id'],
+            {'version': word['version'], 'formatVersion': 2, 'data': old}))
+        row, = domain.handle(self.transact, 'wordbook', {})['words']
+        self.assertEqual(row['phonetic'], '/ˈklɑːsruːm; ˈklɑːsrʊm/')   # 从 phones 变体派生
+        self.assertEqual(row['gloss'], 'n. 教室，课堂（教学环境）')

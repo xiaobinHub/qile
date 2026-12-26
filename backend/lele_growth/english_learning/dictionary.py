@@ -226,7 +226,9 @@ def _compatible(section, fmt, data):
 
 
 def _save(cur, scope, collection, key, version, result):
-    payload = dict(version=version, formatVersion=CACHE_FORMAT[collection], data=result)
+    # The wordbook list reads only this narrow projection; never the full payload.
+    extra = {'brief': list_display(result)} if collection == CACHE['core'] else {}
+    payload = dict(version=version, formatVersion=CACHE_FORMAT[collection], data=result, **extra)
     if len(json.dumps(payload, ensure_ascii=False).encode()) > private_store.MAX_RECORD_BYTES:
         # Long entries can exceed one private record. Publish all parts in the same transaction.
         encoded = json.dumps(result, separators=(',', ':'))
@@ -234,7 +236,7 @@ def _save(cur, scope, collection, key, version, result):
         chunks = [encoded[i:i + size] for i in range(0, len(encoded), size)]
         for index, part in enumerate(chunks):
             private_store.put(cur, scope, collection, f'{key}:{index}', {'part': part})
-        payload = dict(version=version, formatVersion=CACHE_FORMAT[collection], parts=len(chunks))
+        payload = dict(version=version, formatVersion=CACHE_FORMAT[collection], parts=len(chunks), **extra)
     private_store.put(cur, scope, collection, key, payload)
 
 
