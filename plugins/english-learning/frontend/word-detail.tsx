@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowUpRight, ChevronRight, Pencil, Search } from "lucide-re
 import { useLookup, usePronunciation } from "./dictionary"
 import { EntryDialog } from "./entry-dialog"
 import { headwordPhones } from "./pronunciations"
-import { Examples, Forms, Meanings, Phones } from "./word-meanings"
+import { Examples, Forms, Meanings, Phones, Summary } from "./word-meanings"
 import type { Context, Word } from "./shared"
 import "./word-detail.css"
 
@@ -99,6 +99,7 @@ function Entry({ context, word, refresh }: EntryProps) {
           有道词典 <ArrowUpRight size={18} />
         </a>
         {!!headword.length && <Phones phones={headword} player={player} />}
+        {data && <Summary data={data} />}
       </header>
       {data && (
         <div className="eld-tabs" role="tablist" aria-label="词条内容">

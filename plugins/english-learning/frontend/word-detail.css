@@ -189,7 +189,8 @@
 .eld-heading a:hover {
   text-decoration: underline;
 }
-.eld-heading .eld-phones {
+.eld-heading .eld-phones,
+.eld-heading .eld-summary {
   width: 100%;
 }
 .eld-phones {
@@ -254,12 +255,11 @@
   outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
-.eld-summary:has(+ section),
 .eld-more details {
   border-bottom: 1px solid var(--eld-line);
 }
 .eld-summary {
-  padding-block: 15px;
+  padding-block: 2px 12px;
   line-height: 1.56;
 }
 .eld-summary-group p {
@@ -268,8 +268,8 @@
 }
 .eld-summary-group:has(> .eld-pos) {
   display: grid;
-  grid-template-columns: 42px minmax(0, 1fr);
-  gap: 4px;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 8px;
   align-items: baseline;
 }
 .eld-summary-group + .eld-summary-group {
@@ -535,9 +535,6 @@ button:is(.eld-phone, .eld-play):is(:hover, [aria-pressed="true"]) svg {
   .eld-tabs {
     gap: 12px;
     justify-content: space-between;
-  }
-  .eld-summary-group:has(> .eld-pos) {
-    grid-template-columns: 35px minmax(0, 1fr);
   }
   .eld-forms dl div {
     grid-template-columns: minmax(0, 43%) minmax(0, 1fr);

@@ -238,6 +238,21 @@ function ReadingPhones({
   )
 }
 
+export function Summary({ data }: { data: Definition }) {
+  const { common } = groupMeanings(data)
+  if (!common.length) return null
+  return (
+    <div className="eld-summary">
+      {common.map(({ pos, zh }) => (
+        <div className="eld-summary-group" key={pos}>
+          {pos && <span className="eld-pos">{pos}</span>}
+          <p>{zh}</p>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 export function Meanings({ data, source, player }: ContentProps) {
   const { common, remaining, illustrated } = groupMeanings(data)
   if (!common.length && !remaining.size && !illustrated.length) {
@@ -245,16 +260,6 @@ export function Meanings({ data, source, player }: ContentProps) {
   }
   return (
     <>
-      {!!common.length && (
-        <div className="eld-summary">
-          {common.map(({ pos, zh }) => (
-            <div className="eld-summary-group" key={pos}>
-              {pos && <span className="eld-pos">{pos}</span>}
-              <p>{zh}</p>
-            </div>
-          ))}
-        </div>
-      )}
       {!!illustrated.length && (
         <section className="eld-meanings">
           <h2>释义与例句</h2>
