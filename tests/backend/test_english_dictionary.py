@@ -246,6 +246,23 @@ class DictionaryParserTests(unittest.TestCase):
             other.result()
             self.assertEqual(fetch.call_count, 2)
 
+    def test_list_display_phonetic_and_compact_gloss(self):
+        school = fake_fetch('school', 'core', 0)
+        self.assertEqual(dictionary.list_display(school),
+                         {'phonetic': '/skuːl/', 'gloss': 'n. 学校；学院，系；学业，上课'})
+        classroom = fake_fetch('classroom', 'core', 0)
+        self.assertEqual(dictionary.list_display(classroom)['phonetic'],
+                         '/ˈklɑːsruːm; ˈklɑːsrʊm/')
+        # 无词头音标时按读音合并派生；两样都没有则留空
+        legacy = {**classroom, 'headwordPhones': []}
+        self.assertEqual(dictionary.list_display(legacy)['phonetic'],
+                         '/ˈklɑːsruːm; ˈklɑːsrʊm/')
+        self.assertEqual(dictionary.list_display({}), {'phonetic': '', 'gloss': ''})
+        # 词性为空时只留中文；多词性用全角分号连接
+        self.assertEqual(dictionary.list_display(
+            {'commonMeanings': [{'pos': '', 'zh': '查阅，查找'}, {'pos': 'v.', 'zh': '喝，饮'}]})['gloss'],
+            '查阅，查找；v. 喝，饮')
+
 
 class DictionaryStorageTests(PluginDatabaseCase):
     def register(self):
