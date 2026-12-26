@@ -22,12 +22,13 @@ from httpx import HTTPStatusError
 
 from deploy.plugin_runtime import create_app as runtime_app
 from lele_growth.accounts_app import create_app as parent_app
-from lele_growth.english_learning import domain
+from lele_growth.english_learning import dictionary, domain
 from lele_growth.plugins import private_store
 from lele_growth.plugins.catalog import register_release
 from lele_growth.plugins.deployment import inspect_package, prepare_release
 from lele_growth.plugins.policy import active_context
 from lele_growth.plugins.supervisor import socket_root
+from tests.backend.test_english_dictionary import fake_fetch
 from tests.backend.test_plugin_lifecycle import PluginDatabaseCase
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -216,3 +217,58 @@ class PackagedEnglishTests(PluginDatabaseCase):
         self.assertEqual(saved['payload']['tasks'], [])
         self.assertEqual(runtime.scheduler.schedule_due(), 0)
         self.assertFalse(runtime.scheduler.run_one(self.plugin_id))
+        lookup = {'id': bat, 'version': 1, 'section': 'core'}
+        with self.assertRaises(HTTPStatusError):
+            request('wordbook-detail', lookup, actor='outsider')
+        self.assertFalse(request('wordbook-detail', {**lookup, 'source': 'other'})['ok'])
+        self.assertFalse(request('wordbook-detail', {**lookup, 'id': dialogue})['ok'])
+
+        # The real scheduler only sees committed new/changed words. Never use the network here.
+        with patch.object(dictionary, '_fetch', side_effect=fake_fetch) as fetch:
+            runtime.start()
+            try:
+                deadline = time.monotonic() + 9
+                while time.monotonic() < deadline:
+                    cached = transact(lambda cur, scope: [private_store.get(
+                        cur, scope, dictionary.CACHE['core'], word['id']) for word in words.values()])
+                    if sum(bool(record) for record in cached) == 2:
+                        break
+                    time.sleep(.1)
+            finally:
+                runtime.stopped.set()
+                runtime.thread.join(3)
+                if runtime.dictionary_lookup:
+                    runtime.dictionary_lookup.result(timeout=7)
+            self.assertCountEqual([call.args[0] for call in fetch.call_args_list], ['green apple', 'red pencil'])
+            self.assertIsNone(transact(lambda cur, scope: private_store.get(cur, scope, dictionary.CACHE['core'], bat)))
+            saved = words['green apple']
+            entry = request('wordbook-detail', dict(id=saved['id'], version=saved['version'], section='core'),
+                            actor='member')
+            self.assertEqual(entry['data']['state'], 'matched')
+            self.assertEqual(fetch.call_count, 2)
+
+        if os.getenv('ENGLISH_LEARNING_BROWSER') == '1' or os.getenv('ENGLISH_DICTIONARY_BROWSER') == '1':
+            live = os.getenv('ENGLISH_DICTIONARY_LIVE') == '1'
+            if not live:
+                self.enterContext(patch.object(dictionary, '_fetch', side_effect=fake_fetch))
+            self.enterContext(patch.object(domain, 'WORD_BOOK_PAGE_SIZE', 250))
+            samples = ['record', 'school', 'classroom', 'bass', 'read', 'wind', 'lead', 'close', 'bank',
+                       'tomato', 'yellow', 'orange', 'man', 'look up', 'play basketball', 'appple']
+            request('wordbook-import', {'operationId': str(uuid4()), 'entries': samples})
+            if not live:
+                # Exercise a persisted 1.0.42 entry without explicit headword fields.
+                classroom = next(w for w in request('wordbook')['data']['words'] if w['source'] == 'classroom')
+                old = fake_fetch('classroom', 'core', 0)
+                old.pop('headwordPhones')
+                transact(lambda cur, scope: dictionary._save(cur, scope, dictionary.CACHE['core'],
+                                                             classroom['id'], classroom['version'], old))
+            parent = parent_app(self.path)
+            with socket.socket() as port_probe:
+                port_probe.bind(('127.0.0.1', 0))
+                port = port_probe.getsockname()[1]
+            browser_origin = f'http://127.0.0.1:{port}'
+            parent.state.service.config['parent_origin'] = browser_origin
+            with serve(parent, host='127.0.0.1', port=port):
+                subprocess.run(['node', 'tests/browser/english_dictionary_acceptance.cjs'], cwd=ROOT,
+                    input=json.dumps({'origin': browser_origin, 'child': child, 'cookie': self.sessions['owner'][0],
+                                      'live': live}), text=True, check=True, timeout=100)

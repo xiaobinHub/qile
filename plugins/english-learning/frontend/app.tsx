@@ -3,11 +3,19 @@ import { ArrowRight } from "lucide-react"
 import { Button } from "@shared/components/ui/button"
 import sentenceArtwork from "./artwork/sentences.webp?inline"
 import wordArtwork from "./artwork/wordbook.webp?inline"
-import { useWordPrintRecords, useWordSkills, Words } from "./words"
+import { useWordPrintRecords, Words, type WordSkill } from "./words"
+import { useEntryField } from "./entry-field"
 import { ImportDialog } from "./import-dialog"
 import { PageHeading } from "./page-heading"
 import { SentenceBook, useSentencePractice } from "./sentences"
-import { message, readSentences, readWordBook, type Context } from "./shared"
+import {
+  message,
+  readSentences,
+  readWordBook,
+  type Context,
+  type Sentence,
+  type Word,
+} from "./shared"
 
 type Page = "home" | "words" | "sentences"
 type EntryUpdate<T> = (entry: T) => T
@@ -36,8 +44,7 @@ function useEntries<T extends { id: string }>(
     }
   }, [context, read])
 
-  const patchEntry = useCallback((id: string, patch: Partial<T> | EntryUpdate<T>) => {
-    const update = typeof patch === "function" ? patch : (entry: T) => ({ ...entry, ...patch })
+  const patchEntry = useCallback((id: string, update: EntryUpdate<T>) => {
     // Keep saves that finish while an earlier list read is still in progress.
     const patches = request.current
     const previous = patches?.get(id)
@@ -65,7 +72,7 @@ function useEntries<T extends { id: string }>(
 }
 
 const sections = [
-  { id: "words", label: "单词书", description: "录入、标记和生成字帖", artwork: wordArtwork },
+  { id: "words", label: "单词书", description: "查释义、听发音和生成字帖", artwork: wordArtwork },
   {
     id: "sentences",
     label: "句子练习",
@@ -78,9 +85,18 @@ export function App({ context }: { context: Context }) {
   const [page, setPage] = useState<Page>("home")
   const [importing, setImporting] = useState(false)
   const wordBook = useEntries(context, readWordBook, page === "words")
-  const wordSkills = useWordSkills(context, wordBook.patchEntry)
+  const wordSkills = useEntryField<Word, WordSkill>(
+    context,
+    "wordbook-mastery",
+    wordBook.patchEntry,
+  )
   const wordPrintRecords = useWordPrintRecords(context, wordBook.refresh)
   const sentenceBook = useEntries(context, readSentences, page === "sentences")
+  const sentenceMarks = useEntryField<Sentence, "mark">(
+    context,
+    "sentence-mark",
+    sentenceBook.patchEntry,
+  )
   const sentencePractice = useSentencePractice(context, sentenceBook.patchEntry)
   const current = page === "words" ? wordBook : sentenceBook
   const viewport = useRef<HTMLDivElement>(null)
@@ -189,6 +205,7 @@ export function App({ context }: { context: Context }) {
             <SentenceBook
               context={context}
               sentences={sentenceBook.entries}
+              marks={sentenceMarks}
               practice={sentencePractice}
               refresh={sentenceBook.refresh}
               home={home}

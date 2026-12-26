@@ -1,26 +1,34 @@
-import { lazy, memo, Suspense, useCallback, useRef, useState } from "react"
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { Plus, Printer, Search } from "lucide-react"
 import { Switch } from "@shared/components/ui/switch"
 import { EntryDialog } from "./entry-dialog"
+import type { useEntryField } from "./entry-field"
 import { EntryMenu, type EntryChange } from "./entry-menu"
 import { useListPosition, type WorkspaceViewport } from "./list-position"
 import { ListEmptyState } from "./list-empty-state"
 import { PageHeading } from "./page-heading"
-import { invoke, message, operationId, wordKey, type Context, type Word } from "./shared"
+import { invoke, operationId, wordKey, type Context, type Word } from "./shared"
 import { defaultSheet } from "./word-sheet-options"
 import "./words.css"
 
 const WordPrint = lazy(() => import("./word-print"))
+const WordDetail = lazy(() => import("./word-detail"))
 
 const wordSkills = [
   { key: "canRead", label: "会读" },
   { key: "canWrite", label: "会写" },
 ] as const
-type WordSkill = (typeof wordSkills)[number]["key"]
-
-function skillKey(id: string, skill: WordSkill) {
-  return `${id}:${skill}`
-}
+export type WordSkill = (typeof wordSkills)[number]["key"]
+type WordSkills = ReturnType<typeof useEntryField<Word, WordSkill>>
 
 export function useWordPrintRecords(context: Context, refresh: () => Promise<void>) {
   const queue = useRef<{ ids: string[]; operationId: string }[]>([])
@@ -57,36 +65,6 @@ export function useWordPrintRecords(context: Context, refresh: () => Promise<voi
   return { record, error, retry: flush }
 }
 
-export function useWordSkills(
-  context: Context,
-  patchWord: (id: string, patch: Partial<Pick<Word, WordSkill>>) => void,
-) {
-  const requests = useRef(new Map<string, boolean>())
-  const [pending, setPending] = useState<ReadonlyMap<string, boolean>>(() => new Map())
-
-  const save = useCallback(
-    async (id: string, skill: WordSkill, value: boolean) => {
-      const key = skillKey(id, skill)
-      const active = requests.current
-      if (active.has(key)) return
-      active.set(key, value)
-      setPending(new Map(active))
-      try {
-        await invoke(context, "wordbook-mastery", { id, [skill]: value })
-        if (!context.signal.aborted) patchWord(id, { [skill]: value })
-      } catch (error) {
-        if (!context.signal.aborted) context.notify(message(error))
-      } finally {
-        active.delete(key)
-        if (!context.signal.aborted) setPending(new Map(active))
-      }
-    },
-    [context, patchWord],
-  )
-
-  return { pending, save }
-}
-
 const WordSkillSwitch = memo(function WordSkillSwitch({
   id,
   skill,
@@ -100,7 +78,7 @@ const WordSkillSwitch = memo(function WordSkillSwitch({
   label: string
   checked: boolean
   pending: boolean
-  save: ReturnType<typeof useWordSkills>["save"]
+  save: WordSkills["save"]
 }) {
   return (
     <Switch
@@ -125,7 +103,7 @@ export function Words({
 }: {
   context: Context
   words: Word[]
-  skills: ReturnType<typeof useWordSkills>
+  skills: WordSkills
   recordPrint: (ids: string[]) => void
   refresh: () => Promise<void>
   viewport: WorkspaceViewport
@@ -138,16 +116,55 @@ export function Words({
   const [sheet, setSheet] = useState<string[]>()
   const [sheetOptions, setSheetOptions] = useState(defaultSheet)
   const [operation, setOperation] = useState<EntryChange>()
+  const [detailId, setDetailId] = useState<string>()
+  const detail = detailId ? words.find((word) => word.id === detailId) : undefined
+  const returnId = useRef("")
   const listViewport = useRef<HTMLDivElement>(null)
-  const { captureListPosition, headingRef } = useListPosition(viewport, !!sheet, listViewport)
-  const query = search.trim().toLowerCase()
-  const visible = words.filter(
-    (word) =>
-      word.source.toLowerCase().includes(query) &&
-      wordSkills.every(
-        ({ key }) => !skillFilters[key] || word[key] === (skillFilters[key] === "yes"),
-      ),
+  const { captureListPosition, headingRef } = useListPosition(
+    viewport,
+    !!sheet || !!detail,
+    listViewport,
   )
+  useLayoutEffect(() => {
+    if (detail || !returnId.current) return
+    const target = listViewport.current?.querySelector<HTMLButtonElement>(
+      `[data-entry="${CSS.escape(returnId.current)}"]`,
+    )
+    target?.focus({ preventScroll: true })
+    returnId.current = ""
+  }, [detail])
+  const query = search.trim().toLowerCase()
+  const visible = useMemo(
+    () =>
+      words.filter(
+        (word) =>
+          word.source.toLowerCase().includes(query) &&
+          wordSkills.every(
+            ({ key }) => !skillFilters[key] || word[key] === (skillFilters[key] === "yes"),
+          ),
+      ),
+    [words, query, skillFilters],
+  )
+  if (detail) {
+    return (
+      <Suspense
+        fallback={
+          <p className="elw-empty" role="status">
+            正在打开词条…
+          </p>
+        }
+      >
+        <WordDetail
+          context={context}
+          word={detail}
+          words={visible}
+          refresh={refresh}
+          choose={setDetailId}
+          back={() => setDetailId(undefined)}
+        />
+      </Suspense>
+    )
+  }
   const checked = visible.filter((word) => selected.has(word.id)).length
   const chosen = words.filter((word) => selected.has(word.id))
 
@@ -316,12 +333,23 @@ export function Words({
                         />
                       </td>
                       <td>
-                        <span className="elw-spelling" lang="en">
+                        <button
+                          type="button"
+                          className="elw-spelling"
+                          lang="en"
+                          data-entry={word.id}
+                          title="查看有道词典释义与发音"
+                          onClick={() => {
+                            captureListPosition()
+                            returnId.current = word.id
+                            setDetailId(word.id)
+                          }}
+                        >
                           {word.source}
-                        </span>
+                        </button>
                       </td>
                       {wordSkills.map(({ key, label }) => {
-                        const pending = skills.pending.get(skillKey(word.id, key))
+                        const pending = skills.pendingValue(word.id, key)
                         return (
                           <td key={key}>
                             <WordSkillSwitch
@@ -352,7 +380,9 @@ export function Words({
                 <ListEmptyState
                   title={words.length ? "没有符合条件的单词。" : "还没有单词"}
                   description={
-                    words.length ? "可调整搜索词或筛选条件。" : "可点击「批量录入」一次添加多个单词。"
+                    words.length
+                      ? "可调整搜索词或筛选条件。"
+                      : "可点击「批量录入」一次添加多个单词。"
                   }
                 />
               )}

@@ -767,8 +767,35 @@ async function main() {
     await dialogue.waitFor()
 
     await sentenceSearch.fill("")
-    await markChoice(singleCard, "需加强").check()
+    const markRoute = "**/english-learning/runtime/sentence-mark"
+    const beforeMarks = routes.length
+    const markFailure = "测试：句子标记暂时无法保存"
+    let releaseMark
+    const delayedMark = new Promise((resolve) => {
+      releaseMark = resolve
+    })
+    // Keep interception active until both requests finish, including the delayed one.
+    await page.route(markRoute, async (route) => {
+      if (route.request().postDataJSON().mark === "已学会") {
+        return route.fulfill({ status: 400, json: { error: markFailure } })
+      }
+      await delayedMark
+      await route.continue()
+    })
+    try {
+      await markChoice(singleCard, "需加强").check()
+      assert.equal(await markOf(singleCard).getAttribute("aria-disabled"), "true")
+      assert.equal(await markOf(dialogue).getAttribute("aria-disabled"), "false")
+      await markChoice(dialogue, "已学会").click()
+      await page.getByText(markFailure, { exact: true }).waitFor()
+      assert.ok(await markChoice(dialogue, "待练习").isChecked())
+      assert.ok(await markChoice(singleCard, "需加强").isChecked())
+      assert.equal(await markOf(singleCard).getAttribute("aria-disabled"), "true")
+    } finally {
+      releaseMark()
+    }
     await singleCard.waitFor({ state: "hidden" })
+    await page.unroute(markRoute)
     assert.equal(await sentenceCards.count(), 1)
     assert.ok(await filterChoice("待练习").isChecked())
     await filterChoice("需加强").check()
@@ -780,6 +807,7 @@ async function main() {
     await markChoice(singleCard, "需加强").press("ArrowRight")
     await singleCard.locator('.eng-sentence-marks[aria-disabled="false"]').waitFor()
     assert.ok(await markChoice(singleCard, "已学会").isChecked())
+    assert.deepEqual(routes.slice(beforeMarks), Array(3).fill("sentence-mark"))
     assert.deepEqual(await markStyle(singleCard, "已学会"), practiceMarkStyle)
     assert.ok(
       await markChoice(singleCard, "已学会").evaluate((node) => node === document.activeElement),

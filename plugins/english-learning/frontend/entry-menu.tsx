@@ -1,4 +1,4 @@
-import { useRef } from "react"
+import { memo, useRef } from "react"
 import { Ellipsis, Pencil, Trash2 } from "lucide-react"
 import {
   DropdownMenu,
@@ -14,7 +14,7 @@ export type EntryChange = {
   anchor: HTMLButtonElement | null
 }
 
-export function EntryMenu({
+export const EntryMenu = memo(function EntryMenu({
   context,
   entry,
   label,
@@ -57,4 +57,4 @@ export function EntryMenu({
       </DropdownMenuContent>
     </DropdownMenu>
   )
-}
+})

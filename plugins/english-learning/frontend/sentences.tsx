@@ -1,6 +1,7 @@
 import { Fragment, memo, useCallback, useId, useMemo, useRef, useState } from "react"
 import { Check, Plus, Search } from "lucide-react"
 import { EntryDialog } from "./entry-dialog"
+import type { useEntryField } from "./entry-field"
 import { EntryMenu, type EntryChange } from "./entry-menu"
 import { ListEmptyState } from "./list-empty-state"
 import { PageHeading } from "./page-heading"
@@ -32,6 +33,8 @@ const practiceTime = new Intl.DateTimeFormat("zh-CN", {
 })
 
 type PracticeRequest = { operationId: string; saving: boolean }
+type SentenceMarks = ReturnType<typeof useEntryField<Sentence, "mark">>
+type SentencePractice = ReturnType<typeof useSentencePractice>
 
 export function useSentencePractice(
   context: Context,
@@ -126,12 +129,13 @@ const SentenceReading = memo(function SentenceReading({ sentence }: { sentence: 
 
 function SentencePracticeControl({
   sentence,
-  practice,
+  request,
+  record,
 }: {
   sentence: Sentence
-  practice: ReturnType<typeof useSentencePractice>
+  request?: PracticeRequest
+  record: SentencePractice["record"]
 }) {
-  const request = practice.pending.get(sentence.id)
   const saving = request?.saving ?? false
   const date = sentence.lastPracticedAt ? new Date(sentence.lastPracticedAt) : null
   return (
@@ -140,7 +144,7 @@ function SentencePracticeControl({
         type="button"
         className="eng-sentence-practice-button"
         aria-disabled={saving}
-        onClick={() => void practice.record(sentence.id)}
+        onClick={() => void record(sentence.id)}
       >
         <Check size={15} aria-hidden="true" />
         {saving ? "记录中" : request ? "重试记录" : "已练习"}{" "}
@@ -198,16 +202,80 @@ function MarkChoices<Value extends SentenceMark | "">({
   )
 }
 
+const SentenceCard = memo(function SentenceCard({
+  context,
+  item,
+  selected,
+  selectForPrint,
+  pendingMark,
+  saveMark,
+  practiceRequest,
+  recordPractice,
+  onChoose,
+}: {
+  context: Context
+  item: Sentence
+  selected: boolean
+  selectForPrint: (id: string, checked: boolean) => void
+  pendingMark?: SentenceMark
+  saveMark: SentenceMarks["save"]
+  practiceRequest?: PracticeRequest
+  recordPractice: SentencePractice["record"]
+  onChoose: (change: EntryChange) => void
+}) {
+  return (
+    <li className="eng-sentence-tile" data-selected={selected}>
+      <label className="eng-sentence-select" title="选入打印">
+        <input
+          type="checkbox"
+          aria-label={`选中打印 ${item.source.trim().replace(/\s+/g, " ").slice(0, 80)}`}
+          checked={selected}
+          onChange={(event) => selectForPrint(item.id, event.target.checked)}
+        />
+        <Check size={13} strokeWidth={2.5} aria-hidden="true" />
+      </label>
+      <SentenceReading sentence={item} />
+      <div className="eng-sentence-tile-footer">
+        <MarkChoices
+          choices={markChoices}
+          selected={pendingMark ?? item.mark}
+          saving={pendingMark !== undefined}
+          change={(mark) => void saveMark(item.id, "mark", mark)}
+        />
+        <div className="eng-sentence-footer-actions">
+          <SentencePracticeControl
+            sentence={item}
+            request={practiceRequest}
+            record={recordPractice}
+          />
+          <EntryMenu
+            context={context}
+            entry={item}
+            label={`操作 ${item.source
+              .trimStart()
+              .split(/\r\n?|\n/, 1)[0]
+              .slice(0, 80)
+              .trimEnd()}`}
+            onChoose={onChoose}
+          />
+        </div>
+      </div>
+    </li>
+  )
+})
+
 export function SentenceBook({
   context,
   sentences,
+  marks,
   practice,
   refresh,
   home,
 }: {
   context: Context
   sentences: Sentence[]
-  practice: ReturnType<typeof useSentencePractice>
+  marks: SentenceMarks
+  practice: SentencePractice
   refresh: () => Promise<void>
   home: () => void
 }) {
@@ -215,17 +283,19 @@ export function SentenceBook({
   const [filter, setFilter] = useState<SentenceMark | "">("")
   const [selected, setSelected] = useState(() => new Set<string>())
   const [operation, setOperation] = useState<EntryChange | "import">()
-  const [pendingMark, setPendingMark] = useState<{ id: string; mark: SentenceMark }>()
-  const pending = useRef(false)
   const query = normalizeForSearch(search)
-  const visible = sentences.filter((item) => {
-    if (filter && item.mark !== filter) return false
-    return (
-      !query ||
-      normalizeForSearch(item.source).includes(query) ||
-      normalizeForSearch(translationOf(item)).includes(query)
-    )
-  })
+  const visible = useMemo(
+    () =>
+      sentences.filter((item) => {
+        if (filter && item.mark !== filter) return false
+        return (
+          !query ||
+          normalizeForSearch(item.source).includes(query) ||
+          normalizeForSearch(translationOf(item)).includes(query)
+        )
+      }),
+    [sentences, filter, query],
+  )
   const chosen = useMemo(
     () => sentences.filter((item) => selected.has(item.id)),
     [sentences, selected],
@@ -241,29 +311,15 @@ export function SentenceBook({
   )
   const printKey = chosen.map(({ id, version }) => `${id}:${version}`).join(",")
 
-  function selectForPrint(id: string, checked: boolean) {
+  const selectForPrint = useCallback((id: string, checked: boolean) => {
     setSelected((previous) => {
       const next = new Set(previous)
       if (checked) next.add(id)
       else next.delete(id)
       return next
     })
-  }
+  }, [])
 
-  async function changeMark(id: string, mark: SentenceMark) {
-    if (pending.current) return
-    pending.current = true
-    setPendingMark({ id, mark })
-    try {
-      await invoke(context, "sentence-mark", { id, mark })
-      await refresh()
-    } catch (error) {
-      if (!context.signal.aborted) context.notify(message(error))
-    } finally {
-      pending.current = false
-      if (!context.signal.aborted) setPendingMark(undefined)
-    }
-  }
   return (
     <section className="english-learning elw">
       <PageHeading
@@ -322,39 +378,18 @@ export function SentenceBook({
         )}
         <ul className="eng-sentence-grid">
           {visible.map((item) => (
-            <li key={item.id} className="eng-sentence-tile" data-selected={selected.has(item.id)}>
-              <label className="eng-sentence-select" title="选入打印">
-                <input
-                  type="checkbox"
-                  aria-label={`选中打印 ${item.source.trim().replace(/\s+/g, " ").slice(0, 80)}`}
-                  checked={selected.has(item.id)}
-                  onChange={(event) => selectForPrint(item.id, event.target.checked)}
-                />
-                <Check size={13} strokeWidth={2.5} aria-hidden="true" />
-              </label>
-              <SentenceReading sentence={item} />
-              <div className="eng-sentence-tile-footer">
-                <MarkChoices
-                  choices={markChoices}
-                  selected={pendingMark?.id === item.id ? pendingMark.mark : item.mark}
-                  saving={pendingMark !== undefined}
-                  change={(mark) => void changeMark(item.id, mark)}
-                />
-                <div className="eng-sentence-footer-actions">
-                  <SentencePracticeControl sentence={item} practice={practice} />
-                  <EntryMenu
-                    context={context}
-                    entry={item}
-                    label={`操作 ${item.source
-                      .trimStart()
-                      .split(/\r\n?|\n/, 1)[0]
-                      .slice(0, 80)
-                      .trimEnd()}`}
-                    onChoose={setOperation}
-                  />
-                </div>
-              </div>
-            </li>
+            <SentenceCard
+              key={item.id}
+              context={context}
+              item={item}
+              selected={selected.has(item.id)}
+              selectForPrint={selectForPrint}
+              pendingMark={marks.pendingValue(item.id, "mark")}
+              saveMark={marks.save}
+              practiceRequest={practice.pending.get(item.id)}
+              recordPractice={practice.record}
+              onChoose={setOperation}
+            />
           ))}
         </ul>
         {!visible.length && (

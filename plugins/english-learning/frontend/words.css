@@ -257,9 +257,24 @@
 .english-learning.elw .elw-table button.eng-entry-menu:is(:hover, [data-state="open"]) {
   background: color-mix(in srgb, currentColor 9%, transparent);
 }
-.english-learning .elw-spelling {
+.english-learning.elw button.elw-spelling {
+  max-width: 100%;
+  min-height: 2.125rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 0.23em;
+  text-decoration-color: var(--input);
+  text-decoration-thickness: 1px;
   font-size: 1.09rem;
   font-weight: 650;
+}
+.english-learning.elw button.elw-spelling:hover {
+  background: transparent;
+  text-decoration-color: var(--brand-ink);
 }
 .english-learning .elw-table .elw-skill-column {
   width: 24%;

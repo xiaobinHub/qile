@@ -135,7 +135,7 @@ class PluginBridge:
         return self.service.transaction(work)
 
     def _english(self, context, action, payload):
-        from lele_growth.english_learning import domain, generation
+        from lele_growth.english_learning import dictionary, domain, generation
 
         actor = context.get('actorId')
         job_id = context.get('jobId')
@@ -173,11 +173,7 @@ class PluginBridge:
                          current['generation'], current['configRevision'], current['releaseEpoch'], current['releaseId']))
                     require(cur.fetchone() is not None, 409, '生成任务已失效。', 'plugin_job_revoked')
                 else:
-                    cur.execute("""SELECT 1 FROM lele.memberships m JOIN lele.users u ON u.id=m.user_id
-                        WHERE m.child_id=%s AND m.user_id=%s AND u.status='active' AND u.role='parent'
-                        AND NOT u.must_change_password
-                        FOR SHARE OF m,u""", (current['child_id'], actor))
-                    require(cur.fetchone() is not None, 403, '没有此孩子的访问权限。', 'membership_revoked')
+                    dictionary.require_parent(cur, current['child_id'], actor)
                 current['canConfigure'] = actor == current['owner_id']
                 current['actorId'] = actor
                 require(not settings or current['canConfigure'], 403, '仅负责人可以配置模型。', 'OWNER_REQUIRED')
@@ -187,7 +183,9 @@ class PluginBridge:
                 return result
             return self.service.transaction(work)
 
-        if settings or is_job:
+        if action == 'wordbook-detail':
+            result = dictionary.detail(transact, payload)
+        elif settings or is_job:
             result = generation.handle(transact, action, payload, self.service, self.vault)
         else:
             result = domain.handle(transact, action, payload)

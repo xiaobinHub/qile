@@ -129,7 +129,10 @@ export async function invoke<T>(
     ? {
         method: "POST" as const,
         body:
-          route === "library" || route === "wordbook" || route === "sentences"
+          route === "library" ||
+          route === "wordbook" ||
+          route === "sentences" ||
+          route === "wordbook-detail"
             ? body
             : { operationId: operationId(), ...body },
       }

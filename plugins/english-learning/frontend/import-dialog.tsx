@@ -136,6 +136,7 @@ export function ImportDialog({
           <DialogTitle>批量录入单词</DialogTitle>
           <DialogDescription>
             每行录入一个英文单词或词组，例如 play basketball。重复的内容会自动跳过。
+            保存后会将新增单词或词组发给有道词典，查询结果保存在单词书中。
           </DialogDescription>
         </DialogHeader>
         <label className="eng-field">

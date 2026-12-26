@@ -28,6 +28,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from lele_growth.child_service import ApiError, ChildService, require
+from lele_growth.english_learning import dictionary
 from lele_growth.plugins.events import EventDispatcher
 from lele_growth.plugins.gateway import PluginGateway, ContextSigner
 from lele_growth.plugins.policy import active_context, assert_fences, rows_dict
@@ -61,6 +62,7 @@ class PluginRuntimeService:
         self.thread = None
         self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='plugin-jobs')
         self.pending = {}
+        self.dictionary_lookup = None
         self.transport_signer = None
         self.bridge = PluginBridge(service, self._vault())
         self.stage_errors = {}
@@ -257,6 +259,10 @@ class PluginRuntimeService:
                     continue  # Fail closed for this plugin, not all schedulers.
                 if development and development['backend']:
                     continue
+                if (plugin_id == dictionary.PLUGIN and dictionary.save_enabled() and
+                        (self.dictionary_lookup is None or self.dictionary_lookup.done())):
+                    self.dictionary_lookup = self.pool.submit(
+                        self._stage, 'english-dictionary', lambda: dictionary.prefetch_one(self.service))
                 future = self.pending.get(plugin_id)
                 if future is None or future.done():
                     self.pending[plugin_id] = self.pool.submit(self.scheduler.run_one, plugin_id)

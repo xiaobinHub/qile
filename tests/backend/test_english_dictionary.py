@@ -1,0 +1,387 @@
+"""No external requests. The transport, bridge and worker use the same normaliser."""
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import json
+import os
+from threading import Event
+import time
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs
+from uuid import uuid4
+
+import httpx
+
+from lele_growth.child_service import ApiError
+from lele_growth.english_learning import dictionary, domain, youdao
+from lele_growth.plugins import private_store
+from lele_growth.plugins.catalog import register_release
+from lele_growth.plugins.policy import active_context
+from tests.backend.test_plugin_lifecycle import PluginDatabaseCase
+from tests.backend.test_plugin_manifest import manifest
+
+
+def sample(word, section='core'):
+    """Synthetic fixtures for installed browser tests as well as ordinary unit tests."""
+    if word == 'appple':
+        return dict(input=word, typos={'typo': [{'word': 'apple'}, {'word': 'ample'}]})
+    speech = word.replace(' ', '+')
+    simple = {'return-phrase': word, 'speech': speech}
+    data = {'simple': {'query': word, 'word': [simple]}, 'le': 'en', 'input': word}
+    if section == 'more':
+        data['ee'] = {'word': {'return-phrase': {'l': {'i': word}},
+                               'trs': [{'pos': 'n.', 'tr': [{'l': {'i': 'a place for learning'}}]}]}}
+        return data
+    if ' ' in word:
+        data['ec'] = {'word': [{'return-phrase': {'l': {'i': word}}, 'trs': [{'tr': [{'l': {
+            'i': ['查阅'], 'sentence': [{'en': 'Look up words.', 'zh': '查单词。'}]}}]}]}]}
+        return data
+    simple.update(ukphone='skuːl', usphone='skuːl', ukspeech=speech + '&type=1', usspeech=speech + '&type=2')
+    if word == 'orange':
+        # Both British variants apply to both parts of speech. The US entry has one reading.
+        simple.update(ukphone='ˈɒrɪndʒ; ˈɒrəndʒ', usphone='ˈɔːrɪndʒ')
+        data['individual'] = {'return-phrase': word, 'trs': [
+            {'pos': 'adj.', 'tran': '橙色的'}, {'pos': 'n.', 'tran': '橙，柑，橘；橙汁，橘汁'}]}
+        simple['multiPhone'] = {'uk': [
+            {'phone': ipa, 'speech': f'orange&phonetic={ipa}&type=1', 'pos': ['n', 'adj']}
+            for ipa in simple['ukphone'].split('; ')]}
+        data['ec'] = {'word': {'return-phrase': word, 'trs': [
+            {'pos': 'n.', 'tran': '橙子；橙色'}, {'pos': 'adj.', 'tran': '橙色的'}]}}
+        data['blng_sents_part'] = {'sentence-pair': [{'sentence': 'An orange.', 'sentence-translation': '一个橙子。'}]}
+        return data
+    if word == 'man':
+        simple.update(ukphone='mæn', usphone='mæn')
+        data['individual'] = {'return-phrase': word, 'trs': [
+            {'pos': 'n.', 'tran': '成年男子，男人'}, {'pos': 'int.', 'tran': '喂，嘿'}]}
+        data['ec'] = {'word': {'return-phrase': word, 'trs': [
+            {'pos': 'n.', 'tran': '成年男子，男人；人类;（不论性别的）人；（男性；成年）工人'},
+            {'pos': 'v.', 'tran': '负责，操控（某物）'}]}}
+        data['expand_ec'] = {'return-phrase': word, 'word': [
+            {'pos': 'n.', 'wfs': [{'name': '复数', 'value': 'men'}], 'transList': [
+                {'trans': '成年男子，男人', 'content': {'sents': [{'en': 'A young man.', 'zh': '一个年轻男子。'}]}},
+                {'trans': '人类'}, {'trans': '棋子'}]}]}
+        data['phrs'] = {'word': word, 'phrs': [{'headword': {'l': {'i': 'young man'}}, 'translation': '青年'}]}
+        return data
+    multi = {
+        'classroom': ('ˈklɑːsruːm; ˈklɑːsrʊm', 'ˈklæsruːm; ˈklæsrʊm'),
+        'bass': ('beɪs; bæs', 'beɪs; bæs'),
+        'wind': ('wɪnd; waɪnd', 'wɪnd; waɪnd'),
+        'record': ('ˈrekɔːd; rɪˈkɔːd', 'ˈrekərd; rɪˈkɔːrd'),
+    }
+    if word in multi:
+        simple['multiPhone'] = {}
+        for code, loc in enumerate(('uk', 'us'), 1):
+            label = simple[loc + 'phone'] = multi[word][code - 1]
+            variants = [{'phone': ipa, 'speech': f'{word}&phonetic={ipa}&type={code}',
+                         'pos': ['v' if word == 'record' and index else 'n']}
+                        for index, ipa in enumerate(label.split('; '))]
+            # The variant arrays may be ordered differently from each other and from the header.
+            simple['multiPhone'][loc] = variants[::-1] if loc == 'us' and word != 'classroom' else variants
+    if word == 'classroom':
+        data['ec'] = {'word': {'return-phrase': word, 'trs': [{'pos': 'n.', 'tran': '教室，课堂（教学环境）'}]}}
+        return data
+    example = dict(sentOrig='Our school has a big library.', sentTrans='我们学校有一座很大的图书馆。',
+                   sentSpeech='Our school has a big library.', source='测试例句')
+    group = [{'pos': 'n.', 'wfs': [{'name': '复数', 'value': 'schools'}],
+              'transList': [{'trans': '学校', 'content': {'sents': [example, example]}},
+                            {'trans': '上学，上课时间', 'content': {'sents': [
+                                dict(sentOrig='School starts at eight.', sentTrans='八点开始上课。')]}},
+                            *[{'trans': '测试义项 ' + str(i)} for i in range(3, 14)]]},
+             {'pos': 'v.', 'transList': [{'trans': '教育'}]}, {'pos': 'adj.', 'transList': [{'trans': '学校的'}]}]
+    if word == 'school':
+        data['individual'] = {'return-phrase': word, 'trs': [
+            {'pos': 'n.', 'tran': '学校；学院，系；学业，上课'}]}
+        data['ec'] = {'word': {'return-phrase': word, 'trs': [
+            {'pos': 'n.', 'tran': '学校，学院；上学时间'}, {'pos': 'v.', 'tran': '教育，训练'}]}}
+        data['ec']['exam_type'] = ['初中', '高中', 'CET4', 'CET6']
+        group[0]['transList'][0]['content']['examType'] = [{'zh': '考研'}]
+    elif word == 'bass':
+        group = [{'pos': 'n.', 'transList': [{'trans': text} for text in ('低音', '鲈鱼', '椴树')]}]
+    elif word == 'wind':
+        group = [{'pos': 'n.', 'transList': [{'trans': '风'}, {'trans': '弯曲，转弯'}]}]
+    elif word == 'record':
+        group = [{'pos': pos, 'transList': [{'trans': text, 'content': {'sents': [{'en': en, 'zh': zh}]}}]}
+                 for pos, text, en, zh in [('n.', '记录', 'Keep a record.', '留下记录。'),
+                                          ('v.', '录制', 'Record a song.', '录制一首歌。'),
+                                          ('adj.', '创纪录的', 'Record sales.', '创纪录的销量。')]]
+    data['expand_ec'] = {'return-phrase': word, 'word': group}
+    data['phrs'] = {'word': word, 'phrs': [{'phr': {'headword': {'l': {'i': 'in school'}},
+                                                   'trs': [{'tr': {'l': {'i': '在求学'}}}]}}]}
+    return data
+
+
+def fake_fetch(word, section, deadline):
+    return youdao.parse(sample(word, section), word, section)
+
+
+class DictionaryParserTests(unittest.TestCase):
+    def test_learning_glosses_match_headword_group_by_pos_and_retain_full_dictionary(self):
+        raw = sample('school')
+        raw['individual']['trs'] += [{'pos': 'v.', 'tran': '教育'}, {'pos': 'v.', 'tran': '训练'},
+                                     {'pos': 'v.', 'tran': '训练'}, {'pos': 'v.', 'tran': '  '}]
+        result = youdao.parse(raw, 'School', 'core')
+        self.assertEqual(result['commonSource'], 'individual')
+        self.assertEqual(result['commonMeanings'], [dict(pos='n.', zh='学校；学院，系；学业，上课'),
+                                                    dict(pos='v.', zh='教育；训练')])
+        raw['individual']['return-phrase'] = 'schooling'
+        fallback = youdao.parse(raw, 'school', 'core')
+        self.assertEqual(fallback['commonSource'], 'fallback')
+        self.assertEqual(fallback['commonMeanings'][0], dict(pos='n.', zh='学校，学院'))
+        for field in ('summaries', 'senses', 'examples', 'phones', 'readings'):
+            self.assertEqual(result[field], fallback[field])
+        phrase = sample('look up')
+        phrase['ec']['word'][0]['trs'][0]['tr'][0]['l']['i'] = ['查阅，查找：在书中寻找信息。', '向上看']
+        self.assertEqual(youdao.parse(phrase, 'look up', 'core')['commonMeanings'],
+                         [dict(pos='', zh='查阅，查找')])
+
+    def test_same_sense_keeps_all_original_pronunciations_for_storage(self):
+        data = fake_fetch('classroom', 'core', 0)
+        self.assertEqual(data['readings'], [])
+        self.assertEqual(len(data['senses']), 1)
+        self.assertEqual([p['ipa'] for p in data['headwordPhones']],
+                         ['ˈklɑːsruːm; ˈklɑːsrʊm', 'ˈklæsruːm; ˈklæsrʊm'])
+        self.assertEqual([p['voice'] for p in data['headwordPhones']],
+                         [dict(audio='classroom', type=code, phonetic='') for code in ('1', '2')])
+        self.assertEqual([p['locale'] for p in data['phones']], ['uk', 'uk', 'us', 'us'])
+        for phone in data['phones']:
+            self.assertEqual(phone['pos'], ['n'])
+            self.assertEqual(phone['voice']['phonetic'], phone['ipa'])
+
+    def test_ordinary_nested_phrase_and_object_summary(self):
+        raw = sample('school')
+        data = youdao.parse(raw, 'School', 'core')
+        self.assertEqual(len(data['senses']), 15)
+        self.assertEqual(len(data['examples']), 2)
+        self.assertEqual(data['senses'][0]['examples'], [0])
+        self.assertTrue(data['examples'][0]['playable'])
+        self.assertEqual([p['voice']['type'] for p in data['phones']], ['1', '2'])
+        self.assertEqual(data['forms'], [dict(name='复数', value='schools')])
+        self.assertEqual(data['phrases'], [dict(en='in school', zh='在求学')])
+        phrase = sample('look up')
+        phrase.update(typos={'typo': [{'word': 'lookup'}]})
+        data = youdao.parse(phrase, 'LOOK   UP', 'core')
+        self.assertEqual(data['state'], 'matched')
+        self.assertEqual([p['ipa'] for p in data['phones']], ['', ''])
+        self.assertEqual(data['examples'][0]['zh'], '查单词。')
+        raw = {'ec': {'word': {'return-phrase': 'bat', 'trs': [{'pos': 'n.', 'tran': '<英>球棒'}]}}}
+        self.assertEqual(youdao.parse(raw, 'bat', 'core')['senses'][0]['zh'], '<英>球棒')
+
+    def test_never_bind_variants_by_index_or_invent_missing_voices(self):
+        result = fake_fetch('bass', 'core', 0)
+        self.assertEqual([p['ipa'] for p in result['headwordPhones']], ['beɪs; bæs', 'beɪs; bæs'])
+        self.assertEqual(len(result['readings']), 2)
+        for group, ipa in zip(result['readings'], ['beɪs', 'bæs']):
+            self.assertEqual([result['phones'][i]['voice']['phonetic'] for i in group['phones']], [ipa, ipa])
+        self.assertEqual(result['readings'][1]['senses'], [1])
+        self.assertEqual(fake_fetch('wind', 'core', 0)['readings'], [])
+        raw = sample('record')
+        raw['simple']['word'][0]['multiPhone']['uk'][0]['speech'] = 'https://invalid.example/'
+        raw['simple']['word'][0]['usspeech'] = 'record&type=1'
+        data = youdao.parse(raw, 'record', 'core')
+        self.assertIsNone(data['phones'][0]['voice'])
+        self.assertIsNone(data['headwordPhones'][1]['voice'])
+        self.assertEqual(data['headwordPhones'][0]['voice'], dict(audio='record', type='1', phonetic=''))
+        raw = {'simple': {'word': [{'return-phrase': 'bet', 'ukphone': 'bet', 'ukspeech': 'bat&type=1'}]}}
+        data = youdao.parse(raw, 'bet', 'core')
+        self.assertEqual(data['state'], 'partial')
+        self.assertEqual(len(data['phones']), 1)
+        self.assertIsNone(data['phones'][0]['voice'])
+
+    def test_mismatch_business_error_and_unknown_are_not_typos(self):
+        raw = sample('appple')
+        self.assertEqual(youdao.parse(raw, 'appple', 'core')['suggestions'], ['apple', 'ample'])
+        for obj in ({}, [], dict(code=40), dict(raw, le='fr'), dict(raw, input='hello'),
+                    dict(raw, ec={'word': {'return-phrase': 'apple'}}), dict(raw, simple='invalid')):
+            with self.subTest(obj=obj), self.assertRaises(youdao.InvalidResponse):
+                youdao.parse(obj, 'appple', 'core')
+        raw = sample('school', 'more')
+        raw['syno'] = {'word': 'stool', 'synos': [{'syno': {'ws': [{'w': 'other'}]}}]}
+        self.assertEqual([v['title'] for v in youdao.parse(raw, 'school', 'more')['sections']], ['英英释义'])
+
+    def test_transport_form_retry_budget_and_backoff(self):
+        requests = []
+        replies = [httpx.Response(503), httpx.Response(200, json=sample('school')),
+                   httpx.Response(429, headers={'Retry-After': '10'}), httpx.Response(200, json={'code': 40})]
+
+        def remote(request):
+            requests.append(request)
+            return replies.pop(0)
+
+        client = httpx.Client
+        self.enterContext(patch.object(dictionary, '_resume_at', 0))
+        self.enterContext(patch.object(dictionary, '_invalid_count', 0))
+        self.enterContext(patch.object(httpx, 'Client', lambda **kw: client(transport=httpx.MockTransport(remote), **kw)))
+        self.assertEqual(dictionary.lookup(('test',), 'school', 'core')['state'], 'matched')
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(str(requests[0].url), 'https://dict.youdao.com/jsonapi')
+        form = parse_qs(requests[0].content.decode())
+        self.assertEqual(set(form), {'q', 'le', 'jsonversion', 'doctype', 'dicts'})
+        requested = json.loads(form['dicts'][0])
+        self.assertEqual(int(requested['count']), len(requested['dicts'][0]))
+        self.assertIn('individual', requested['dicts'][0])
+        for _ in range(2):
+            with self.assertRaises(ApiError):
+                dictionary.lookup(('test',), 'school', 'core')
+        self.assertEqual(len(requests), 3)
+        self.assertGreater(dictionary._resume_at, time.monotonic() + 8)
+        dictionary._resume_at = 0
+        with self.assertRaises(ApiError):
+            dictionary.lookup(('test',), 'school', 'core')
+        self.assertEqual(dictionary._resume_at, float('inf'))
+
+    def test_coalesce_only_identical_inflight_requests(self):
+        started, release = Event(), Event()
+        def delayed(*args):
+            started.set()
+            self.assertTrue(release.wait(3))
+            return fake_fetch(*args)
+        with patch.object(dictionary, '_fetch', side_effect=delayed) as fetch, ThreadPoolExecutor(3) as pool:
+            first = pool.submit(dictionary.lookup, ('child', 'id', 1), 'bass', 'core')
+            self.assertTrue(started.wait(2))
+            second = pool.submit(dictionary.lookup, ('child', 'id', 1), 'bass', 'core')
+            other = pool.submit(dictionary.lookup, ('second', 'id', 1), 'bass', 'core')
+            time.sleep(.05)
+            release.set()
+            self.assertEqual(first.result(), second.result())
+            other.result()
+            self.assertEqual(fetch.call_count, 2)
+
+
+class DictionaryStorageTests(PluginDatabaseCase):
+    def register(self):
+        spec = dict(manifest(self.plugin_id), capabilities=['plugin.private-state'],
+                    platformApi={'major': 1, 'minMinor': dictionary.DICTIONARY_MINOR})
+        self.service.transaction(lambda cur: register_release(cur, spec, artifact_sha256='a'*64,
+                                                             source_commit='test', activate=True))
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(dictionary, 'PLUGIN', self.plugin_id))
+        self.enterContext(patch.dict(os.environ, LELE_YOUDAO_LIVE_ONLY='0', LELE_YOUDAO_DISABLED='0'))
+        self.fetch = self.enterContext(patch.object(dictionary, '_fetch', side_effect=fake_fetch))
+        self.publish()
+        self.install()
+
+    def transact(self, fn, child=None):
+        return self.service.transaction(lambda cur: fn(cur, dict(
+            active_context(cur, self.plugin_id, (child or self.a)['id']), actorId='owner')))
+
+    def invoke(self, op, **fields):
+        return domain.handle(self.transact, 'wordbook-' + op, dict(operationId=str(uuid4()), **fields))
+
+    def add(self):
+        payload = dict(operationId=str(uuid4()), entries=['school', 'SCHOOL'])
+        for _ in range(2):
+            result = domain.handle(self.transact, 'wordbook-import', payload)
+            self.assertEqual(result['created'], 1)
+        word, = domain.handle(self.transact, 'wordbook', {})['words']
+        return dict(id=word['id'], version=word['version'], section='core')
+
+    def test_auto_save_no_expiry_edit_delete_and_child_isolation(self):
+        body = self.add()
+        key = body['id']
+        self.fetch.assert_not_called()
+        dictionary.prefetch_one(self.service)
+        dictionary.prefetch_one(self.service)
+        self.assertEqual(self.fetch.call_count, 1)
+        saved = self.transact(lambda cur, scope: private_store.get(cur, scope, dictionary.CACHE['core'], key))
+        self.assertIsNone(saved['expiresAt'])
+        self.assertEqual(saved['payload']['data']['phones'][0]['voice']['audio'], 'school')
+        self.invoke('mastery', id=key, canWrite=True)
+        self.invoke('print', ids=[key])
+        self.assertEqual(dictionary.detail(self.transact, body), saved['payload']['data'])
+        self.assertEqual(self.fetch.call_count, 1)
+        self.install(child=self.b)
+        self.assert_kind('english_record_not_found', lambda: dictionary.detail(lambda fn: self.transact(fn, self.b), body))
+        self.assert_kind('VALIDATION_ERROR', lambda: dictionary.detail(self.transact, dict(body, q='bat')))
+        self.assertTrue(dictionary.detail(self.transact, dict(body, section='more'))['sections'])
+        self.assertEqual(self.fetch.call_count, 2)
+        self.invoke('edit', id=key, version=1, source='bass')
+        self.assert_kind('english_version_conflict', lambda: dictionary.detail(self.transact, body))
+        dictionary.prefetch_one(self.service)
+        self.assertEqual(len(dictionary.detail(self.transact, dict(body, version=2))['readings']), 2)
+        self.assertEqual(self.fetch.call_count, 3)
+        self.invoke('delete', id=key, version=2)
+        for collection in [*dictionary.CACHE.values(), dictionary.QUEUE]:
+            self.assertIsNone(self.transact(lambda cur, scope: private_store.get(cur, scope, collection, key)))
+
+    def test_network_outside_transaction_revision_fence_and_no_negative_cache(self):
+        body = self.add()
+        def during_fetch(*args):
+            self.invoke('edit', id=body['id'], version=1, source='appple')
+            return fake_fetch(*args)
+        self.fetch.side_effect = during_fetch
+        self.assert_kind('english_version_conflict', lambda: dictionary.detail(self.transact, body))
+        self.fetch.side_effect = fake_fetch
+        for _ in range(2):
+            self.assertEqual(dictionary.detail(self.transact, dict(body, version=2))['state'], 'suggestions')
+        self.assertEqual(self.fetch.call_count, 3)
+        self.action('disable')
+        dictionary.prefetch_one(self.service)
+        self.assertEqual(self.fetch.call_count, 3)
+
+    def test_large_entries_and_live_only(self):
+        body = self.add()
+        large = deepcopy(fake_fetch('school', 'core', 0))
+        large['senses'][0]['zh'] = '词义' * 12000
+        self.fetch.side_effect = lambda *a: large
+        for _ in range(2):
+            self.assertEqual(dictionary.detail(self.transact, body), large)
+        self.assertEqual(self.fetch.call_count, 1)
+        self.fetch.side_effect = fake_fetch
+        with patch.dict(os.environ, LELE_YOUDAO_LIVE_ONLY='1'):
+            self.assertNotEqual(dictionary.detail(self.transact, body), large)
+        self.assertEqual(dictionary.detail(self.transact, body), large)
+        self.invoke('delete', id=body['id'], version=1)
+        self.assertIsNone(self.transact(lambda c, s: private_store.get(c, s, dictionary.CACHE['core'], body['id'] + ':0')))
+
+    def test_legacy_entry_retries_enrichment_without_losing_content(self):
+        body = self.add()
+        old = fake_fetch('school', 'core', 0)
+        old.pop('commonMeanings')
+        old.pop('commonSource')
+        old['senses'][0]['zh'] = '保留旧版完整释义'
+        self.transact(lambda cur, scope: private_store.put(cur, scope, dictionary.CACHE['core'],
+                                                           body['id'], dict(version=body['version'], data=old)))
+        self.fetch.side_effect = dictionary._unavailable()
+        temporary = dictionary.detail(self.transact, body)
+        self.assertEqual(temporary['commonSource'], 'fallback')
+        self.assertEqual(temporary['senses'], old['senses'])
+        self.assertEqual(dictionary.detail(self.transact, body), temporary)
+        self.assertEqual(self.fetch.call_count, 1)
+        self.fetch.side_effect = fake_fetch
+        with patch.dict(dictionary._retry_upgrade, {}, clear=True):
+            upgraded = dictionary.detail(self.transact, body)
+        self.assertEqual(upgraded, dict(old, commonSource='individual', commonMeanings=[
+            dict(pos='n.', zh='学校；学院，系；学业，上课')]))
+        self.assertEqual(dictionary.detail(self.transact, body), upgraded)
+        self.assertEqual(self.fetch.call_count, 2)
+
+    def test_format_refresh_is_per_section_and_only_when_needed(self):
+        body = self.add()
+        more = dict(body, section='more')
+        original = dictionary.detail(self.transact, body)
+        extra = dictionary.detail(self.transact, more)
+        collection = dictionary.CACHE['core']
+        def stored():
+            return self.transact(lambda cur, scope: private_store.get(cur, scope, collection, body['id']))
+        cached = stored()
+        for _ in range(3):
+            self.assertEqual(dictionary.detail(self.transact, body), original)
+        self.assertEqual(stored()['revision'], cached['revision'])
+        self.assertEqual(self.fetch.call_count, 2)
+        for malformed in ({'commonMeanings': []}, {'commonMeanings': [{'pos': 'n.'}]},
+                          {'senses': None}, {'readings': [{'phones': [999], 'senses': [0]}]}):
+            payload = dict(cached['payload'], data=dict(original, **malformed))
+            self.transact(lambda cur, scope: private_store.put(cur, scope, collection, body['id'], payload))
+            self.fetch.reset_mock()
+            for _ in range(2):
+                self.assertEqual(dictionary.detail(self.transact, body), original)
+            self.assertEqual(self.fetch.call_count, 1)
+        self.fetch.reset_mock()
+        with patch.dict(dictionary.CACHE_FORMAT, {collection: 3}):
+            for _ in range(2):
+                self.assertEqual(dictionary.detail(self.transact, more), extra)
+                self.assertEqual(dictionary.detail(self.transact, body), original)
+            self.assertEqual(stored()['payload']['formatVersion'], 3)
+            self.assertEqual(self.fetch.call_count, 1)

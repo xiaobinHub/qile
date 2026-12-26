@@ -10,6 +10,7 @@ from lele_growth.child_service import require
 from lele_growth.plugins import private_store
 
 from . import domain_challenges as challenges
+from . import dictionary
 from .domain_items import (
     DIALOGUE_MARKS, ITEM, MAX_BATCH, MAX_ITEMS, WORD_MARKS, change_task, check_version, edit,
     format_dialogue_text, new_item, public_item, source_key, source_text, valid, validate_material_size,
@@ -250,6 +251,8 @@ def import_entries(cur, scope, body, op, *, generate=True):
             item.update(batchId=op, createdAt=created_at)
             validate_material_size(item)
             private_store.put(cur, scope, ITEM, item['id'], item, expected_revision=0)
+            if kind == 'word' and not generate:
+                dictionary.enqueue(cur, scope, item)
             created.append(item['id'])
             found[key] = item['id']
     private_store.put(cur, scope, BATCH, op, batch, expected_revision=0)
@@ -309,8 +312,14 @@ def item_action(cur, scope, action, body, op, *, expected_kind=None):
             found = matching_sources(cur, scope, item['kind'], {source_key(source)}, exclude_id=item['id'])
             require(not found, 409, '学习本中已经有这一条。', 'english_duplicate_source')
         discard_stages(cur, scope, item, edit(item, body, source, generate=expected_kind is None))
+        if item['kind'] == 'word' and source != existing_source:
+            dictionary.invalidate(cur, scope, item['id'])
+            if expected_kind == 'word':
+                dictionary.enqueue(cur, scope, item)
     elif action == 'delete':
         check_version(item, body)
+        if item['kind'] == 'word':
+            dictionary.invalidate(cur, scope, item['id'])
         discard_stages(cur, scope, item, list(item.get('_staged', {})))
         private_store.delete(cur, scope, ITEM, item['id'], expected_revision=record['revision'])
         return {'id': item['id']}
