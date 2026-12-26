@@ -263,8 +263,12 @@ class PackagedEnglishTests(PluginDatabaseCase):
                 classroom = next(w for w in request('wordbook')['data']['words'] if w['source'] == 'classroom')
                 old = fake_fetch('classroom', 'core', 0)
                 old.pop('headwordPhones')
-                transact(lambda cur, scope: dictionary._save(cur, scope, dictionary.CACHE['core'],
-                                                             classroom['id'], classroom['version'], old))
+                transact(lambda cur, scope: private_store.put(
+                    cur, scope, dictionary.CACHE['core'], classroom['id'],
+                    {'version': classroom['version'], 'formatVersion': 2, 'data': old}))
+                # Let the worker fill the list columns before the browser reads them.
+                for _ in range(24):
+                    dictionary.prefetch_one(self.service)
             parent = parent_app(self.path)
             with socket.socket() as port_probe:
                 port_probe.bind(('127.0.0.1', 0))
