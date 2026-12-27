@@ -126,50 +126,49 @@ export function ImportDialog({
       }}
     >
       <DialogContent
+        className="eng-import-dialog"
         portalContainer={context.overlay}
         showCloseButton={!busy}
+        onPointerDownOutside={(event) => event.preventDefault()}
         onCloseAutoFocus={(event) => {
           if (!context.isActive()) event.preventDefault()
         }}
       >
         <DialogHeader>
           <DialogTitle>批量录入单词</DialogTitle>
-          <DialogDescription>
-            每行录入一个英文单词或词组，例如 play basketball。重复的内容会自动跳过。
-          </DialogDescription>
         </DialogHeader>
-        <label className="eng-field">
-          英文单词
-          <textarea
-            autoFocus
-            rows={7}
-            value={draft}
-            disabled={busy}
-            placeholder={"apple\nred pencil\nplay basketball"}
-            onChange={(event) => {
-              setDraft(event.target.value)
-              request.current = undefined
-              setProgress(undefined)
-              setError("")
-            }}
-          />
-        </label>
-        {(progress || plan.entries.length > 0) && (
-          <p className="eng-muted" role="status">
-            {progress
-              ? `已处理 ${progress.processed} / ${progress.total} 条`
-              : `新增 ${plan.fresh} · 重复 ${plan.entries.length + plan.repeatedLines - plan.fresh}`}
-          </p>
-        )}
-        {error && (
-          <p className="eng-error" role="alert">
-            {error}
-          </p>
-        )}
-        <DialogFooter>
-          <Button variant="outline" onClick={close} disabled={busy}>
-            取消
-          </Button>
+        <div className="eng-import-body">
+          <DialogDescription>每行录入一个英文单词或词组，例如 play basketball</DialogDescription>
+          <label className="eng-field">
+            英文单词
+            <textarea
+              autoFocus
+              rows={7}
+              value={draft}
+              disabled={busy}
+              placeholder={"apple\nred pencil\nplay basketball"}
+              onChange={(event) => {
+                setDraft(event.target.value)
+                request.current = undefined
+                setProgress(undefined)
+                setError("")
+              }}
+            />
+          </label>
+          {error && (
+            <p className="eng-error" role="alert">
+              {error}
+            </p>
+          )}
+        </div>
+        <DialogFooter className="eng-import-footer">
+          {(progress || plan.entries.length > 0) && (
+            <p className="eng-muted" role="status">
+              {progress
+                ? `已处理 ${progress.processed} / ${progress.total} 条`
+                : `新增 ${plan.fresh} · 重复 ${plan.entries.length + plan.repeatedLines - plan.fresh}`}
+            </p>
+          )}
           <Button onClick={() => void submit()} disabled={busy || (!plan.fresh && !error)}>
             {busy ? "正在保存…" : "保存单词"}
           </Button>

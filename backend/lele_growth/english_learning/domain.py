@@ -10,6 +10,7 @@ from lele_growth.child_service import require
 from lele_growth.plugins import private_store
 
 from . import domain_challenges as challenges
+from . import dictionary
 from .domain_items import (
     DIALOGUE_MARKS, ITEM, MAX_BATCH, MAX_ITEMS, WORD_MARKS, change_task, check_version, edit,
     format_dialogue_text, new_item, public_item, source_key, source_text, valid, validate_material_size,
@@ -21,10 +22,13 @@ OPERATION = 'english-operation'
 DIALOGUE_RESULT = 'english-dialogue-result'
 PAGE_SIZE = 50
 WORD_BOOK_PAGE_SIZE = 250
+POLL_HINT_BYTES = len(json.dumps({'glossPollAfter': dictionary.POLL_BUDGET_SECONDS}))
 # Both the bridge and worker wrap the payload, ASCII-escape it and cap it at 1 MiB.
 PAGE_BYTES = 1024 * 1024 - 8192
 MAX_PRINT_WORDS = 100
 WORD_SKILL_KEYS = ('canRead', 'canWrite')
+WORD_STATUS_MINOR = 16
+WORD_STATUS_MARKS = {'生词': '待学习', '学习中': '学习中', '会读': '学习中', '会写': '已学会'}
 BOOK_ACTIONS = {
     'wordbook-mark': ('word', 'mark'), 'wordbook-edit': ('word', 'edit'),
     'wordbook-mastery': ('word', 'mastery'),
@@ -136,6 +140,25 @@ def word_skills(mark, can_read, can_write):
             'canWrite': can_write if type(can_write) is bool else mastered}
 
 
+def supports_word_status(scope):
+    return scope['manifest']['platformApi']['minMinor'] >= WORD_STATUS_MINOR
+
+
+def word_status(mark, skills):
+    if skills['canWrite']:
+        return '会写'
+    if skills['canRead']:
+        return '会读'
+    return '学习中' if mark in ('学习中', '重点练习', '已学会') else '生词'
+
+
+def _row_display(brief, common):
+    # Cached rows carry the stamped projection; older rows derive it from stored data.
+    if isinstance(brief, dict):
+        return dictionary.compact_gloss(brief.get('gloss'))
+    return dictionary.list_display({'commonMeanings': common})['gloss']
+
+
 def wordbook(cur, scope, body):
     cursor = body.get('cursor', '')
     if cursor != '':
@@ -150,23 +173,50 @@ def wordbook(cur, scope, body):
                    SELECT entry.ordinality - 1
                    FROM jsonb_array_elements_text(batch.payload->'createdIds') WITH ORDINALITY AS entry(id)
                    WHERE entry.id=word.record_id
-               ), 0)
+               ), 0),
+               dict.record_id, dict.payload->'brief',
+               CASE WHEN jsonb_typeof(dict.payload->'brief') IS DISTINCT FROM 'object'
+                    THEN dict.payload->'data'->'commonMeanings' END
         FROM lele.plugin_private_records word
         LEFT JOIN lele.plugin_private_records batch
           ON batch.child_id=word.child_id AND batch.plugin_id=word.plugin_id
           AND batch.collection=%s AND batch.record_id=word.payload->>'batchId'
+        LEFT JOIN lele.plugin_private_records dict
+          ON dict.child_id=word.child_id AND dict.plugin_id=word.plugin_id
+          AND dict.collection=%s AND dict.record_id=word.record_id
         WHERE word.child_id=%s AND word.plugin_id=%s AND word.collection=%s
           AND word.payload->>'kind'='word' AND word.record_id>%s
         ORDER BY word.record_id LIMIT %s
-    """, (BATCH, scope['child_id'], scope['plugin_id'], ITEM, cursor, WORD_BOOK_PAGE_SIZE + 1))
+    """, (BATCH, dictionary.CACHE['core'], scope['child_id'], scope['plugin_id'], ITEM, cursor,
+          WORD_BOOK_PAGE_SIZE + 1))
     rows = cur.fetchall()
-    words = [{'id': key, 'source': source, 'mark': mark if mark in WORD_MARKS else WORD_MARKS[0],
-              'version': version, **word_skills(mark, can_read, can_write), 'printed': printed or 0,
-              'importOrder': {'at': imported_at.astimezone(timezone.utc).isoformat(timespec='microseconds'),
-                              'batchId': import_id, 'index': import_index}}
-             for key, source, mark, version, can_read, can_write, printed, imported_at, import_id, import_index
-             in rows[:WORD_BOOK_PAGE_SIZE]]
-    return {'words': words, 'nextCursor': words[-1]['id'] if len(rows) > WORD_BOOK_PAGE_SIZE else None}
+    words = []
+    missing = []
+    used = len(json.dumps({'words': [], 'nextCursor': None}))
+    single_status = supports_word_status(scope)
+    for (key, source, mark, version, can_read, can_write, printed, imported_at, import_id, import_index,
+         cache_id, brief, common) in rows[:WORD_BOOK_PAGE_SIZE]:
+        skills = word_skills(mark, can_read, can_write)
+        state = ({'mark': word_status(mark, skills)} if single_status else
+                 {'mark': mark if mark in WORD_MARKS else WORD_MARKS[0], **skills})
+        word = {'id': key, 'source': source, **state, 'version': version, 'printed': printed or 0,
+                'gloss': _row_display(brief, common),
+                'importOrder': {'at': imported_at.astimezone(timezone.utc).isoformat(timespec='microseconds'),
+                                'batchId': import_id, 'index': import_index}}
+        # ASCII-escaped JSON is one byte per character. Reserve the optional poll hint
+        # before arming tickets so a continuation never starts work for unseen rows.
+        size = len(json.dumps(word)) + 2 + (POLL_HINT_BYTES if cache_id is None else 0)
+        if words and used + size + len(key) > PAGE_BYTES:
+            break
+        words.append(word)
+        used += size
+        if cache_id is None:
+            missing.append(word)
+    pending = dictionary.enqueue_missing(cur, scope, missing)
+    for word in missing:
+        if word['id'] in pending:
+            word['glossPollAfter'] = pending[word['id']]
+    return {'words': words, 'nextCursor': words[-1]['id'] if len(words) < len(rows) else None}
 
 
 def sentences(cur, scope, body):
@@ -250,6 +300,8 @@ def import_entries(cur, scope, body, op, *, generate=True):
             item.update(batchId=op, createdAt=created_at)
             validate_material_size(item)
             private_store.put(cur, scope, ITEM, item['id'], item, expected_revision=0)
+            if kind == 'word' and not generate:
+                dictionary.enqueue(cur, scope, item)
             created.append(item['id'])
             found[key] = item['id']
     private_store.put(cur, scope, BATCH, op, batch, expected_revision=0)
@@ -289,12 +341,19 @@ def item_action(cur, scope, action, body, op, *, expected_kind=None):
     if action == 'mark':
         valid('mark' in body or 'paused' in body)
         if 'mark' in body:
-            valid(body['mark'] in (WORD_MARKS if item['kind'] == 'word' else DIALOGUE_MARKS))
-            item['mark'] = body['mark']
+            mark = body['mark']
+            if expected_kind == 'word' and supports_word_status(scope):
+                valid(isinstance(mark, str) and mark in WORD_STATUS_MARKS, '请选择一个单词状态。')
+                # Keep the saved format readable by earlier package and host versions.
+                item.update(mark=WORD_STATUS_MARKS[mark], canRead=mark == '会读', canWrite=mark == '会写')
+            else:
+                valid(mark in (WORD_MARKS if item['kind'] == 'word' else DIALOGUE_MARKS))
+                item['mark'] = mark
         if 'paused' in body:
             valid(type(body['paused']) is bool)
             item['paused'] = body['paused']
     elif action == 'mastery':
+        valid(not supports_word_status(scope), '请选择一个单词状态。')
         changes = {key: body[key] for key in WORD_SKILL_KEYS if key in body}
         valid(changes and all(type(value) is bool for value in changes.values()), '请选择是或否。')
         item.update(word_skills(item.get('mark'), item.get('canRead'), item.get('canWrite')))
@@ -309,8 +368,14 @@ def item_action(cur, scope, action, body, op, *, expected_kind=None):
             found = matching_sources(cur, scope, item['kind'], {source_key(source)}, exclude_id=item['id'])
             require(not found, 409, '学习本中已经有这一条。', 'english_duplicate_source')
         discard_stages(cur, scope, item, edit(item, body, source, generate=expected_kind is None))
+        if item['kind'] == 'word' and source != existing_source:
+            dictionary.invalidate(cur, scope, item['id'])
+            if expected_kind == 'word':
+                dictionary.enqueue(cur, scope, item)
     elif action == 'delete':
         check_version(item, body)
+        if item['kind'] == 'word':
+            dictionary.invalidate(cur, scope, item['id'])
         discard_stages(cur, scope, item, list(item.get('_staged', {})))
         private_store.delete(cur, scope, ITEM, item['id'], expected_revision=record['revision'])
         return {'id': item['id']}

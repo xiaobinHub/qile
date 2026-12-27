@@ -430,7 +430,7 @@ async function main() {
   const csp = documentResponse.headers()["content-security-policy"]
   assert.match(csp, /script-src 'self';/)
   assert.match(csp, /connect-src 'self' https:\/\/file\.mison\.cn;/)
-  assert.match(csp, /media-src 'self' https:\/\/mp\.mison\.cn https:\/\/file\.mison\.cn;/)
+  assert.match(csp, /media-src 'self' https:\/\/mp\.mison\.cn https:\/\/file\.mison\.cn https:\/\/dict\.youdao\.com\/dictvoice;/)
   assert.ok(!csp.includes("*"))
   assert.ok(!csp.includes("unsafe-eval"))
   await page.locator('[data-view="plugin:mison-booking"]').click()

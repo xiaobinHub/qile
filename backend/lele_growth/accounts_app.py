@@ -39,6 +39,7 @@ def create_app(config_path, surface='parent'):
     storage=service.config['_object_storage']
     avatar_origin = f" https://{storage['bucket']}.oss-{storage['region']}.aliyuncs.com" if storage and storage['provider']=='oss' else ''
     cover_origins = f' {LIBRARY_COVER_ORIGINS}' if surface == 'parent' else ''
+    dictionary_audio = ' https://dict.youdao.com/dictvoice' if surface == 'parent' else ''
     cookie_name=('__Host-' if production else '')+'lele_'+surface
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
     app.state.service=service
@@ -69,7 +70,7 @@ def create_app(config_path, surface='parent'):
         response.headers['X-Content-Type-Options']='nosniff'
         response.headers['Referrer-Policy']='same-origin'
         response.headers['X-Frame-Options']='DENY'
-        if 'Content-Security-Policy' not in response.headers: response.headers['Content-Security-Policy']=f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://mp.mison.cn https://file.mison.cn{avatar_origin}{cover_origins}; connect-src 'self' https://file.mison.cn; media-src 'self' https://mp.mison.cn https://file.mison.cn; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        if 'Content-Security-Policy' not in response.headers: response.headers['Content-Security-Policy']=f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://mp.mison.cn https://file.mison.cn{avatar_origin}{cover_origins}; connect-src 'self' https://file.mison.cn; media-src 'self' https://mp.mison.cn https://file.mison.cn{dictionary_audio}; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         if production: response.headers['Strict-Transport-Security']='max-age=31536000'
         return response
 

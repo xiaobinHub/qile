@@ -113,6 +113,48 @@ class EnglishDomainTests(PluginDatabaseCase):
         self.run_action('wordbook-mastery', id=bat, canWrite=False)
         self.assertEqual(skills(), {'apple': (False, True), 'bat': (True, False)})
 
+    def test_wordbook_status_projects_legacy_records_and_saves_one_choice(self):
+        self.add('apple', 'bat', 'crow', 'duck', 'eagle', 'fox')
+        ids = {source: item['id'] for source, item in self.items().items()}
+        self.run_action('wordbook-mark', id=ids['bat'], mark='重点练习')
+        self.run_action('wordbook-mark', id=ids['crow'], mark='已学会')
+        self.run_action('wordbook-mastery', id=ids['duck'], canRead=True, canWrite=True)
+        self.run_action('wordbook-mastery', id=ids['eagle'], canRead=True)
+        self.run_action('wordbook-mastery', id=ids['fox'], canWrite=True)
+
+        def transact(callback):
+            def work(cur, scope):
+                manifest = {**scope['manifest'], 'platformApi': {'major': 1, 'minMinor': 16}}
+                return callback(cur, {**scope, 'manifest': manifest})
+            return self.transact(work)
+
+        def words():
+            return {word['source']: word for word in domain.handle(transact, 'wordbook', {})['words']}
+
+        ids_before = {key: self.get(domain.ITEM, key) for key in ids.values()}
+        self.assertEqual({source: word['mark'] for source, word in words().items()},
+                         {'apple': '生词', 'bat': '学习中', 'crow': '会写', 'duck': '会写',
+                          'eagle': '会读', 'fox': '会写'})
+        self.assertEqual({key: self.get(domain.ITEM, key) for key in ids.values()}, ids_before)
+        added = domain.handle(transact, 'wordbook-import', {'operationId': uid(), 'entries': ['Gull', 'CROW']})
+        self.assertEqual((added['created'], added['existing']), (1, 1))
+        loaded = words()
+        self.assertEqual(loaded['Gull']['mark'], '生词')
+        self.assertEqual(loaded['crow']['mark'], '会写')
+        key = loaded['Gull']['id']
+        for mark in ('会写', '会读', '学习中', '生词'):
+            saved = domain.handle(transact, 'wordbook-mark', {'operationId': uid(), 'id': key, 'mark': mark})
+            word = words()['Gull']
+            self.assertEqual((saved['id'], word['mark'], word['version']), (key, mark, 1))
+            self.assertTrue({'canRead', 'canWrite'}.isdisjoint(word))
+            old_view = next(w for w in domain.handle(self.transact, 'wordbook', {})['words'] if w['id'] == key)
+            self.assertEqual((old_view['canRead'], old_view['canWrite']), (mark == '会读', mark == '会写'))
+        self.assert_kind('VALIDATION_ERROR', lambda: domain.handle(transact, 'wordbook-mark', {
+            'operationId': uid(), 'id': key, 'mark': ['会读', '会写']}))
+        self.assert_kind('VALIDATION_ERROR', lambda: domain.handle(transact, 'wordbook-mastery', {
+            'operationId': uid(), 'id': key, 'canRead': True, 'canWrite': True}))
+        self.assertEqual(words()['Gull']['mark'], '生词')
+
     def test_wordbook_order_survives_pagination_continued_import_and_edits(self):
         with patch.object(domain, 'timestamp', side_effect=[
                 '2026-01-01T09:00:00+00:00', '2026-01-01T10:00:00+00:00',

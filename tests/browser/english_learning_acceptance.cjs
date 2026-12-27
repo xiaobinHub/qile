@@ -70,6 +70,23 @@ async function main() {
     await context.addCookies([{ name: "lele_parent", value: config.cookie, url: config.origin }])
     const page = await context.newPage()
     page.setDefaultTimeout(8000)
+    // Model the iPad keyboard reducing the visual viewport without resizing the layout viewport.
+    await page.addInitScript(() => {
+      const viewport = window.visualViewport
+      const prototype = Object.getPrototypeOf(viewport)
+      const nativeHeight = Object.getOwnPropertyDescriptor(prototype, "height").get
+      const nativeTop = Object.getOwnPropertyDescriptor(prototype, "offsetTop").get
+      let keyboard
+      Object.defineProperties(viewport, {
+        height: { get: () => keyboard?.height ?? nativeHeight.call(viewport) },
+        offsetTop: { get: () => keyboard?.offsetTop ?? nativeTop.call(viewport) },
+      })
+      Object.defineProperty(window, "visualViewport", { value: viewport })
+      window.setTestKeyboard = (bounds) => {
+        keyboard = bounds
+        viewport.dispatchEvent(new Event("resize"))
+      }
+    })
     const errors = []
     const routes = []
     page.on("pageerror", (error) => errors.push(error.message))
@@ -83,7 +100,8 @@ async function main() {
     const app = page.locator(".eng-app")
     const button = (name) => app.getByRole("button", { name, exact: true })
     const input = (name) => app.getByLabel(name, { exact: true })
-    const skillSwitch = (name) => app.getByRole("switch", { name, exact: true })
+    const wordStatus = (source) => app.getByRole("radiogroup", { name: `状态 ${source}`, exact: true })
+    const statusChoice = (group, name) => group.getByRole("radio", { name, exact: true })
     const title = (name) => app.getByRole("heading", { name, exact: true })
     const center = (box) => box.y + box.height / 2
     async function checkWorkspace() {
@@ -110,8 +128,25 @@ async function main() {
       await button(menu).click()
       await page.getByRole("menuitem", { name: action, exact: true }).click()
     }
-    async function waitForSkill(name, checked) {
-      await app.getByRole("switch", { name, exact: true, checked, disabled: false }).waitFor()
+    async function waitForStatus(source, status) {
+      await wordStatus(source)
+        .getByRole("radio", { name: status, exact: true, checked: true, disabled: false })
+        .waitFor()
+    }
+    async function checkStatusChoices(group, names, lineLengths) {
+      const choices = await group.getByRole("radio").evaluateAll((radios) =>
+        radios.map((radio) => ({
+          name: radio.labels[0].textContent.trim(),
+          top: radio.getBoundingClientRect().top,
+          width: radio.getBoundingClientRect().width,
+        })),
+      )
+      assert.deepEqual(choices.map(({ name }) => name), names)
+      assert.ok(choices.every(({ width }) => width > 0))
+      const lines = new Map()
+      for (const { top } of choices) lines.set(top, (lines.get(top) ?? 0) + 1)
+      assert.deepEqual([...lines.values()], lineLengths)
+      assert.equal(await group.getByRole("radio", { checked: true }).count(), 1)
     }
     async function addSentence(source) {
       await button("录入句子").click()
@@ -152,70 +187,189 @@ async function main() {
 
     await wordBook.click()
     await checkHeader("返回英语学习", "单词书")
-    const batRead = skillSwitch("会读 bat")
-    const batWrite = skillSwitch("会写 bat")
-    await batRead.waitFor()
-    assert.equal(await batRead.getAttribute("aria-checked"), "true")
-    assert.equal(await batWrite.getAttribute("aria-checked"), "true")
+    const batStatus = wordStatus("bat")
+    await waitForStatus("bat", "会写")
     for (const label of ["模型设置", "生成进度", "单词挑战", "查看字帖记录"]) {
       assert.equal(await app.getByRole("button", { name: new RegExp(label) }).count(), 0)
     }
     assert.equal(await button("生成字帖").isEnabled(), false)
 
-    await button("批量录入").click()
     const dialog = page.getByRole("dialog", { name: "批量录入单词" })
+    const saveWords = dialog.getByRole("button", { name: "保存单词", exact: true })
+    const closeImport = dialog.getByRole("button", { name: "关闭", exact: true })
+    const setKeyboard = async (bounds) => {
+      await page.evaluate((bounds) => window.setTestKeyboard(bounds), bounds)
+      await page.waitForFunction(
+        (open) => {
+          const root = document.documentElement
+          return (
+            root.hasAttribute("data-app-keyboard-open") === open &&
+            root.style.getPropertyValue("--app-visible-height") === `${visualViewport.height}px`
+          )
+        },
+        Boolean(bounds),
+      )
+    }
+    async function checkImportButtons() {
+      await dialog.evaluate((el) =>
+        Promise.all(el.getAnimations().map((animation) => animation.finished)),
+      )
+      const frame = await dialog.boundingBox()
+      const viewport = await page.evaluate(() => ({
+        top: visualViewport.offsetTop,
+        bottom: visualViewport.offsetTop + visualViewport.height,
+      }))
+      for (const control of [closeImport, saveWords]) {
+        const box = await control.boundingBox()
+        assert.ok(
+          box.y >= Math.max(frame.y, viewport.top) - 1 &&
+            box.y + box.height <= Math.min(frame.y + frame.height, viewport.bottom) + 1,
+          `Import control must fit inside the dialog and above the keyboard: ${JSON.stringify({ box, frame, viewport })}`,
+        )
+      }
+      assert.equal(await dialog.getByRole("button", { name: "取消", exact: true }).count(), 0)
+    }
+
+    const importBefore = routes.filter((route) => route === "wordbook-import").length
+    await button("批量录入").click()
+    await dialog.getByRole("textbox", { name: "英文单词" }).fill("unsaved word")
+    await dialog.getByText("新增 1 · 重复 0", { exact: true }).waitFor()
+    await setKeyboard({ height: 365, offsetTop: 18 })
+    await checkImportButtons()
+    const clippedInputHeight = await dialog.locator(".eng-import-body").evaluate((body) => {
+      const input = body.querySelector("textarea")
+      return input.getBoundingClientRect().bottom - body.getBoundingClientRect().bottom
+    })
+    assert.ok(
+      clippedInputHeight <= 1,
+      `The iPad keyboard should leave the full input visible: ${clippedInputHeight}px clipped`,
+    )
+    await page.mouse.click(12, 50)
+    assert.ok(await dialog.isVisible(), "A tap on the backdrop must keep the draft open")
+    await setKeyboard({ height: 250, offsetTop: 18 })
+    const scrolled = await dialog.locator(".eng-import-body").evaluate((body) => {
+      body.scrollTop = body.scrollHeight
+      return body.scrollTop
+    })
+    assert.ok(scrolled > 0, "In a short viewport, the form body can scroll")
+    await checkImportButtons()
+    await closeImport.click()
+    await dialog.waitFor({ state: "hidden" })
+    await setKeyboard(null)
+    assert.equal(routes.filter((route) => route === "wordbook-import").length, importBefore)
+
+    await button("批量录入").click()
     await dialog
       .getByRole("textbox", { name: "英文单词" })
       .fill("BAT\nred pencil\napple\nAPPLE\ndiscard")
     await dialog.getByText("新增 3 · 重复 2", { exact: true }).waitFor()
-    await dialog.getByRole("button", { name: "保存单词", exact: true }).click()
+    await setKeyboard({ height: 365, offsetTop: 18 })
+    await checkImportButtons()
+    await saveWords.click()
+    await dialog.waitFor({ state: "hidden" })
+    await setKeyboard(null)
     await input("选中 apple").waitFor()
     const spellings = app.locator("tbody .elw-spelling")
     assert.deepEqual(await spellings.allTextContents(), ["red pencil", "apple", "discard", "bat"])
+    const statuses = ["生词", "学习中", "会读", "会写"]
+    for (const source of ["red pencil", "apple", "discard"]) await waitForStatus(source, "生词")
+    await waitForStatus("bat", "会写")
+    await checkStatusChoices(batStatus, statuses, [4])
     const printCount = (source) =>
       app
         .getByRole("row")
         .filter({ has: page.getByText(source, { exact: true }) })
         .locator(".elw-print-count")
     assert.ok(await app.getByRole("columnheader", { name: "打印次数", exact: true }).isVisible())
+    assert.equal(await app.getByRole("columnheader", { name: "音标", exact: true }).count(), 0)
+    assert.ok(await app.getByRole("columnheader", { name: "中文翻译", exact: true }).isVisible())
+    const headerXs = async () =>
+      page.evaluate(() =>
+        [...document.querySelectorAll(".elw-table thead th")].map((th) =>
+          Math.round(th.getBoundingClientRect().x),
+        ),
+      )
+    const wordBox = async () =>
+      page.evaluate(() => {
+        const column = document
+          .querySelector(".elw-table thead .elw-word-column")
+          .getBoundingClientRect()
+        const text = document
+          .querySelector(".elw-table button.elw-spelling")
+          .getBoundingClientRect()
+        return {
+          x: Math.round(column.x),
+          width: Math.round(column.width),
+          textX: Math.round(text.x),
+        }
+      })
+    const rowHeights = async () =>
+      page.evaluate(() =>
+        [...document.querySelectorAll(".elw-table tbody tr")].map((row) =>
+          Math.round(row.getBoundingClientRect().height),
+        ),
+      )
+    const beforeHide = { xs: await headerXs(), word: await wordBox(), rows: await rowHeights() }
+    await app.getByRole("switch", { name: "显示中文翻译" }).click()
+    assert.equal(await app.getByRole("columnheader", { name: "中文翻译", exact: true }).count(), 0)
+    assert.equal(await app.locator(".elw-gloss-text").count(), 0)
+    const afterHide = { xs: await headerXs(), word: await wordBox(), rows: await rowHeights() }
+    assert.deepEqual(afterHide.rows, beforeHide.rows, "no row may change height when the gloss column hides")
+    assert.deepEqual(afterHide.xs, beforeHide.xs, "column positions should stay fixed")
+    assert.deepEqual(afterHide.word, beforeHide.word, "word width and position should stay fixed")
+    await app.getByRole("switch", { name: "显示中文翻译" }).click()
+    assert.ok(await app.getByRole("columnheader", { name: "中文翻译", exact: true }).isVisible())
+    assert.ok((await app.locator(".elw-gloss").count()) > 0)
     assert.equal(await printCount("bat").textContent(), "0")
     assert.equal(await printCount("apple").textContent(), "0")
-    const appleRead = skillSwitch("会读 apple")
-    const appleWrite = skillSwitch("会写 apple")
-    assert.equal(await app.getByRole("switch").count(), 8)
-    assert.equal(await appleRead.getAttribute("aria-checked"), "false")
-    assert.equal(await appleWrite.getAttribute("aria-checked"), "false")
-    assert.notEqual(
-      await appleRead.evaluate((element) => getComputedStyle(element).backgroundColor),
-      await batRead.evaluate((element) => getComputedStyle(element).backgroundColor),
-    )
+    const appleStatus = wordStatus("apple")
+    assert.equal(await app.getByRole("switch").count(), 1)
+    assert.equal(await app.locator("tbody").getByRole("radiogroup").count(), 4)
     const workspace = await app.boundingBox()
     const table = await app.getByRole("table").boundingBox()
     assert.ok(table.width > workspace.width * 0.9, `Word book table width was ${table.width}px`)
     assert.ok(Math.abs(table.x - (await button("返回英语学习").boundingBox()).x) < 2)
-    const spelling = await app.getByText("apple", { exact: true }).boundingBox()
-    const readBox = await appleRead.boundingBox()
-    const writeBox = await appleWrite.boundingBox()
-    const wordGap = readBox.x - spelling.x - spelling.width
-    assert.ok(wordGap < originalViewport.width * 0.45, `Word-to-reading gap was ${wordGap}px`)
-    assert.ok(readBox.x + readBox.width < writeBox.x)
+    const wordColumn = await app.getByRole("columnheader", { name: "单词", exact: true }).boundingBox()
+    const glossColumn = await app.getByRole("columnheader", { name: "中文翻译", exact: true }).boundingBox()
+    const statusColumn = await app.getByRole("columnheader", { name: "状态", exact: true }).boundingBox()
+    assert.ok(
+      wordColumn.width <= table.width * 0.2 && wordColumn.width < statusColumn.width,
+      `Word column ${wordColumn.width}px was too wide for the ${table.width}px table`,
+    )
+    assert.ok(glossColumn.width > wordColumn.width, "the translation should have room for phrases")
+    assert.ok(
+      glossColumn.width < table.width * (tablet ? 0.34 : 0.43),
+      `Translation column ${glossColumn.width}px was too wide for the ${table.width}px table`,
+    )
+    const statusButtons = await appleStatus.getByRole("radio").all()
+    for (const radio of statusButtons) {
+      const { width } = await radio.boundingBox()
+      assert.ok(width >= 52, `Desktop status choice hit area was only ${width}px wide`)
+    }
     const searchBox = await app.locator(".elw-search").boundingBox()
-    const readFilter = input("按会读筛选")
-    const writeFilter = input("按会写筛选")
-    const filterBox = await readFilter.boundingBox()
+    const statusFilter = app.getByRole("radiogroup", { name: "按状态筛选", exact: true })
+    const filterChoices = ["全部", ...statuses]
+    const filterBy = (name) => statusChoice(statusFilter, name).click()
+    const filterBox = await statusFilter.boundingBox()
     assert.ok(
       Math.abs(center(searchBox) - center(filterBox)) < 6,
       `Search and filter alignment at ${center(searchBox)} and ${center(filterBox)}`,
     )
+    await checkStatusChoices(statusFilter, filterChoices, [5])
+    await statusChoice(statusFilter, "全部").press("ArrowRight")
+    assert.ok(await statusChoice(statusFilter, "生词").isChecked())
+    assert.deepEqual(await spellings.allTextContents(), ["red pencil", "apple", "discard"])
+    await filterBy("会写")
+    assert.deepEqual(await spellings.allTextContents(), ["bat"])
 
-    const skillRoute = "**/english-learning/runtime/wordbook-mastery"
+    const statusRoute = "**/english-learning/runtime/wordbook-mark"
     const savedFrom = routes.length
     let releaseSave
     const waitForRelease = new Promise((resolve) => {
       releaseSave = resolve
     })
     await page.route(
-      skillRoute,
+      statusRoute,
       async (route) => {
         await waitForRelease
         await route.continue()
@@ -223,52 +377,50 @@ async function main() {
       { times: 1 },
     )
     try {
-      await batWrite.click()
-      await app
-        .getByRole("switch", { name: "会写 bat", exact: true, checked: false, disabled: true })
-        .waitFor()
-      assert.ok(await batRead.isEnabled())
-      await appleWrite.click()
-      await waitForSkill("会写 apple", true)
-      assert.equal(await batWrite.isEnabled(), false)
+      await statusChoice(batStatus, "学习中").click()
+      await batStatus.getByRole("radio", { name: "学习中", checked: true, disabled: true }).waitFor()
+      assert.equal(await batStatus.getByRole("radio", { disabled: true }).count(), 4)
+      assert.deepEqual(await spellings.allTextContents(), ["bat"])
+      await filterBy("全部")
+      await statusChoice(appleStatus, "会写").click()
+      await waitForStatus("apple", "会写")
+      await filterBy("会写")
+      assert.deepEqual(await spellings.allTextContents(), ["apple", "bat"])
     } finally {
       releaseSave()
     }
-    await waitForSkill("会写 bat", false)
-    assert.equal(await batRead.getAttribute("aria-checked"), "true")
-    await batWrite.press("Space")
-    await waitForSkill("会写 bat", true)
-    assert.equal(
-      await page.evaluate(() => document.activeElement?.getAttribute("aria-label")),
-      "会写 bat",
-    )
-    await skillSwitch("会读 red pencil").click()
-    await waitForSkill("会读 red pencil", true)
-    assert.equal(await skillSwitch("会写 red pencil").getAttribute("aria-checked"), "false")
+    await batStatus.waitFor({ state: "hidden" })
+    assert.deepEqual(await spellings.allTextContents(), ["apple"])
+    await filterBy("学习中")
+    assert.deepEqual(await spellings.allTextContents(), ["bat"])
+    await input("全选当前结果").check()
+    await statusChoice(batStatus, "会写").click()
+    await batStatus.waitFor({ state: "hidden" })
+    await filterBy("生词")
+    assert.deepEqual(await spellings.allTextContents(), ["red pencil", "discard"])
+    await statusChoice(wordStatus("red pencil"), "会读").click()
+    await wordStatus("red pencil").waitFor({ state: "hidden" })
+    assert.deepEqual(await spellings.allTextContents(), ["discard"])
+    await filterBy("会读")
+    assert.deepEqual(await spellings.allTextContents(), ["red pencil"])
+    await filterBy("会写")
+    await input("搜索单词").fill("App")
+    assert.deepEqual(await spellings.allTextContents(), ["apple"])
 
-    const failure = "测试：开关暂时无法保存"
+    const failure = "测试：状态暂时无法保存"
     await page.route(
-      skillRoute,
+      statusRoute,
       (route) => route.fulfill({ status: 400, json: { error: failure } }),
       { times: 1 },
     )
-    await appleRead.click()
+    await statusChoice(appleStatus, "会读").click()
     await page.getByText(failure, { exact: true }).waitFor()
-    await waitForSkill("会读 apple", false)
-    assert.equal(await appleRead.getAttribute("aria-checked"), "false")
-    assert.equal(await appleWrite.getAttribute("aria-checked"), "true")
-    assert.deepEqual(routes.slice(savedFrom), Array(5).fill("wordbook-mastery"))
-    await readFilter.selectOption("yes")
-    await writeFilter.selectOption("no")
-    await input("选中 red pencil").waitFor()
-    assert.equal(await app.locator("tbody tr").count(), 1)
-    await writeFilter.selectOption("yes")
-    await input("选中 bat").waitFor()
-    assert.equal(await app.locator("tbody tr").count(), 1)
-    await input("全选当前结果").check()
-    await readFilter.selectOption("")
-    await writeFilter.selectOption("")
-    await input("搜索单词").fill("App")
+    await waitForStatus("apple", "会写")
+    assert.deepEqual(
+      routes.slice(savedFrom).filter((route) => route !== "wordbook"),
+      Array(5).fill("wordbook-mark"),
+    )
+    await filterBy("全部")
     await input("选中 apple").check()
     await input("搜索单词").fill("")
     const wordActionStyle = await button("操作 apple").evaluate((node) => ({
@@ -282,6 +434,22 @@ async function main() {
     const mobileSearch = await app.locator(".elw-search").boundingBox()
     const mobileTable = await app.getByRole("table").boundingBox()
     assert.ok(Math.abs(mobileSearch.width - mobileTable.width) < 2)
+    const mobileList = app.getByRole("region", { name: "单词列表", exact: true })
+    assert.equal(await mobileList.evaluate((node) => node.scrollWidth - node.clientWidth), 0)
+    await checkStatusChoices(statusFilter, filterChoices, [5])
+    await checkStatusChoices(batStatus, statuses, [2, 2])
+    const mobileHeights = await rowHeights()
+    await app.getByRole("switch", { name: "显示中文翻译" }).click()
+    assert.deepEqual(await rowHeights(), mobileHeights)
+    await app.getByRole("switch", { name: "显示中文翻译" }).click()
+    await filterBy("会读")
+    await waitForStatus("red pencil", "会读")
+    await filterBy("全部")
+    const mobileFirstRow = await app.locator("tbody tr").first().boundingBox()
+    assert.ok(
+      mobileFirstRow.height < 130,
+      `Mobile word row height was ${mobileFirstRow.height}px`,
+    )
     await checkHeader("返回英语学习", "单词书")
     assert.ok((await button("返回英语学习").boundingBox()).width >= 44)
     await page.screenshot({ path: path.join(dir, "word-book-mobile.png") })
@@ -600,14 +768,10 @@ async function main() {
     await page.reload()
     await nav.click()
     await wordBook.click()
-    await batRead.waitFor()
-    assert.equal(await batRead.getAttribute("aria-checked"), "true")
-    assert.equal(await batWrite.getAttribute("aria-checked"), "true")
-    assert.equal(await skillSwitch("会读 red pencil").getAttribute("aria-checked"), "true")
-    assert.equal(await skillSwitch("会写 red pencil").getAttribute("aria-checked"), "false")
-    assert.equal(await skillSwitch("会读 green apple").getAttribute("aria-checked"), "false")
-    assert.equal(await skillSwitch("会写 green apple").getAttribute("aria-checked"), "true")
-    assert.equal(await skillSwitch("会读 discard").count(), 0)
+    await waitForStatus("bat", "会写")
+    await waitForStatus("red pencil", "会读")
+    await waitForStatus("green apple", "会写")
+    assert.equal(await wordStatus("discard").count(), 0)
     assert.deepEqual(await spellings.allTextContents(), ["red pencil", "green apple", "bat"])
     assert.equal(await printCount("green apple").textContent(), "2")
     assert.equal(await printCount("red pencil").textContent(), "2")
@@ -767,8 +931,35 @@ async function main() {
     await dialogue.waitFor()
 
     await sentenceSearch.fill("")
-    await markChoice(singleCard, "需加强").check()
+    const markRoute = "**/english-learning/runtime/sentence-mark"
+    const beforeMarks = routes.length
+    const markFailure = "测试：句子标记暂时无法保存"
+    let releaseMark
+    const delayedMark = new Promise((resolve) => {
+      releaseMark = resolve
+    })
+    // Keep interception active until both requests finish, including the delayed one.
+    await page.route(markRoute, async (route) => {
+      if (route.request().postDataJSON().mark === "已学会") {
+        return route.fulfill({ status: 400, json: { error: markFailure } })
+      }
+      await delayedMark
+      await route.continue()
+    })
+    try {
+      await markChoice(singleCard, "需加强").check()
+      assert.equal(await markOf(singleCard).getAttribute("aria-disabled"), "true")
+      assert.equal(await markOf(dialogue).getAttribute("aria-disabled"), "false")
+      await markChoice(dialogue, "已学会").click()
+      await page.getByText(markFailure, { exact: true }).waitFor()
+      assert.ok(await markChoice(dialogue, "待练习").isChecked())
+      assert.ok(await markChoice(singleCard, "需加强").isChecked())
+      assert.equal(await markOf(singleCard).getAttribute("aria-disabled"), "true")
+    } finally {
+      releaseMark()
+    }
     await singleCard.waitFor({ state: "hidden" })
+    await page.unroute(markRoute)
     assert.equal(await sentenceCards.count(), 1)
     assert.ok(await filterChoice("待练习").isChecked())
     await filterChoice("需加强").check()
@@ -780,6 +971,10 @@ async function main() {
     await markChoice(singleCard, "需加强").press("ArrowRight")
     await singleCard.locator('.eng-sentence-marks[aria-disabled="false"]').waitFor()
     assert.ok(await markChoice(singleCard, "已学会").isChecked())
+    assert.deepEqual(
+      routes.slice(beforeMarks).filter((route) => route !== "wordbook"),
+      Array(3).fill("sentence-mark"),
+    )
     assert.deepEqual(await markStyle(singleCard, "已学会"), practiceMarkStyle)
     assert.ok(
       await markChoice(singleCard, "已学会").evaluate((node) => node === document.activeElement),
@@ -969,12 +1164,144 @@ async function main() {
       "wordbook-delete",
       "wordbook-edit",
       "wordbook-import",
-      "wordbook-mastery",
+      "wordbook-mark",
       "wordbook-print",
     ])
+    const longBook = Array.from({ length: 170 }, (_, index) => ({
+      id: `sample-${index + 1}`,
+      source: `sample word ${index + 1}`,
+      gloss: "用于检查长列表滚动的中文释义。".repeat(4),
+      mark: "生词",
+      printed: 0,
+      version: 1,
+    }))
+    await page.route("**/english-learning/runtime/wordbook", (route) =>
+      route.fulfill({ json: { ok: true, data: { words: longBook, nextCursor: null } } }),
+    )
+    await page.route("**/english-learning/runtime/wordbook-detail", (route) =>
+      route.fulfill({ json: { ok: true, data: { state: "missing", suggestions: [] } } }),
+    )
+    await page.setViewportSize(originalViewport)
+    await page.reload()
+    await nav.click()
+    await wordBook.click()
+    await waitForStatus("sample word 1", "生词")
+    const mountedRows = wordList.locator("tbody tr[data-word-id]")
+    const initialRows = await mountedRows.count()
+    assert.ok(initialRows <= 56, `${initialRows} rows mounted at the start of a 170-word list`)
+    assert.equal(await wordList.getByRole("table").getAttribute("aria-rowcount"), "171")
+    await input("全选当前结果").check()
+    await app.getByText("已选 170 个", { exact: true }).waitFor()
+    const height = await wordList.evaluate((node) => node.scrollHeight)
+    await wordList.evaluate(async (node) => {
+      const distance = node.scrollHeight - node.clientHeight
+      for (let step = 1; step <= 18; step++) {
+        await new Promise((resolve) => requestAnimationFrame(resolve))
+        node.scrollTop = distance * step / 18
+      }
+    })
+    await waitForStatus("sample word 170", "生词")
+    assert.equal(await wordStatus("sample word 1").count(), 0)
+    assert.ok(await input("选中 sample word 170").isChecked())
+    const bottomRows = await mountedRows.count()
+    assert.ok(bottomRows <= 56, `${bottomRows} rows mounted at the end of a 170-word list`)
+    const bottom = await wordList.evaluate((node) => ({
+      height: node.scrollHeight,
+      offset: node.scrollTop,
+      remaining: node.scrollHeight - node.scrollTop - node.clientHeight,
+    }))
+    assert.equal(bottom.height, height)
+    assert.ok(Math.abs(bottom.remaining) <= 1, "scrolling should reach the end of the word list")
+    await button("sample word 170").click()
+    await page.getByText("没有找到这个词条", { exact: true }).waitFor()
+    await button("返回单词书").click()
+    await waitForStatus("sample word 170", "生词")
+    assert.equal(await wordList.evaluate((node) => node.scrollTop), bottom.offset)
+    assert.ok(await button("sample word 170").evaluate((node) => node === document.activeElement))
+    await page.setViewportSize({ width: 768, height: 1024 })
+    await wordList.evaluate((node) => node.scrollTo(0, node.scrollHeight))
+    await waitForStatus("sample word 170", "生词")
+    assert.equal(await wordList.evaluate((node) => node.scrollWidth - node.clientWidth), 0)
+    await input("搜索单词").fill("sample word 1")
+    await waitForStatus("sample word 1", "生词")
+    await app.getByText("82 / 170 个单词", { exact: true }).waitFor()
+    await wordList.evaluate((node) => node.scrollTo(0, node.scrollHeight))
+    await waitForStatus("sample word 169", "生词")
+    console.log(`Long word list mounted ${initialRows} rows at the start and ${bottomRows} at the end of 170.`)
+
+    // An exhausted ticket stays blank. Only the other two words should drive polling.
+    let polls = 0
+    let manualGloss = ""
+    let imported = false
+    const bookRoute = "**/english-learning/runtime/wordbook"
+    await page.unroute(bookRoute)
+    await page.route(bookRoute, (route) => {
+      polls++
+      const words = [
+        { ...longBook[0], gloss: manualGloss },
+        { ...longBook[1], ...(polls < 2 ? { gloss: "", glossPollAfter: 5 } : { gloss: "首次补全" }) },
+        { ...longBook[2], ...(polls < 3 ? { gloss: "", glossPollAfter: 35 } : { gloss: "重试成功" }) },
+      ]
+      if (imported) {
+        words.push({
+          ...longBook[3],
+          ...(polls === 5 ? { gloss: "", glossPollAfter: 5 } : { gloss: "新词补全" }),
+        })
+      }
+      return route.fulfill({ json: { ok: true, data: { words, nextCursor: null } } })
+    })
+    await page.clock.install()
+    await page.setViewportSize(originalViewport)
+    await page.reload()
+    await nav.click()
+    await wordBook.click()
+    await waitForStatus("sample word 1", "生词")
+    assert.equal(polls, 1)
+    async function expectNoPoll() {
+      // Wait for browser network events too, since the mock clock only advances JS timers.
+      const unexpected = page.waitForRequest(bookRoute, { timeout: 500 }).catch((error) => {
+        if (error.name !== "TimeoutError") throw error
+      })
+      await page.clock.fastForward(20000)
+      assert.equal((await unexpected)?.url(), undefined)
+    }
+    await page.clock.fastForward(6000)
+    await app.locator(".elw-gloss-text", { hasText: "首次补全" }).waitFor()
+    await expectNoPoll()
+    assert.equal(polls, 2, "do not refresh during retry backoff")
+    await page.clock.fastForward(20000)
+    await app.locator(".elw-gloss-text", { hasText: "重试成功" }).waitFor()
+    await expectNoPoll()
+    assert.equal(polls, 3, "a blank word with no pending work must not keep polling alive")
+
+    await page.route("**/english-learning/runtime/wordbook-detail", (route) => {
+      manualGloss = "手动查询成功"
+      const data = {
+        state: "matched", commonMeanings: [{ pos: "", zh: manualGloss }],
+        phones: [], readings: [], senses: [], summaries: [], examples: [], forms: [], phrases: [],
+      }
+      return route.fulfill({ json: { ok: true, data } })
+    })
+    await button("sample word 1").click()
+    await app.locator(".eld-summary", { hasText: "手动查询成功" }).waitFor()
+    await button("返回单词书").click()
+    await app.locator(".elw-gloss-text", { hasText: "手动查询成功" }).waitFor()
+    assert.equal(polls, 4)
+    await page.route("**/english-learning/runtime/wordbook-import", (route) => {
+      imported = true
+      return route.fulfill({ json: { ok: true, data: { created: 1, existing: 0 } } })
+    })
+    await button("批量录入").click()
+    await dialog.getByRole("textbox", { name: "英文单词" }).fill("sample word 4")
+    await dialog.getByRole("button", { name: "保存单词", exact: true }).click()
+    await waitForStatus("sample word 4", "生词")
+    await page.clock.fastForward(6000)
+    await app.locator(".elw-gloss-text", { hasText: "新词补全" }).waitFor()
+    assert.equal(polls, 6, "importing a word should restart polling")
+    console.log("Gloss polling passed: backoff, stop, manual recovery and new import.")
     assert.deepEqual(errors, [])
     console.log(
-      "English learning acceptance passed: sentence filters, printing and pagination, editing, deletion, marks, and A4 worksheets.",
+      "English learning acceptance passed: word statuses, sentence filters, printing and pagination, editing, deletion, and A4 worksheets.",
     )
   } finally {
     await browser.close()

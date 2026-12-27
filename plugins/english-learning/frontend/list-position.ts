@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type RefObject } from "react"
+import { useCallback, useLayoutEffect, useRef, type RefObject } from "react"
 
 export type WorkspaceViewport = RefObject<HTMLDivElement | null>
 
@@ -11,9 +11,9 @@ export function useListPosition(
   const wasInDetail = useRef(false)
   const headingRef = useRef<HTMLHeadingElement>(null)
 
-  function captureListPosition() {
+  const captureListPosition = useCallback(() => {
     position.current = listViewport.current?.scrollTop ?? 0
-  }
+  }, [listViewport])
 
   useLayoutEffect(() => {
     if (wasInDetail.current === inDetail) return

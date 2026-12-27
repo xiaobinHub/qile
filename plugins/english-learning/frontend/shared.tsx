@@ -7,11 +7,14 @@ export function wordMarkLabel(mark: WordMark | "待练习") {
   // Keep the saved value for existing mastered words.
   return mark === "已学会" ? "学会了" : mark
 }
+export const wordStatuses = ["生词", "学习中", "会读", "会写"] as const
+export type WordStatus = (typeof wordStatuses)[number]
 export type Word = {
   id: string
   source: string
-  canRead: boolean
-  canWrite: boolean
+  gloss: string
+  glossPollAfter?: number
+  mark: WordStatus
   version: number
   printed: number
   importOrder?: { at: string; batchId: string; index: number }
@@ -129,7 +132,10 @@ export async function invoke<T>(
     ? {
         method: "POST" as const,
         body:
-          route === "library" || route === "wordbook" || route === "sentences"
+          route === "library" ||
+          route === "wordbook" ||
+          route === "sentences" ||
+          route === "wordbook-detail"
             ? body
             : { operationId: operationId(), ...body },
       }

@@ -43,6 +43,47 @@
 .eng-field textarea {
   resize: vertical;
 }
+.eng-import-dialog[data-slot="dialog-content"] {
+  --eng-import-height: var(--app-visible-height, 100dvh);
+  display: flex;
+  flex-direction: column;
+  gap: clamp(0.75rem, calc(var(--eng-import-height) * 0.035), 1rem);
+  padding-block: clamp(1rem, calc(var(--eng-import-height) * 0.04), 1.5rem);
+  overflow: hidden;
+  transition-property: opacity, box-shadow;
+}
+.eng-import-dialog > :is([data-slot="dialog-header"], [data-slot="dialog-footer"]) {
+  flex: none;
+}
+.eng-import-dialog > [data-slot="dialog-header"] {
+  padding-inline-end: 2.5rem;
+}
+.eng-import-body {
+  display: grid;
+  align-content: start;
+  gap: clamp(0.625rem, calc(var(--eng-import-height) * 0.03), 1rem);
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* Leave room for the input focus ring at the scrollport edge. */
+  padding: 0.25rem;
+  margin: -0.25rem;
+}
+.eng-import-body textarea {
+  font-size: 1rem;
+  max-height: max(4.5rem, calc(var(--eng-import-height) * 0.25));
+}
+.eng-import-footer[data-slot="dialog-footer"] {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+}
+.eng-import-footer > .eng-muted {
+  margin-inline-end: auto;
+}
+.eng-import-footer > button {
+  flex-shrink: 0;
+}
 .eng-muted,
 .eng-empty {
   color: var(--text-secondary);
