@@ -3,7 +3,7 @@ import { ArrowRight } from "lucide-react"
 import { Button } from "@shared/components/ui/button"
 import sentenceArtwork from "./artwork/sentences.webp?inline"
 import wordArtwork from "./artwork/wordbook.webp?inline"
-import { useWordPrintRecords, Words, type WordSkill } from "./words"
+import { useWordPrintRecords, Words } from "./words"
 import { useEntryField } from "./entry-field"
 import { ImportDialog } from "./import-dialog"
 import { PageHeading } from "./page-heading"
@@ -85,11 +85,7 @@ export function App({ context }: { context: Context }) {
   const [page, setPage] = useState<Page>("home")
   const [importing, setImporting] = useState(false)
   const wordBook = useEntries(context, readWordBook, page === "words")
-  const wordSkills = useEntryField<Word, WordSkill>(
-    context,
-    "wordbook-mastery",
-    wordBook.patchEntry,
-  )
+  const wordMarks = useEntryField<Word, "mark">(context, "wordbook-mark", wordBook.patchEntry)
   const wordPrintRecords = useWordPrintRecords(context, wordBook.refresh)
   const sentenceBook = useEntries(context, readSentences, page === "sentences")
   const sentenceMarks = useEntryField<Sentence, "mark">(
@@ -175,7 +171,7 @@ export function App({ context }: { context: Context }) {
               <Words
                 context={context}
                 words={wordBook.entries}
-                skills={wordSkills}
+                marks={wordMarks}
                 recordPrint={wordPrintRecords.record}
                 refresh={wordBook.refresh}
                 viewport={viewport}

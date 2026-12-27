@@ -26,6 +26,8 @@ WORD_BOOK_PAGE_SIZE = 250
 PAGE_BYTES = 1024 * 1024 - 8192
 MAX_PRINT_WORDS = 100
 WORD_SKILL_KEYS = ('canRead', 'canWrite')
+WORD_STATUS_MINOR = 16
+WORD_STATUS_MARKS = {'生词': '待学习', '学习中': '学习中', '会读': '学习中', '会写': '已学会'}
 BOOK_ACTIONS = {
     'wordbook-mark': ('word', 'mark'), 'wordbook-edit': ('word', 'edit'),
     'wordbook-mastery': ('word', 'mastery'),
@@ -137,6 +139,18 @@ def word_skills(mark, can_read, can_write):
             'canWrite': can_write if type(can_write) is bool else mastered}
 
 
+def supports_word_status(scope):
+    return scope['manifest']['platformApi']['minMinor'] >= WORD_STATUS_MINOR
+
+
+def word_status(mark, skills):
+    if skills['canWrite']:
+        return '会写'
+    if skills['canRead']:
+        return '会读'
+    return '学习中' if mark in ('学习中', '重点练习', '已学会') else '生词'
+
+
 def _row_display(brief, common):
     # Cached rows carry the stamped projection; older rows derive it from stored data.
     if isinstance(brief, dict):
@@ -175,13 +189,16 @@ def wordbook(cur, scope, body):
     rows = cur.fetchall()
     words = []
     missing = []
+    single_status = supports_word_status(scope)
     for (key, source, mark, version, can_read, can_write, printed, imported_at, import_id, import_index,
          cache_id, brief, common) in rows[:WORD_BOOK_PAGE_SIZE]:
         gloss = _row_display(brief, common)
         if cache_id is None:
             missing.append({'id': key, 'version': version})
-        words.append({'id': key, 'source': source, 'mark': mark if mark in WORD_MARKS else WORD_MARKS[0],
-                      'version': version, **word_skills(mark, can_read, can_write), 'printed': printed or 0,
+        skills = word_skills(mark, can_read, can_write)
+        state = ({'mark': word_status(mark, skills)} if single_status else
+                 {'mark': mark if mark in WORD_MARKS else WORD_MARKS[0], **skills})
+        words.append({'id': key, 'source': source, **state, 'version': version, 'printed': printed or 0,
                       'gloss': gloss,
                       'importOrder': {'at': imported_at.astimezone(timezone.utc).isoformat(timespec='microseconds'),
                                       'batchId': import_id, 'index': import_index}})
@@ -311,12 +328,19 @@ def item_action(cur, scope, action, body, op, *, expected_kind=None):
     if action == 'mark':
         valid('mark' in body or 'paused' in body)
         if 'mark' in body:
-            valid(body['mark'] in (WORD_MARKS if item['kind'] == 'word' else DIALOGUE_MARKS))
-            item['mark'] = body['mark']
+            mark = body['mark']
+            if expected_kind == 'word' and supports_word_status(scope):
+                valid(isinstance(mark, str) and mark in WORD_STATUS_MARKS, '请选择一个单词状态。')
+                # Keep the saved format readable by earlier package and host versions.
+                item.update(mark=WORD_STATUS_MARKS[mark], canRead=mark == '会读', canWrite=mark == '会写')
+            else:
+                valid(mark in (WORD_MARKS if item['kind'] == 'word' else DIALOGUE_MARKS))
+                item['mark'] = mark
         if 'paused' in body:
             valid(type(body['paused']) is bool)
             item['paused'] = body['paused']
     elif action == 'mastery':
+        valid(not supports_word_status(scope), '请选择一个单词状态。')
         changes = {key: body[key] for key in WORD_SKILL_KEYS if key in body}
         valid(changes and all(type(value) is bool for value in changes.values()), '请选择是或否。')
         item.update(word_skills(item.get('mark'), item.get('canRead'), item.get('canWrite')))

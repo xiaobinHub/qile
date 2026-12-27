@@ -4,6 +4,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -17,19 +18,24 @@ import { EntryMenu, type EntryChange } from "./entry-menu"
 import { useListPosition, type WorkspaceViewport } from "./list-position"
 import { ListEmptyState } from "./list-empty-state"
 import { PageHeading } from "./page-heading"
-import { invoke, operationId, wordKey, type Context, type Word } from "./shared"
+import {
+  invoke,
+  operationId,
+  wordKey,
+  wordStatuses,
+  type Context,
+  type Word,
+  type WordStatus,
+} from "./shared"
 import { defaultSheet } from "./word-sheet-options"
 import "./words.css"
 
 const WordPrint = lazy(() => import("./word-print"))
 const WordDetail = lazy(() => import("./word-detail"))
 
-const wordSkills = [
-  { key: "canRead", label: "会读" },
-  { key: "canWrite", label: "会写" },
-] as const
-export type WordSkill = (typeof wordSkills)[number]["key"]
-type WordSkills = ReturnType<typeof useEntryField<Word, WordSkill>>
+type WordMarks = ReturnType<typeof useEntryField<Word, "mark">>
+const statusFilters = ["全部", ...wordStatuses] as const
+type StatusFilter = (typeof statusFilters)[number]
 
 export function useWordPrintRecords(context: Context, refresh: () => Promise<void>) {
   const queue = useRef<{ ids: string[]; operationId: string }[]>([])
@@ -66,28 +72,62 @@ export function useWordPrintRecords(context: Context, refresh: () => Promise<voi
   return { record, error, retry: flush }
 }
 
-const WordSkillSwitch = memo(function WordSkillSwitch({
-  id,
-  skill,
+function StatusChoices<Value extends StatusFilter>({
   label,
-  checked,
+  className,
+  choices,
+  selected,
+  saving = false,
+  change,
+}: {
+  label: string
+  className: string
+  choices: readonly Value[]
+  selected: Value
+  saving?: boolean
+  change: (value: Value) => void
+}) {
+  const name = useId()
+  return (
+    <div className={className} role="radiogroup" aria-label={label} aria-disabled={saving}>
+      {choices.map((choice) => (
+        <label key={choice} className="elw-status-option">
+          <input
+            type="radio"
+            name={name}
+            value={choice}
+            checked={selected === choice}
+            disabled={saving}
+            onChange={() => change(choice)}
+          />
+          {choice}
+        </label>
+      ))}
+    </div>
+  )
+}
+
+const WordStatusChoices = memo(function WordStatusChoices({
+  id,
+  source,
+  mark,
   pending,
   save,
 }: {
   id: string
-  skill: WordSkill
-  label: string
-  checked: boolean
-  pending: boolean
-  save: WordSkills["save"]
+  source: string
+  mark: WordStatus
+  pending: WordStatus | undefined
+  save: WordMarks["save"]
 }) {
   return (
-    <Switch
-      className="cursor-pointer align-middle after:-inset-y-3.5 aria-disabled:cursor-wait aria-disabled:opacity-60"
-      aria-label={label}
-      checked={checked}
-      aria-disabled={pending}
-      onCheckedChange={(value) => void save(id, skill, value)}
+    <StatusChoices
+      label={`状态 ${source}`}
+      className="elw-row-status"
+      choices={wordStatuses}
+      selected={pending ?? mark}
+      saving={pending !== undefined}
+      change={(status) => void save(id, "mark", status)}
     />
   )
 })
@@ -95,7 +135,7 @@ const WordSkillSwitch = memo(function WordSkillSwitch({
 export function Words({
   context,
   words,
-  skills,
+  marks,
   recordPrint,
   refresh,
   viewport,
@@ -104,7 +144,7 @@ export function Words({
 }: {
   context: Context
   words: Word[]
-  skills: WordSkills
+  marks: WordMarks
   recordPrint: (ids: string[]) => void
   refresh: () => Promise<void>
   viewport: WorkspaceViewport
@@ -112,7 +152,7 @@ export function Words({
   home: () => void
 }) {
   const [search, setSearch] = useState("")
-  const [skillFilters, setSkillFilters] = useState({ canRead: "", canWrite: "" })
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("全部")
   const [selected, setSelected] = useState(new Set<string>())
   const [sheet, setSheet] = useState<string[]>()
   const [sheetOptions, setSheetOptions] = useState(defaultSheet)
@@ -166,11 +206,9 @@ export function Words({
       words.filter(
         (word) =>
           word.source.toLowerCase().includes(query) &&
-          wordSkills.every(
-            ({ key }) => !skillFilters[key] || word[key] === (skillFilters[key] === "yes"),
-          ),
+          (statusFilter === "全部" || word.mark === statusFilter),
       ),
-    [words, query, skillFilters],
+    [words, query, statusFilter],
   )
   if (detail) {
     return (
@@ -194,6 +232,7 @@ export function Words({
   }
   const checked = visible.filter((word) => selected.has(word.id)).length
   const chosen = words.filter((word) => selected.has(word.id))
+  const glossColumn = showGloss ? "elw-gloss" : "elw-gloss-space"
 
   function select(ids: string[], checked: boolean) {
     setSelected((previous) => {
@@ -267,25 +306,13 @@ export function Words({
                     onChange={(event) => setSearch(event.target.value)}
                   />
                 </label>
-                <div className="elw-skill-filters">
-                  {wordSkills.map(({ key, label }) => (
-                    <label key={key} className="elw-skill-filter">
-                      <span>{label}</span>
-                      <select
-                        aria-label={`按${label}筛选`}
-                        value={skillFilters[key]}
-                        onChange={(event) => {
-                          const value = event.target.value
-                          setSkillFilters((previous) => ({ ...previous, [key]: value }))
-                        }}
-                      >
-                        <option value="">全部</option>
-                        <option value="yes">是</option>
-                        <option value="no">否</option>
-                      </select>
-                    </label>
-                  ))}
-                </div>
+                <StatusChoices
+                  label="按状态筛选"
+                  className="elw-status-filter"
+                  choices={statusFilters}
+                  selected={statusFilter}
+                  change={setStatusFilter}
+                />
               </div>
               <label className="elw-gloss-toggle">
                 <Switch
@@ -347,12 +374,11 @@ export function Words({
                       />
                     </th>
                     <th scope="col" className="elw-word-column">单词</th>
-                    {showGloss && <th scope="col" className="elw-gloss">中文翻译</th>}
-                    {wordSkills.map(({ key, label }) => (
-                      <th key={key} scope="col" className="elw-skill-column">
-                        {label}
-                      </th>
-                    ))}
+                    {/* Reserve the translation space in both visibility states. */}
+                    <th scope="col" className={glossColumn} aria-hidden={!showGloss}>
+                      {showGloss && "中文翻译"}
+                    </th>
+                    <th scope="col" className="elw-status-column">状态</th>
                     <th scope="col" className="elw-print-count">
                       打印次数
                     </th>
@@ -385,32 +411,24 @@ export function Words({
                             setDetailId(word.id)
                           }}
                         >
-                          {word.source}
+                          <span className="elw-spelling-text">{word.source}</span>
                         </button>
                         {showGloss && word.gloss && (
                           <div className="elw-stack-gloss">{word.gloss}</div>
                         )}
                       </td>
-                      {showGloss && (
-                        <td className="elw-gloss">
-                          <div className="elw-gloss-text">{word.gloss}</div>
-                        </td>
-                      )}
-                      {wordSkills.map(({ key, label }) => {
-                        const pending = skills.pendingValue(word.id, key)
-                        return (
-                          <td key={key}>
-                            <WordSkillSwitch
-                              id={word.id}
-                              skill={key}
-                              label={`${label} ${word.source}`}
-                              checked={pending ?? word[key]}
-                              pending={pending !== undefined}
-                              save={skills.save}
-                            />
-                          </td>
-                        )
-                      })}
+                      <td className={glossColumn} aria-hidden={!showGloss}>
+                        {showGloss && <div className="elw-gloss-text">{word.gloss}</div>}
+                      </td>
+                      <td className="elw-status-column">
+                        <WordStatusChoices
+                          id={word.id}
+                          source={word.source}
+                          mark={word.mark}
+                          pending={marks.pendingValue(word.id, "mark")}
+                          save={marks.save}
+                        />
+                      </td>
                       <td className="elw-print-count">{word.printed ?? 0}</td>
                       <td className="elw-menu-column">
                         <EntryMenu

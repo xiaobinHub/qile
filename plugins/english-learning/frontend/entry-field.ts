@@ -5,7 +5,7 @@ import { invoke, message, type Context } from "./shared"
 // value in the list so filters change only after the server accepts the save.
 export function useEntryField<T, Field extends keyof T & string>(
   context: Context,
-  route: "wordbook-mastery" | "sentence-mark",
+  route: "wordbook-mark" | "sentence-mark",
   patchEntry: (id: string, update: (entry: T) => T) => void,
 ) {
   const requests = useRef(new Map<string, T[Field]>())

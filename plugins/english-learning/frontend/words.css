@@ -133,25 +133,78 @@
 .english-learning .elw-toolbar .elw-actions {
   margin-inline-start: auto;
 }
-.english-learning .elw-filters select,
 .english-learning .elw-search {
   font-size: 0.91rem;
 }
-.english-learning .elw-skill-filters,
-.english-learning .elw-skill-filter {
-  display: flex;
-  align-items: center;
-  gap: 0.65rem;
+.english-learning .elw-status-filter,
+.english-learning .elw-row-status {
+  display: grid;
+  gap: 0.125rem;
 }
-.english-learning .elw-skill-filter {
-  gap: 0.375rem;
+.english-learning .elw-status-filter {
+  flex: none;
+  grid-template-columns: repeat(5, auto);
+  padding: 3px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-control);
+  background: var(--card);
+}
+.english-learning .elw-row-status {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  column-gap: 0.5rem;
+}
+.english-learning .elw-status-option {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-block-size: 2.5rem;
+  padding-inline: 0.125rem;
+  border-radius: calc(var(--radius-control) - 2px);
   color: var(--elw-dim);
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
   white-space: nowrap;
+  cursor: pointer;
 }
-.english-learning.elw .elw-skill-filter select {
-  padding-inline: 0.5rem;
-  color: var(--foreground);
+.english-learning .elw-status-filter .elw-status-option {
+  min-block-size: 2.125rem;
+  padding-inline: 0.625rem;
+  font-size: 0.875rem;
+}
+.english-learning .elw-status-option input {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+.english-learning .elw-status-option:has(input:checked) {
+  color: var(--brand-ink);
+  background: color-mix(in srgb, var(--primary) 24%, var(--card));
+  font-weight: 650;
+}
+.english-learning .elw-status-option:has(input:focus-visible) {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.english-learning .elw-status-option:has(input:disabled) {
+  opacity: 0.6;
+  cursor: wait;
+}
+@media (hover: hover) {
+  .english-learning .elw-status-option:has(input:enabled:not(:checked)):hover {
+    color: var(--foreground);
+    background: var(--muted);
+  }
+}
+@media (forced-colors: active) {
+  .english-learning .elw-status-option:has(input:checked) {
+    forced-color-adjust: none;
+    color: HighlightText;
+    background: Highlight;
+  }
 }
 .english-learning .elw-search {
   display: flex;
@@ -235,8 +288,12 @@
   height: 3.875rem;
   border-bottom: 1px solid var(--border);
 }
+.english-learning .elw-table :is(th, td):first-child {
+  width: 2.75rem;
+  padding-inline: 0;
+  text-align: center;
+}
 .english-learning .elw-table th:first-child {
-  width: 2.45rem;
   border-start-start-radius: var(--radius-control);
 }
 .english-learning .elw-table th:last-child {
@@ -275,13 +332,14 @@
   text-decoration-thickness: 1px;
   font-size: 1.09rem;
   font-weight: 650;
+  line-height: 1.2;
 }
 .english-learning.elw button.elw-spelling:hover {
   background: transparent;
   text-decoration-color: var(--brand-ink);
 }
-/* Long translations clamp to two lines everywhere so every row keeps one
-   height and toggling 中文翻译 never makes the list jump. */
+/* Reserve room for two lines of spelling and translation. */
+.english-learning .elw-spelling-text,
 .english-learning .elw-table .elw-gloss-text,
 .english-learning .elw-stack-gloss {
   display: -webkit-box;
@@ -293,24 +351,13 @@
   display: none;
   text-align: start;
   font-size: 0.92rem;
-}
-/* Column widths are percentages summing to 100% so nothing is crushed
-   or overflows at any desktop width. The word column is the one auto
-   column: it absorbs exactly the leftover, i.e. its 30% share while the
-   gloss column shows, and the gloss's width when that column hides —
-   so toggling 中文翻译 never moves any column. */
-.english-learning .elw-table th:first-child {
-  width: 5%;
+  line-height: 1.25;
 }
 .english-learning .elw-table .elw-word-column {
-  width: auto;
+  width: 18%;
 }
-.english-learning .elw-table .elw-skill-column {
-  width: 9%;
-  padding-inline: 0.25rem;
-}
-.english-learning .elw-table .elw-gloss {
-  width: 32%;
+.english-learning .elw-table .elw-status-column {
+  width: 25%;
 }
 .english-learning .elw-gloss-toggle {
   display: flex;
@@ -321,7 +368,7 @@
   white-space: nowrap;
 }
 .english-learning .elw-table .elw-print-count {
-  width: 8%;
+  width: 5.5rem;
   padding-inline: 0.25rem;
   text-align: center;
   white-space: nowrap;
@@ -332,9 +379,9 @@
   white-space: normal;
 }
 .english-learning .elw-table .elw-menu-column {
-  width: 7%;
+  width: 3.75rem;
   padding-inline: 0.25rem;
-  text-align: end;
+  text-align: center;
 }
 .english-learning.elw .elw-mark {
   min-height: 36px;
@@ -360,35 +407,36 @@
     --elw-back-size: 44px;
   }
 }
+@media (max-width: 1200px) {
+  .english-learning .elw-table .elw-status-column {
+    width: 16rem;
+  }
+}
 @media (max-width: 820px) {
   /* A phone-width table cannot fit every column; fold the gloss into the
      word cell instead of crushing it to an unreadable sliver. */
-  .english-learning .elw-table .elw-gloss {
+  .english-learning .elw-table :is(.elw-gloss, .elw-gloss-space) {
     display: none;
   }
   .english-learning .elw-stack-gloss {
     display: -webkit-box;
-    margin-block-start: 0.3rem;
+    margin-block-start: 0.25rem;
   }
   .english-learning .elw-table td {
     /* Word button plus the two clamped stacked gloss lines. */
     height: 6.25rem;
   }
-  .english-learning .elw-table th:first-child {
+  .english-learning .elw-table :is(th, td):first-child {
     width: 2.25rem;
   }
   .english-learning .elw-table .elw-word-column {
     width: auto;
   }
-  .english-learning .elw-table .elw-skill-column {
-    width: 3.5rem;
-  }
   .english-learning .elw-table .elw-print-count {
-    width: 3.5rem;
+    width: 4.5rem;
   }
   .english-learning .elw-table .elw-menu-column {
-    width: 2.5rem;
-    padding-inline: 0;
+    width: 3.125rem;
   }
 }
 @media (max-width: 650px) {
@@ -412,6 +460,13 @@
   .english-learning .elw-search {
     flex: 1;
   }
+  .english-learning .elw-table .elw-status-column {
+    width: 8.5rem;
+    padding-inline: 0.25rem;
+  }
+  .english-learning .elw-row-status {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 @media (max-width: 500px) {
   .english-learning .elw-filters {
@@ -420,9 +475,30 @@
   .english-learning .elw-search {
     flex-basis: 100%;
   }
+  .english-learning .elw-status-filter {
+    flex-basis: 100%;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .english-learning .elw-status-filter .elw-status-option {
+    min-block-size: 2.5rem;
+    padding-inline: 0.125rem;
+  }
   /* Print counts are the least useful column on a phone-width table. */
   .english-learning .elw-table .elw-print-count {
     display: none;
+  }
+  .english-learning .elw-table :is(th, td):first-child {
+    width: 2rem;
+  }
+  .english-learning .elw-table .elw-status-column {
+    width: 40%;
+  }
+  .english-learning .elw-table .elw-menu-column {
+    width: 2.75rem;
+    padding-inline: 0;
+  }
+  .english-learning .elw-row-status {
+    column-gap: 0.375rem;
   }
 }
 @media (max-width: 360px) {
