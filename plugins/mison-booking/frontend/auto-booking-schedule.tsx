@@ -83,8 +83,10 @@ export function AutoBookingSchedule({
   const error = entry?.snapshotId === snapshotId ? entry?.error : undefined
   const loading = !!snapshotId && !current && !error
   const displayed = current ?? (loading ? entry?.snapshot : undefined)
+  const queryFailed = displayed?.teacher.queryFailed === true
   const bookingUnavailable = displayed?.teacher.bookingUnavailable === true
-  const days = (bookingUnavailable ? [] : (displayed?.teacher.days ?? [])).filter(
+  const noSchedule = bookingUnavailable || queryFailed
+  const days = (noSchedule ? [] : (displayed?.teacher.days ?? [])).filter(
     (day) => !targetsOnly || targetDates.includes(day.date),
   )
 
@@ -175,7 +177,7 @@ export function AutoBookingSchedule({
         <div className="mison-auto-schedule-title">
           <h2>排班详情</h2>
           <span>
-            {displayed && !bookingUnavailable
+            {displayed && !noSchedule
               ? `今天起 ${displayed.teacher.days.length} 天`
               : snapshotId
                 ? "排班快照"
@@ -235,7 +237,7 @@ export function AutoBookingSchedule({
           role="tabpanel"
           tabIndex={0}
           aria-labelledby={`${panelId}-${teacher.id}`}
-          data-unavailable={bookingUnavailable || undefined}
+          data-unavailable={noSchedule || undefined}
         >
           {error ? (
             <Notice error>
@@ -342,7 +344,9 @@ export function AutoBookingSchedule({
               </section>
             )
           })}
-          {bookingUnavailable ? (
+          {queryFailed ? (
+            <Empty title="排班查询失败">下一轮会重新检查这位老师的排班。</Empty>
+          ) : bookingUnavailable ? (
             <Empty title="暂时无法预约" icon={<img src={unavailableIllustration} alt="" />} />
           ) : displayed && !days.length ? (
             <p className="mison-auto-no-targets">

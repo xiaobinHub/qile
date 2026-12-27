@@ -20,6 +20,19 @@ def host(context, action, payload=None):
     return bridge(context, 'autoBooking.' + action, payload or {})
 
 
+class TeacherScheduleError(Exception):
+    def __init__(self, *, query_failed):
+        self.query_failed = query_failed
+
+
+def teacher_cannot_teach(error):
+    # This is only used to explain a skipped schedule, never to decide whether to skip it.
+    return read_api.teacher_unavailable(error) or (
+        error.code == 'UPSTREAM_REJECTED'
+        and re.fullmatch(r'该老师由于.+暂时无法授课', str(error).strip().rstrip('。！!')) is not None
+    )
+
+
 class AutoBookingClient(Client):
     """Fresh host admission for every automatic Mison request, including receipts."""
     def __init__(self, context, run_id):
@@ -33,6 +46,19 @@ class AutoBookingClient(Client):
     def call(self, endpoint, body):
         self.admit()
         return super().call(endpoint, body)
+
+    def read_teacher_schedule(self, endpoint, body, parse):
+        # A host admission failure applies to the round, even if it happens here.
+        self.admit()
+        try:
+            return parse(super().call(endpoint, body).get('data'))
+        except AuthError as error:
+            if error.code in STOP_ERRORS or error.code == 'UPSTREAM_RATE_LIMITED':
+                raise
+            raise TeacherScheduleError(query_failed=not teacher_cannot_teach(error)) from None
+        except (ValueError, RecursionError):
+            # Malformed upstream values can also fail during decoding or normalization.
+            raise TeacherScheduleError(query_failed=True) from None
 
     def mutate(self, endpoint, body):
         try:
@@ -168,14 +194,35 @@ def save_progress(context, action, payload):
         raise
 
 
+def teacher_schedule_notes(cursor):
+    notes = []
+    failed = 0
+    for kind, label in (('teacher-unavailable', '暂时无法授课'), ('teacher-query-failed', '排班查询失败')):
+        names = [item['teacherName'][:32] for item in cursor.get('outcomes', []) if item['kind'] == kind]
+        if names:
+            names_label = '、'.join(names[:2])
+            if len(names) > 2:
+                names_label += f'等 {len(names)} 位老师'
+            notes.append(f'{names_label} {label}')
+        if kind == 'teacher-query-failed':
+            failed = len(names)
+    return notes, failed
+
+
 def finish(context, state, cursor, message=None, *, stop=False, retry_after=None):
+    schedule_notes = []
+    all_schedules_failed = False
     if message is None:
         viable = any(datetime.fromisoformat(day + 'T' + start).replace(tzinfo=read_api.TZ) > read_api.now() + timedelta(hours=state['config']['minNoticeHours'])
                      for day in state['config']['dates'] for start in state['config']['weekdaySlots'][str(datetime.fromisoformat(day).isoweekday())])
         none = sum(item['kind'] == 'none' for item in cursor.get('outcomes', []))
         message = f'{none} 个目标日都没有符合条件的时段。' if none else '目标日期已结束。' if not viable else '本轮没有可提交的预约。'
+        schedule_notes, failed = teacher_schedule_notes(cursor)
+        all_schedules_failed = viable and failed > 0 and failed == len(state['config']['teachers'])
         stop = stop or not viable
-    message = round_message(cursor, message)
+    message = '本轮未取得有效排班。' if all_schedules_failed else round_message(cursor, message)
+    if schedule_notes:
+        message += '本轮跳过 ' + '，'.join(schedule_notes) + '。'
     payload = {'runId': state['run']['id'], 'fulfilledDates': cursor.get('occupied', []),
                'holds': cursor.get('holds', {}), 'message': message, 'stop': stop, 'retryAfter': retry_after}
     if cursor.get('consolidated'):
@@ -478,7 +525,7 @@ def get_snapshot(context, body):
         try:
             teacher_info(Client(context), teacher['id'], read_api.now().date().isoformat())
         except AuthError as error:
-            if read_api.teacher_unavailable(error):
+            if teacher_cannot_teach(error):
                 return {**result, 'teacher': {**teacher, 'bookingUnavailable': True}}
     return result
 
@@ -493,26 +540,23 @@ def capture(context, client, state, cursor):
         teacher = config['teachers'][snapshot['teacherIndex']]
         window_days = snapshot.get('window')
         booking_unavailable = False
-        if window_days is None:
-            host(context, 'guard', {'runId': state['run']['id']})
-            try:
-                window_days = client.call('onevoneGetDaysAvailable', {'tid': int(teacher['id']), 'userid': client.userid}).get('data')
-            except AuthError as error:
-                if not read_api.teacher_unavailable(error):
-                    raise
-                window_days, booking_unavailable = [], True
-            if not isinstance(window_days, list) or len(window_days) > 60 or not all(type(value) is int and value in (0, 1) for value in window_days):
-                read_api.schema()
-            snapshot['window'] = window_days
-            snapshot['dayIndex'] = 0
+        query_failed = False
+        query = {'tid': int(teacher['id']), 'userid': client.userid}
         base_date = datetime.fromisoformat(snapshot['baseDate']).date()
         days = []
         try:
-            if not booking_unavailable and not any(window_days) and not snapshot['dayIndex']:
+            if window_days is None:
                 if client.deadline - time.monotonic() < 12:
                     return checkpoint(context, state, cursor)
                 host(context, 'guard', {'runId': state['run']['id']})
-                teacher_info(client, teacher['id'], snapshot['baseDate'])
+                window_days = client.read_teacher_schedule('onevoneGetDaysAvailable', query, schedule_window)
+                snapshot.update(window=window_days, dayIndex=0)
+            if not any(window_days) and not snapshot['dayIndex']:
+                if client.deadline - time.monotonic() < 12:
+                    return checkpoint(context, state, cursor)
+                host(context, 'guard', {'runId': state['run']['id']})
+                client.read_teacher_schedule('onevoneGetTeacherInfo', {**query, 'ddate': snapshot['baseDate']},
+                                             lambda value: validate_teacher_info(value, teacher['id']))
             while snapshot['dayIndex'] < len(window_days):
                 offset = snapshot['dayIndex']
                 day = (base_date + timedelta(days=offset)).isoformat()
@@ -524,15 +568,23 @@ def capture(context, client, state, cursor):
                             return stage_teacher(context, state, cursor, snapshot_id, teacher, days, complete=False)
                         return checkpoint(context, state, cursor)
                     host(context, 'guard', {'runId': state['run']['id']})
-                    days.append({'date': day, 'state': 'ready', 'slots': visible_slots(day_slots(client, teacher['id'], day))})
+                    slots = client.read_teacher_schedule(
+                        'onevoneGetTeacherInfo', {**query, 'ddate': day},
+                        lambda value: day_slots(value, teacher['id'], day, client.userid),
+                    )
+                    days.append({'date': day, 'state': 'ready', 'slots': visible_slots(slots)})
                 snapshot['dayIndex'] += 1
-        except AuthError as error:
-            if not read_api.teacher_unavailable(error):
-                raise
+        except TeacherScheduleError as error:
             booking_unavailable = True
+            query_failed = error.query_failed
+            # Earlier chunks of this teacher's schedule cannot supply candidates this round.
+            if window_days is None:
+                snapshot['window'] = []
             days = []
+            remember(cursor, 'teacher-query-failed' if query_failed else 'teacher-unavailable',
+                     teacherName=teacher['name'])
         result = stage_teacher(context, state, cursor, snapshot_id, teacher, days, complete=True,
-                               booking_unavailable=booking_unavailable)
+                               booking_unavailable=booking_unavailable, query_failed=query_failed)
         if cursor['phase'] == 'matching':
             return result
     mark_snapshot_ready(state, cursor, snapshot_id)
@@ -545,13 +597,16 @@ def mark_snapshot_ready(state, cursor, snapshot_id):
     cursor['phase'] = 'matching'
 
 
-def stage_teacher(context, state, cursor, snapshot_id, teacher, days, *, complete, booking_unavailable=False):
+def stage_teacher(context, state, cursor, snapshot_id, teacher, days, *, complete, booking_unavailable=False,
+                  query_failed=False):
     snapshot = cursor['capture']
     payload = {
         'runId': state['run']['id'], 'teacherId': teacher['id'], 'baseDate': snapshot['baseDate'],
         'dayCount': len(snapshot['window']), 'days': days, 'complete': complete,
         'bookingUnavailable': booking_unavailable,
     }
+    if query_failed:
+        payload['queryFailed'] = True
     if complete:
         snapshot.update(teacherIndex=snapshot['teacherIndex'] + 1, dayIndex=0, window=None)
         if snapshot['teacherIndex'] == len(state['config']['teachers']):
@@ -566,11 +621,20 @@ def visible_slots(slots):
 
 
 
-def day_slots(client, teacher_id, day):
-    value = teacher_info(client, teacher_id, day)
+def schedule_window(value):
+    if not isinstance(value, list) or len(value) > 60 or not all(type(day) is int and day in (0, 1) for day in value):
+        read_api.schema()
+    return value
+
+
+def validate_teacher_info(value, teacher_id):
     if not isinstance(value, dict) or str(value.get('tid')) != str(teacher_id):
         read_api.schema()
-    duration = read_api.teacher(client, value)['lessonMinutes']
+
+
+def day_slots(value, teacher_id, day, user_id):
+    validate_teacher_info(value, teacher_id)
+    duration = read_api.lesson_minutes(value)
     if not duration:
         read_api.schema('美森未返回有效课时时长。')
     slots = []
@@ -579,7 +643,7 @@ def day_slots(client, teacher_id, day):
         if not isinstance(start, str) or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[03]0', start) or type(occupied) is not int:
             read_api.schema()
         stamp = datetime.fromisoformat(day + 'T' + start).replace(tzinfo=read_api.TZ)
-        state = 'unscheduled' if occupied < 0 else 'available' if occupied == 0 else 'mine' if occupied == client.userid else 'occupied'
+        state = 'unscheduled' if occupied < 0 else 'available' if occupied == 0 else 'mine' if occupied == user_id else 'occupied'
         if state == 'available' and stamp <= read_api.now():
             state = 'unscheduled'
         slots.append({'start': start, 'end': (stamp + timedelta(minutes=duration)).strftime('%H:%M'), 'state': state})

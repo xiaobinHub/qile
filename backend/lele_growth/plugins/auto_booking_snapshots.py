@@ -58,9 +58,11 @@ def validate_stage(payload, teacher_ids):
     days = payload.get('days')
     complete = payload.get('complete')
     unavailable = payload.get('bookingUnavailable')
+    query_failed = payload.get('queryFailed', False)
     require(teacher_id in teacher_ids and type(count) is int and 0 <= count <= MAX_DAYS
             and isinstance(days, list) and len(days) <= count
-            and type(complete) is bool and type(unavailable) is bool and (not unavailable or complete and not days),
+            and type(complete) is bool and type(unavailable) is bool and (not unavailable or complete and not days)
+            and type(query_failed) is bool and (not query_failed or unavailable),
             400, '排班快照不正确。', 'VALIDATION_ERROR')
     try:
         dates = set(snapshot_dates(base_date, count))
@@ -107,6 +109,8 @@ AND split_part(record_id, ':', 2) <> ALL(%s)''',
         return
 
     metadata = {field: payload[field] for field in ('baseDate', 'dayCount', 'bookingUnavailable')}
+    if payload.get('queryFailed'):
+        metadata['queryFailed'] = True
     if not metadata['bookingUnavailable']:
         ids = day_ids(prefix, metadata['baseDate'], metadata['dayCount'])
         require(len(read_records(cur, current, ids)) == len(ids), 409, '排班快照尚未采集完整。', 'SNAPSHOT_CHANGED')
@@ -127,6 +131,8 @@ AND split_part(record_id, ':', 2) <> ALL(%s)''',
 
 
 def schedule(cur, current, key, snapshot, teacher, day=None):
+    if teacher.get('queryFailed'):
+        return []
     prefix = record_prefix(key, snapshot['id'], teacher['id'])
     ids = day_ids(prefix, teacher['baseDate'], teacher['dayCount'])
     if day is not None:

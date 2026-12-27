@@ -49,6 +49,7 @@ exports.createAutoBookingFixture = function () {
     failSchedule = false,
     visual = false,
     scheduleSwitch = false,
+    scheduleQueryFailed = false,
     legacy = false,
     minNoticeHours = 25,
     sleep = { enabled: true, start: "23:00", end: "08:00" },
@@ -143,7 +144,8 @@ exports.createAutoBookingFixture = function () {
       }
       status.snapshot = { ...metadata, teachers: [] }
       for (const [index, teacher] of config.teachers.entries()) {
-        const days = Array.from({ length: [16, 2, 17][index] }, (_, day) => ({
+        const queryFailed = index === 2 && scheduleQueryFailed
+        const days = Array.from({ length: queryFailed ? 0 : [16, 2, 17][index] }, (_, day) => ({
           date: addDays(today, day),
           state: index === 0 ? "ready" : "unopened",
           slots: index === 0
@@ -158,7 +160,7 @@ exports.createAutoBookingFixture = function () {
           snapshotId: metadata.id,
           checkedAt: metadata.checkedAt,
           configRevision: metadata.configRevision,
-          teacher: { ...teacher, baseDate: today, days, bookingUnavailable: index === 2 },
+          teacher: { ...teacher, baseDate: today, days, bookingUnavailable: index === 2, queryFailed },
         })
         status.snapshot.teachers.push({ ...teacher, baseDate: today, days: days.length })
       }
@@ -909,7 +911,8 @@ exports.exerciseAutoBooking = async function ({
     }
     for (const viewport of [{ width: 1106, height: 953 }, { width: 390, height: 844 }]) {
       await run(`teacher switch preserves dashboard position at ${viewport.width}px`, async () => {
-        await load({ scheduleSwitch: true, viewport })
+        const scheduleQueryFailed = viewport.width < 600
+        await load({ scheduleSwitch: true, scheduleQueryFailed, viewport })
         await waitForRows("Jenyy", 16)
         await page.evaluate(() => document.fonts.ready.then(() => {}))
         const release = fixture.holdSnapshot("demo-3")
@@ -970,7 +973,10 @@ exports.exerciseAutoBooking = async function ({
 
         await clickTab("Emma")
         await waitForRows("Emma", 0)
-        const unavailable = schedule("Emma").getByText("暂时无法预约", { exact: true })
+        const unavailable = schedule("Emma").getByText(
+          scheduleQueryFailed ? "排班查询失败" : "暂时无法预约",
+          { exact: true },
+        )
         await unavailable.waitFor()
         const empty = await boardPosition()
         assertStable(before, empty)
