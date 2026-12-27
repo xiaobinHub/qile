@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react"
 import { Plus, Printer, Search } from "lucide-react"
 import { Switch } from "@shared/components/ui/switch"
@@ -28,6 +29,7 @@ import {
   type WordStatus,
 } from "./shared"
 import { defaultSheet } from "./word-sheet-options"
+import { useWordListWindow } from "./word-list-window"
 import "./words.css"
 
 const WordPrint = lazy(() => import("./word-print"))
@@ -132,6 +134,78 @@ const WordStatusChoices = memo(function WordStatusChoices({
   )
 })
 
+const WordRow = memo(function WordRow({
+  context,
+  word,
+  index,
+  selected,
+  showGloss,
+  pending,
+  save,
+  select,
+  open,
+  onChoose,
+}: {
+  context: Context
+  word: Word
+  index: number
+  selected: boolean
+  showGloss: boolean
+  pending: WordStatus | undefined
+  save: WordMarks["save"]
+  select: (ids: string[], checked: boolean) => void
+  open: (id: string) => void
+  onChoose: (change: EntryChange) => void
+}) {
+  return (
+    <tr aria-rowindex={index + 2} data-word-id={word.id} data-selected={selected}>
+      <td>
+        <input
+          type="checkbox"
+          aria-label={`选中 ${word.source}`}
+          checked={selected}
+          onChange={(event) => select([word.id], event.target.checked)}
+        />
+      </td>
+      <td>
+        <button
+          type="button"
+          className="elw-spelling"
+          lang="en"
+          data-entry={word.id}
+          title="查看有道词典释义与发音"
+          onClick={() => open(word.id)}
+        >
+          <span className="elw-spelling-text">{word.source}</span>
+        </button>
+        {showGloss && word.gloss && <div className="elw-stack-gloss">{word.gloss}</div>}
+      </td>
+      <td className={showGloss ? "elw-gloss" : "elw-gloss-space"} aria-hidden={!showGloss}>
+        {showGloss && <div className="elw-gloss-text">{word.gloss}</div>}
+      </td>
+      <td className="elw-status-column">
+        <WordStatusChoices
+          id={word.id}
+          source={word.source}
+          mark={word.mark}
+          pending={pending}
+          save={save}
+        />
+      </td>
+      <td className="elw-print-count">{word.printed ?? 0}</td>
+      <td className="elw-menu-column">
+        <EntryMenu context={context} entry={word} label={`操作 ${word.source}`} onChoose={onChoose} />
+      </td>
+    </tr>
+  )
+})
+
+function WordRowSpace({ rows }: { rows: number }) {
+  return (
+    <tr aria-hidden="true" style={{ height: `calc(var(--elw-table-row-height) * ${rows})` }} />
+  )
+}
+
 export function Words({
   context,
   words,
@@ -158,48 +232,49 @@ export function Words({
   const [sheetOptions, setSheetOptions] = useState(defaultSheet)
   const [operation, setOperation] = useState<EntryChange>()
   const [detailId, setDetailId] = useState<string>()
+  const [focusedId, setFocusedId] = useState<string>()
   // Last choice persists so a child who hides answers for self-testing keeps them hidden.
   const [showGloss, setShowGloss] = useState(
     () => localStorage.getItem("english-learning:show-translation") !== "0",
   )
+  const listViewport = useRef<HTMLDivElement>(null)
+  const lastScroll = useRef(-Infinity)
   const wordsRef = useRef(words)
   wordsRef.current = words
   const refreshRef = useRef(refresh)
   refreshRef.current = refresh
   useEffect(() => {
     let ticks = 0
+    let refreshing = false
     const timer = setInterval(() => {
       ticks += 1
       if (ticks > 60) {
         clearInterval(timer)
         return
       }
-      if (document.hidden || context.signal.aborted) return
+      if (document.hidden || context.signal.aborted || !context.isActive() || !listViewport.current) {
+        return
+      }
       const rows = wordsRef.current
       if (rows.length && rows.every((word) => word.gloss)) {
         clearInterval(timer)
         return
       }
-      void refreshRef.current()
+      if (refreshing || performance.now() - lastScroll.current < 350) return
+      refreshing = true
+      void refreshRef.current().finally(() => {
+        refreshing = false
+      })
     }, 5000)
     return () => clearInterval(timer)
-  }, [context.signal])
+  }, [context])
   const detail = detailId ? words.find((word) => word.id === detailId) : undefined
   const returnId = useRef("")
-  const listViewport = useRef<HTMLDivElement>(null)
   const { captureListPosition, headingRef } = useListPosition(
     viewport,
     !!sheet || !!detail,
     listViewport,
   )
-  useLayoutEffect(() => {
-    if (detail || !returnId.current) return
-    const target = listViewport.current?.querySelector<HTMLButtonElement>(
-      `[data-entry="${CSS.escape(returnId.current)}"]`,
-    )
-    target?.focus({ preventScroll: true })
-    returnId.current = ""
-  }, [detail])
   const query = search.trim().toLowerCase()
   const visible = useMemo(
     () =>
@@ -210,6 +285,43 @@ export function Words({
       ),
     [words, query, statusFilter],
   )
+  const { windowed, start, end, measureRow, reset } = useWordListWindow(
+    listViewport,
+    visible.length,
+    !sheet && !detail,
+    lastScroll,
+  )
+  const checked = useMemo(
+    () => visible.filter((word) => selected.has(word.id)).length,
+    [visible, selected],
+  )
+  const chosen = useMemo(() => words.filter((word) => selected.has(word.id)), [words, selected])
+  const select = useCallback((ids: string[], checked: boolean) => {
+    setSelected((previous) => {
+      const next = new Set(previous)
+      for (const id of ids) {
+        if (checked) next.add(id)
+        else next.delete(id)
+      }
+      return next
+    })
+  }, [])
+  const openWord = useCallback(
+    (id: string) => {
+      captureListPosition()
+      returnId.current = id
+      setDetailId(id)
+    },
+    [captureListPosition],
+  )
+  useLayoutEffect(() => {
+    if (detail || !returnId.current) return
+    const target = listViewport.current?.querySelector<HTMLButtonElement>(
+      `[data-entry="${CSS.escape(returnId.current)}"]`,
+    )
+    target?.focus({ preventScroll: true })
+    returnId.current = ""
+  }, [detail])
   if (detail) {
     return (
       <Suspense
@@ -230,19 +342,45 @@ export function Words({
       </Suspense>
     )
   }
-  const checked = visible.filter((word) => selected.has(word.id)).length
-  const chosen = words.filter((word) => selected.has(word.id))
   const glossColumn = showGloss ? "elw-gloss" : "elw-gloss-space"
 
-  function select(ids: string[], checked: boolean) {
-    setSelected((previous) => {
-      const next = new Set(previous)
-      for (const id of ids) {
-        if (checked) next.add(id)
-        else next.delete(id)
-      }
-      return next
-    })
+  const indices = Array.from({ length: end - start }, (_, offset) => start + offset)
+  const retainedId = operation?.entry.id ?? (returnId.current || focusedId)
+  const retainedIndex = windowed && retainedId
+    ? visible.findIndex((word) => word.id === retainedId)
+    : -1
+  if (retainedIndex >= 0 && retainedIndex < start) indices.unshift(retainedIndex)
+  if (retainedIndex >= end) indices.push(retainedIndex)
+  const rows: ReactNode[] = []
+  let nextIndex = 0
+  for (const index of indices) {
+    if (index > nextIndex) rows.push(<WordRowSpace key={`space-${index}`} rows={index - nextIndex} />)
+    const word = visible[index]
+    rows.push(
+      <WordRow
+        key={word.id}
+        context={context}
+        word={word}
+        index={index}
+        selected={selected.has(word.id)}
+        showGloss={showGloss}
+        pending={marks.pendingValue(word.id, "mark")}
+        save={marks.save}
+        select={select}
+        open={openWord}
+        onChoose={setOperation}
+      />,
+    )
+    nextIndex = index + 1
+  }
+  if (nextIndex < visible.length) {
+    rows.push(<WordRowSpace key="space-end" rows={visible.length - nextIndex} />)
+  }
+
+  function rememberFocus(target: EventTarget) {
+    if (!windowed || !(target instanceof Element)) return
+    const id = target.closest<HTMLTableRowElement>("tr[data-word-id]")?.dataset.wordId
+    if (id) setFocusedId(id)
   }
   return (
     <section className={`english-learning elw ${sheet ? "elw-sheet-page" : "elw-wordbook"}`}>
@@ -303,7 +441,10 @@ export function Words({
                     aria-label="搜索单词"
                     placeholder="搜索单词"
                     value={search}
-                    onChange={(event) => setSearch(event.target.value)}
+                    onChange={(event) => {
+                      reset()
+                      setSearch(event.target.value)
+                    }}
                   />
                 </label>
                 <StatusChoices
@@ -311,7 +452,10 @@ export function Words({
                   className="elw-status-filter"
                   choices={statusFilters}
                   selected={statusFilter}
-                  change={setStatusFilter}
+                  change={(status) => {
+                    reset()
+                    setStatusFilter(status)
+                  }}
                 />
               </div>
               <label className="elw-gloss-toggle">
@@ -352,8 +496,16 @@ export function Words({
               role="region"
               aria-label="单词列表"
               tabIndex={0}
+              data-windowed={windowed}
+              onFocusCapture={(event) => rememberFocus(event.target)}
+              onPointerDownCapture={(event) => {
+                if (event.target instanceof Element && event.target.closest(".eng-entry-menu")) {
+                  rememberFocus(event.target)
+                }
+              }}
             >
-              <table className="elw-table">
+              {windowed && <span className="elw-row-metric" ref={measureRow} aria-hidden="true" />}
+              <table className="elw-table" aria-rowcount={windowed ? visible.length + 1 : undefined}>
                 <thead>
                   <tr>
                     <th scope="col">
@@ -387,60 +539,7 @@ export function Words({
                     </th>
                   </tr>
                 </thead>
-                <tbody>
-                  {visible.map((word) => (
-                    <tr key={word.id} data-selected={selected.has(word.id)}>
-                      <td>
-                        <input
-                          type="checkbox"
-                          aria-label={`选中 ${word.source}`}
-                          checked={selected.has(word.id)}
-                          onChange={(event) => select([word.id], event.target.checked)}
-                        />
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="elw-spelling"
-                          lang="en"
-                          data-entry={word.id}
-                          title="查看有道词典释义与发音"
-                          onClick={() => {
-                            captureListPosition()
-                            returnId.current = word.id
-                            setDetailId(word.id)
-                          }}
-                        >
-                          <span className="elw-spelling-text">{word.source}</span>
-                        </button>
-                        {showGloss && word.gloss && (
-                          <div className="elw-stack-gloss">{word.gloss}</div>
-                        )}
-                      </td>
-                      <td className={glossColumn} aria-hidden={!showGloss}>
-                        {showGloss && <div className="elw-gloss-text">{word.gloss}</div>}
-                      </td>
-                      <td className="elw-status-column">
-                        <WordStatusChoices
-                          id={word.id}
-                          source={word.source}
-                          mark={word.mark}
-                          pending={marks.pendingValue(word.id, "mark")}
-                          save={marks.save}
-                        />
-                      </td>
-                      <td className="elw-print-count">{word.printed ?? 0}</td>
-                      <td className="elw-menu-column">
-                        <EntryMenu
-                          context={context}
-                          entry={word}
-                          label={`操作 ${word.source}`}
-                          onChoose={setOperation}
-                        />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
+                <tbody>{rows}</tbody>
               </table>
               {!visible.length && (
                 <ListEmptyState

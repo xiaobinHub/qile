@@ -253,6 +253,10 @@ async function main() {
       `Word column ${wordColumn.width}px was too wide for the ${table.width}px table`,
     )
     assert.ok(glossColumn.width > wordColumn.width, "the translation should have room for phrases")
+    assert.ok(
+      glossColumn.width < table.width * (tablet ? 0.34 : 0.43),
+      `Translation column ${glossColumn.width}px was too wide for the ${table.width}px table`,
+    )
     const statusButtons = await appleStatus.getByRole("radio").all()
     for (const radio of statusButtons) {
       const { width } = await radio.boundingBox()
@@ -1079,6 +1083,67 @@ async function main() {
       "wordbook-mark",
       "wordbook-print",
     ])
+    const longBook = Array.from({ length: 170 }, (_, index) => ({
+      id: `sample-${index + 1}`,
+      source: `sample word ${index + 1}`,
+      gloss: "用于检查长列表滚动的中文释义。".repeat(4),
+      mark: "生词",
+      printed: 0,
+      version: 1,
+    }))
+    await page.route("**/english-learning/runtime/wordbook", (route) =>
+      route.fulfill({ json: { ok: true, data: { words: longBook, nextCursor: null } } }),
+    )
+    await page.route("**/english-learning/runtime/wordbook-detail", (route) =>
+      route.fulfill({ json: { ok: true, data: { state: "missing", suggestions: [] } } }),
+    )
+    await page.setViewportSize(originalViewport)
+    await page.reload()
+    await nav.click()
+    await wordBook.click()
+    await waitForStatus("sample word 1", "生词")
+    const mountedRows = wordList.locator("tbody tr[data-word-id]")
+    const initialRows = await mountedRows.count()
+    assert.ok(initialRows <= 56, `${initialRows} rows mounted at the start of a 170-word list`)
+    assert.equal(await wordList.getByRole("table").getAttribute("aria-rowcount"), "171")
+    await input("全选当前结果").check()
+    await app.getByText("已选 170 个", { exact: true }).waitFor()
+    const height = await wordList.evaluate((node) => node.scrollHeight)
+    await wordList.evaluate(async (node) => {
+      const distance = node.scrollHeight - node.clientHeight
+      for (let step = 1; step <= 18; step++) {
+        await new Promise((resolve) => requestAnimationFrame(resolve))
+        node.scrollTop = distance * step / 18
+      }
+    })
+    await waitForStatus("sample word 170", "生词")
+    assert.equal(await wordStatus("sample word 1").count(), 0)
+    assert.ok(await input("选中 sample word 170").isChecked())
+    const bottomRows = await mountedRows.count()
+    assert.ok(bottomRows <= 56, `${bottomRows} rows mounted at the end of a 170-word list`)
+    const bottom = await wordList.evaluate((node) => ({
+      height: node.scrollHeight,
+      offset: node.scrollTop,
+      remaining: node.scrollHeight - node.scrollTop - node.clientHeight,
+    }))
+    assert.equal(bottom.height, height)
+    assert.ok(Math.abs(bottom.remaining) <= 1, "scrolling should reach the end of the word list")
+    await button("sample word 170").click()
+    await page.getByText("没有找到这个词条", { exact: true }).waitFor()
+    await button("返回单词书").click()
+    await waitForStatus("sample word 170", "生词")
+    assert.equal(await wordList.evaluate((node) => node.scrollTop), bottom.offset)
+    assert.ok(await button("sample word 170").evaluate((node) => node === document.activeElement))
+    await page.setViewportSize({ width: 768, height: 1024 })
+    await wordList.evaluate((node) => node.scrollTo(0, node.scrollHeight))
+    await waitForStatus("sample word 170", "生词")
+    assert.equal(await wordList.evaluate((node) => node.scrollWidth - node.clientWidth), 0)
+    await input("搜索单词").fill("sample word 1")
+    await waitForStatus("sample word 1", "生词")
+    await app.getByText("82 / 170 个单词", { exact: true }).waitFor()
+    await wordList.evaluate((node) => node.scrollTo(0, node.scrollHeight))
+    await waitForStatus("sample word 169", "生词")
+    console.log(`Long word list mounted ${initialRows} rows at the start and ${bottomRows} at the end of 170.`)
     assert.deepEqual(errors, [])
     console.log(
       "English learning acceptance passed: word statuses, sentence filters, printing and pagination, editing, deletion, and A4 worksheets.",
