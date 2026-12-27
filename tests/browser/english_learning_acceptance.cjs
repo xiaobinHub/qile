@@ -180,9 +180,52 @@ async function main() {
     assert.ok(await app.getByRole("columnheader", { name: "打印次数", exact: true }).isVisible())
     assert.equal(await app.getByRole("columnheader", { name: "音标", exact: true }).count(), 0)
     assert.ok(await app.getByRole("columnheader", { name: "中文翻译", exact: true }).isVisible())
+    const headerXs = async () =>
+      page.evaluate(() =>
+        [...document.querySelectorAll(".elw-table thead th")].map((th) =>
+          Math.round(th.getBoundingClientRect().x),
+        ),
+      )
+    const wordBox = async () =>
+      page.evaluate(() => {
+        const column = document
+          .querySelector(".elw-table thead .elw-word-column")
+          .getBoundingClientRect()
+        const text = document
+          .querySelector(".elw-table button.elw-spelling")
+          .getBoundingClientRect()
+        return {
+          x: Math.round(column.x),
+          width: Math.round(column.width),
+          textX: Math.round(text.x),
+        }
+      })
+    const glossWidth = await page.evaluate(() =>
+      Math.round(document.querySelector(".elw-table thead .elw-gloss").getBoundingClientRect().width),
+    )
+    const rowHeights = async () =>
+      page.evaluate(() =>
+        [...document.querySelectorAll(".elw-table tbody tr")].map((row) =>
+          Math.round(row.getBoundingClientRect().height),
+        ),
+      )
+    const beforeHide = { xs: await headerXs(), word: await wordBox(), rows: await rowHeights() }
     await app.getByRole("switch", { name: "显示中文翻译" }).click()
     assert.equal(await app.getByRole("columnheader", { name: "中文翻译", exact: true }).count(), 0)
     assert.equal(await app.locator(".elw-gloss").count(), 0)
+    const afterHide = { xs: await headerXs(), word: await wordBox(), rows: await rowHeights() }
+    assert.deepEqual(afterHide.rows, beforeHide.rows, "no row may change height when the gloss column hides")
+    assert.deepEqual(
+      afterHide.xs,
+      beforeHide.xs.filter((_, index) => index !== 2),
+      "no column may move when the gloss column hides",
+    )
+    assert.equal(afterHide.word.x, beforeHide.word.x, "the word column may not move")
+    assert.equal(afterHide.word.textX, beforeHide.word.textX, "the word text may not move")
+    assert.ok(
+      Math.abs(afterHide.word.width - (beforeHide.word.width + glossWidth)) <= 2,
+      `the word column should take over the gloss width: ${beforeHide.word.width}+${glossWidth} -> ${afterHide.word.width}`,
+    )
     await app.getByRole("switch", { name: "显示中文翻译" }).click()
     assert.ok(await app.getByRole("columnheader", { name: "中文翻译", exact: true }).isVisible())
     assert.ok((await app.locator(".elw-gloss").count()) > 0)

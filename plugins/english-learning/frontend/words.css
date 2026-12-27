@@ -230,7 +230,9 @@
   font-weight: 500;
 }
 .english-learning .elw-table td {
-  height: 3.1875rem;
+  /* Tall enough for a two-line clamped translation: every row keeps this
+     height whether 中文翻译 shows or hides. */
+  height: 3.875rem;
   border-bottom: 1px solid var(--border);
 }
 .english-learning .elw-table th:first-child {
@@ -278,19 +280,30 @@
   background: transparent;
   text-decoration-color: var(--brand-ink);
 }
+/* Long translations clamp to two lines everywhere so every row keeps one
+   height and toggling 中文翻译 never makes the list jump. */
+.english-learning .elw-table .elw-gloss-text,
+.english-learning .elw-stack-gloss {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 .english-learning .elw-stack-gloss {
   display: none;
   text-align: start;
   font-size: 0.92rem;
 }
 /* Column widths are percentages summing to 100% so nothing is crushed
-   or overflows at any desktop width; the word column gets its share
-   instead of auto-absorbing everything left over. */
+   or overflows at any desktop width. The word column is the one auto
+   column: it absorbs exactly the leftover, i.e. its 30% share while the
+   gloss column shows, and the gloss's width when that column hides —
+   so toggling 中文翻译 never moves any column. */
 .english-learning .elw-table th:first-child {
   width: 5%;
 }
 .english-learning .elw-table .elw-word-column {
-  width: 30%;
+  width: auto;
 }
 .english-learning .elw-table .elw-skill-column {
   width: 9%;
@@ -354,8 +367,12 @@
     display: none;
   }
   .english-learning .elw-stack-gloss {
-    display: block;
+    display: -webkit-box;
     margin-block-start: 0.3rem;
+  }
+  .english-learning .elw-table td {
+    /* Word button plus the two clamped stacked gloss lines. */
+    height: 6.25rem;
   }
   .english-learning .elw-table th:first-child {
     width: 2.25rem;

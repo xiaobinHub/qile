@@ -157,6 +157,15 @@ class PackagedEnglishTests(PluginDatabaseCase):
             'operationId':str(uuid4()), 'id':bat, 'canRead':'yes'})['ok'])
 
         if os.getenv('ENGLISH_LEARNING_BROWSER') == '1':
+            # A very long translation must not change row heights when 中文翻译 toggles.
+            long_gloss = ('n. 蝙蝠；球棒，球拍；击球手，击球员；[马球] 球棒；[纺织] 棉卷，毛卷；[俚语] 姑娘，女人；'
+                          '[口语] 一段路程；[口语] 一阵（工作或活动）；v. 用球棒击球；[口语] 轮到击球；'
+                          '详细讨论，详细审议；[法律] 判决，裁定；vi. 眨眼，眯眼；轻拍，轻击')
+            data = fake_fetch('bat', 'core', 0)
+            data['commonMeanings'] = [{'pos': 'n.', 'zh': long_gloss}]
+            transact(lambda cur, scope: private_store.put(
+                cur, scope, dictionary.CACHE['core'], bat,
+                {'version': 1, 'formatVersion': 2, 'data': data}))
             parent = parent_app(self.path)
             with socket.socket() as port_probe:
                 port_probe.bind(('127.0.0.1', 0))
@@ -168,6 +177,11 @@ class PackagedEnglishTests(PluginDatabaseCase):
                     input=json.dumps({'origin':browser_origin,'child':child,'cookie':self.sessions['owner'][0],
                                       'pastedSentence':pasted_sentence, 'editedSentence':edited_sentence}),
                     text=True, check=True, timeout=90)
+            # Drop the scaffolding again so the scheduler below refetches bat as usual.
+            record = transact(lambda cur, scope: private_store.get(
+                cur, scope, dictionary.CACHE['core'], bat))
+            transact(lambda cur, scope: private_store.delete(
+                cur, scope, dictionary.CACHE['core'], bat, expected_revision=record['revision']))
         else:
             body = {'operationId':str(uuid4()), 'entries':['BAT','green apple','red pencil','GREEN APPLE']}
             first = request('wordbook-import', body)

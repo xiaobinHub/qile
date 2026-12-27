@@ -391,7 +391,11 @@ export function Words({
                           <div className="elw-stack-gloss">{word.gloss}</div>
                         )}
                       </td>
-                      {showGloss && <td className="elw-gloss">{word.gloss}</td>}
+                      {showGloss && (
+                        <td className="elw-gloss">
+                          <div className="elw-gloss-text">{word.gloss}</div>
+                        </td>
+                      )}
                       {wordSkills.map(({ key, label }) => {
                         const pending = skills.pendingValue(word.id, key)
                         return (
