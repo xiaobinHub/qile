@@ -256,6 +256,7 @@ export type AutoBookingSnapshot = {
     baseDate: string
     days: AutoBookingSnapshotDay[]
     bookingUnavailable?: boolean
+    queryFailed?: boolean
   }
 }
 export type AutoBookingLogs = { items: AutoBookingEvent[]; nextCursor: string | null }

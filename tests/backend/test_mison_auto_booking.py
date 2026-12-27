@@ -831,13 +831,14 @@ WHERE child_id=%s AND plugin_id=%s AND collection='auto-booking'""",
             ])
             self.start_auto()
             read = Client.call
+            target_offset = (datetime.fromisoformat(self.day).date() - self.moment.date()).days
 
             def call(client, endpoint, body):
                 if endpoint == 'onevoneGetDaysAvailable':
-                    return {'data': [0, 0, 0] if body['tid'] == 101 else [1, 0]}
+                    return {'data': [0, 0, 0] if body['tid'] == 101 else [1, *([0] * (target_offset - 1)), 1]}
                 if endpoint == 'onevoneGetTeacherInfo':
                     if body['tid'] == 101:
-                        raise auth.AuthError('UPSTREAM_REJECTED', '该老师由于个人原因暂时无法预约')
+                        raise auth.AuthError('UPSTREAM_REJECTED', '该老师由于个人原因暂时无法授课')
                     return {'data': {**read(client, endpoint, body)['data'], 'tid': 102}}
                 return read(client, endpoint, body)
 
@@ -848,10 +849,13 @@ WHERE child_id=%s AND plugin_id=%s AND collection='auto-booking'""",
                 unavailable = self.run_api('auto-booking/snapshot?teacherId=101')['teacher']
                 other = self.run_api('auto-booking/snapshot?teacherId=102')['teacher']
             self.assertTrue(unavailable['bookingUnavailable'])
+            self.assertFalse(unavailable.get('queryFailed', False))
             self.assertEqual([day['state'] for day in unavailable['days']], ['unopened'] * 3)
             self.assertFalse(other['bookingUnavailable'])
-            self.assertEqual([day['state'] for day in other['days']], ['ready', 'unopened'])
-            self.assertEqual(self.sent, [])
+            self.assertEqual([day['state'] for day in other['days']], ['ready', *(['unopened'] * (target_offset - 1)), 'ready'])
+            self.assertIn('Teacher 101 暂时无法授课', state['message'])
+            self.assertEqual([(endpoint, body['tid'], body['ddate'], body['dtime']) for endpoint, body in self.sent],
+                             [('onevoneAppointment', 102, self.day, '19:30')])
 
     def test_teacher_power_outage_preserves_existing_booking_and_matches_other_dates(self):
         with self.connected():
@@ -976,21 +980,127 @@ WHERE child_id=%s AND plugin_id=%s AND collection='auto-booking'""",
             self.assertEqual(self.sent, [])
             self.assertEqual(inspected, [['19:00', '19:30']] * 3)
 
-    def test_failed_high_priority_teacher_query_never_falls_through(self):
+    def test_teacher_query_failures_allow_the_next_teacher_to_book(self):
         with self.connected():
-            self.configured(teachers=[{'id': '101', 'name': 'Teacher 101', 'avatarUrl': None}, {'id': '102', 'name': 'Teacher 102', 'avatarUrl': None}])
+            self.fake.favorite_rows.append(self.fake.teacher(103))
+            self.configured(teachers=[{'id': str(tid), 'name': f'Teacher {tid}', 'avatarUrl': None}
+                                      for tid in (101, 102, 103)])
             self.start_auto()
             read = Client.call
 
             def call(client, endpoint, body):
+                if endpoint == 'onevoneGetDaysAvailable' and body['tid'] == 102:
+                    return {'data': [1, None]}
                 if endpoint == 'onevoneGetTeacherInfo' and body['tid'] == 101:
                     raise auth.AuthError('UPSTREAM_UNAVAILABLE', '老师档期读取失败。')
+                result = read(client, endpoint, body)
+                if endpoint == 'onevoneGetTeacherInfo':
+                    result['data']['tid'] = body['tid']
+                return result
+
+            with patch.object(Client, 'call', call):
+                state = self.round()
+                self.round()
+            self.assertEqual([(endpoint, body['tid'], body['dtime']) for endpoint, body in self.sent],
+                             [('onevoneAppointment', 103, '19:30')])
+            self.assertIn('已预约 Teacher 103', state['message'])
+            self.assertIn('Teacher 101、Teacher 102 排班查询失败', state['message'])
+            for teacher in ('101', '102'):
+                result = self.run_api(f'auto-booking/snapshot?teacherId={teacher}')['teacher']
+                self.assertTrue(result['queryFailed'])
+                self.assertEqual(result['days'], [])
+            other = self.run_api('auto-booking/snapshot?teacherId=103')['teacher']
+            self.assertFalse(other.get('queryFailed', False))
+            self.assertTrue(any(day['state'] == 'ready' for day in other['days']))
+
+    def test_all_teacher_queries_fail_then_recover_next_round(self):
+        with self.connected():
+            self.configured(teachers=[{'id': str(tid), 'name': f'Teacher {tid}', 'avatarUrl': None}
+                                      for tid in (101, 102)])
+            self.start_auto()
+            read = Client.call
+            seen = []
+
+            def call(client, endpoint, body):
+                if endpoint == 'onevoneGetDaysAvailable':
+                    seen.append(body['tid'])
+                    raise auth.AuthError('UPSTREAM_REJECTED', '此前未见的老师档期错误。')
                 return read(client, endpoint, body)
 
             with patch.object(Client, 'call', call):
                 state = self.round()
+            self.assertEqual(seen, [101, 102])
             self.assertEqual(self.sent, [])
-            self.assertIn('读取失败', state['message'])
+            self.assertTrue(state['enabled'])
+            self.assertIn('本轮未取得有效排班', state['message'])
+            self.assertIn('Teacher 101、Teacher 102 排班查询失败', state['message'])
+            checked, = [item for item in self.run_api('auto-booking/logs')['items'] if item['kind'] == 'checked']
+            self.assertEqual(checked['message'], state['message'])
+            self.assertTrue(240 <= (datetime.fromisoformat(state['nextCheckAt']) - self.moment).total_seconds() <= 360)
+
+            def restored(client, endpoint, body):
+                result = read(client, endpoint, body)
+                if endpoint == 'onevoneGetTeacherInfo':
+                    result['data']['tid'] = body['tid']
+                return result
+
+            with patch.object(Client, 'call', restored):
+                state = self.round()
+            self.assertEqual(state['totalBooked'], 1)
+            self.assertEqual([(endpoint, body['tid']) for endpoint, body in self.sent],
+                             [('onevoneAppointment', 101)])
+
+    def test_expired_session_during_teacher_query_stops_without_trying_others(self):
+        with self.connected():
+            self.configured(teachers=[{'id': str(tid), 'name': f'Teacher {tid}', 'avatarUrl': None}
+                                      for tid in (101, 102)])
+            self.start_auto()
+            read = Client.call
+            seen = []
+
+            def call(client, endpoint, body):
+                if endpoint == 'onevoneGetDaysAvailable':
+                    seen.append(body['tid'])
+                    raise auth.AuthError('RECONNECT_REQUIRED', '美森登录已失效，请重新登录。')
+                return read(client, endpoint, body)
+
+            with patch.object(Client, 'call', call):
+                state = self.round()
+            self.assertEqual(seen, [101])
+            self.assertFalse(state['enabled'])
+            self.assertIn('重新登录', state['message'])
+            self.assertEqual(self.sent, [])
+
+    def test_partial_schedule_is_not_used_after_that_teacher_fails(self):
+        with self.connected():
+            self.configured(teachers=[{'id': str(tid), 'name': f'Teacher {tid}', 'avatarUrl': None}
+                                      for tid in (101, 102)])
+            self.start_auto()
+            base = self.moment.date().isoformat()
+            read = Client.call
+            queried_first = []
+
+            def call(client, endpoint, body):
+                if endpoint != 'onevoneGetTeacherInfo':
+                    return read(client, endpoint, body)
+                result = read(client, endpoint, body)
+                result['data']['tid'] = body['tid']
+                if body['tid'] == 101:
+                    queried_first.append(body['ddate'])
+                    if body['ddate'] != base:
+                        result['data']['lessonTime'] = '12' * 2500 + '分钟'
+                    else:
+                        client.deadline = auto_booking.time.monotonic() + 5
+                return result
+
+            with patch.object(Client, 'call', call):
+                state = self.round()
+            self.assertEqual(len(queried_first), 2)
+            failed = next(teacher for teacher in state['snapshot']['teachers'] if teacher['id'] == '101')
+            self.assertTrue(failed['queryFailed'])
+            self.assertEqual(self.run_api('auto-booking/snapshot?teacherId=101')['teacher']['days'], [])
+            self.assertEqual([(endpoint, body['tid']) for endpoint, body in self.sent],
+                             [('onevoneAppointment', 102)])
 
     def test_uncertain_booking_after_stop_reconciles_without_resending(self):
         with self.connected():
@@ -1454,17 +1564,21 @@ WHERE child_id=%s AND plugin_id=%s AND status='running'""", (self.child_id, self
 
     def test_rate_limit_respects_retry_delay_without_submitting(self):
         with self.connected():
-            self.configured()
+            self.configured(teachers=[{'id': str(tid), 'name': f'Teacher {tid}', 'avatarUrl': None}
+                                      for tid in (101, 102)])
             self.start_auto()
             read = Client.call
+            seen = []
 
             def call(client, endpoint, body):
                 if endpoint == 'onevoneGetDaysAvailable':
+                    seen.append(body['tid'])
                     raise auth.AuthError('UPSTREAM_RATE_LIMITED', '稍后检查。', retry_after=900)
                 return read(client, endpoint, body)
 
             with patch.object(Client, 'call', call):
                 state = self.round()
+            self.assertEqual(seen, [101])
             self.assertEqual((datetime.fromisoformat(state['nextCheckAt']) - self.moment).total_seconds(), 900)
             self.assertEqual(self.sent, [])
 
