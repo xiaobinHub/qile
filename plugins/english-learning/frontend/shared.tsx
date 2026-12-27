@@ -13,6 +13,7 @@ export type Word = {
   id: string
   source: string
   gloss: string
+  glossPollAfter?: number
   mark: WordStatus
   version: number
   printed: number

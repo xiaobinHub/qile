@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { ArrowLeft, ArrowUpRight, ChevronRight, Pencil, Search } from "lucide-react"
 import { useLookup, usePronunciation } from "./dictionary"
 import { EntryDialog } from "./entry-dialog"
@@ -76,6 +76,10 @@ function Entry({ context, word, refresh }: EntryProps) {
   useLayoutEffect(() => {
     heading.current?.focus({ preventScroll: true })
   }, [])
+  useEffect(() => {
+    // A successful manual retry can fill a blank row after polling has stopped.
+    if (!word.gloss && data?.state === "matched" && data.commonMeanings?.length) void refresh()
+  }, [data, word.gloss, refresh])
   function visit(value: string) {
     if (value === tab) return
     player.stop()

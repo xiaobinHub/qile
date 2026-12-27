@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -25,6 +26,10 @@ CACHE_FORMAT = {CACHE['core']: 2, CACHE['more']: 3}
 _retry_upgrade: dict[tuple, float] = {}
 FENCES = ('child_id', 'plugin_id', 'generation', 'config_revision', 'release_epoch', 'release_id')
 LIMIT = 1024 * 1024
+GLOSS_CHARS = 384
+PREFETCH_RETRY_SECONDS = (30, 60, 120)
+POLL_INTERVAL_SECONDS = 5
+POLL_BUDGET_SECONDS = 300
 _lock = threading.Lock()
 _flights: dict[tuple, Future] = {}
 _workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix='dictionary')
@@ -37,13 +42,23 @@ def save_enabled():
     return os.getenv('LELE_YOUDAO_DISABLED') != '1' and os.getenv('LELE_YOUDAO_LIVE_ONLY') != '1'
 
 
+def compact_gloss(gloss):
+    if not isinstance(gloss, str):
+        return ''
+    return gloss if len(gloss) <= GLOSS_CHARS else gloss[:GLOSS_CHARS - 1].rstrip() + '…'
+
+
 def list_display(data):
-    """Narrow list projection: compact gloss. Never raises."""
-    data = data if isinstance(data, dict) else {}
-    gloss = '；'.join(f"{m.get('pos') or ''} {m.get('zh') or ''}".strip()
-                      for m in (data.get('commonMeanings') or [])
-                      if isinstance(m, dict) and (m.get('zh') or '').strip())
-    return {'gloss': gloss}
+    """Limit only the projection, including the header of a sharded entry."""
+    common = data.get('commonMeanings') if isinstance(data, dict) else None
+    gloss = ''
+    for row in common if isinstance(common, list) else ():
+        if not isinstance(row, dict) or not isinstance(row.get('zh'), str) or not row['zh'].strip():
+            continue
+        gloss += ('；' if gloss else '') + f"{row.get('pos') or ''} {row['zh']}".strip()
+        if len(gloss) > GLOSS_CHARS:
+            break
+    return {'gloss': compact_gloss(gloss)}
 
 
 def _pause(seconds):
@@ -160,23 +175,39 @@ def enqueue(cur, scope, item):
 
 
 def enqueue_missing(cur, scope, items):
-    """Backfill one ticket per uncached word. Insert-only: an existing ticket or
-    an attempted-without-data marker keeps its row and is never overwritten.
-    Only a parent's visit arms the worker — a ticket any other actor creates
-    would be rejected at prefetch time and just churn."""
-    if (not save_enabled() or scope['plugin_id'] != PLUGIN or not scope.get('actorId')
+    """Only parents arm missing tickets. Return poll delays for unfinished work."""
+    if (not items or not save_enabled() or scope['plugin_id'] != PLUGIN or not scope.get('actorId')
             or scope['manifest']['platformApi']['minMinor'] < DICTIONARY_MINOR):
-        return 0
+        return {}
     if not _is_parent(cur, scope['child_id'], scope['actorId']):
-        return 0
-    created = 0
+        return {}
+    # Read existing leases, retries and done markers together. Polls must not
+    # replace a ticket, reset its retry budget or keep trying to insert it.
+    cur.execute("""SELECT record_id, expires_at, payload ? 'failures' FROM lele.plugin_private_records
+        WHERE child_id=%s AND plugin_id=%s AND collection=%s AND record_id=ANY(%s)""",
+        (scope['child_id'], scope['plugin_id'], QUEUE, [item['id'] for item in items]))
+    existing = {key: (due, retry) for key, due, retry in cur.fetchall()}
+    now = datetime.now(timezone.utc)
+    pause = max(0, _resume_at - time.monotonic())
+    pending = {}
     for item in items:
-        ticket = {k: scope[k] for k in FENCES}
-        ticket.update(actorId=scope['actorId'], version=item['version'])
-        if private_store.put_if_absent(cur, scope, QUEUE, item['id'], ticket,
-                                       expires_at=datetime.now(timezone.utc)):
-            created += 1
-    return created
+        key = item['id']
+        wait = pause
+        if key in existing:
+            due, retry = existing[key]
+            if due is None:
+                continue
+            if retry:
+                wait = max(wait, (due - now).total_seconds())
+        else:
+            ticket = {k: scope[k] for k in FENCES}
+            ticket.update(actorId=scope['actorId'], version=item['version'])
+            private_store.put_if_absent(cur, scope, QUEUE, key, ticket, expires_at=now)
+        # Allow a tick to finish after a retry. Don't poll through long or
+        # indefinite provider pauses beyond the list's five-minute budget.
+        if wait <= POLL_BUDGET_SECONDS - POLL_INTERVAL_SECONDS:
+            pending[key] = math.ceil(wait) + POLL_INTERVAL_SECONDS
+    return pending
 
 
 def _saved(cur, scope, collection, key, version):
@@ -354,17 +385,31 @@ def prefetch_one(service):
         return service.transaction(work)
 
     completed = False
+    retry = False
     try:
         detail(transact, dict(id=identifier, version=ticket['version'], section='core'))
         completed = True
     except ApiError as error:
-        # Keep the ticket if the provider asked us to wait. Revoked contexts are discarded.
-        if error.kind == 'dictionary_unavailable' and time.monotonic() < _resume_at:
-            return
+        if error.kind == 'dictionary_unavailable':
+            if time.monotonic() < _resume_at:
+                return  # Provider-wide pauses don't consume this word's retry budget.
+            retry = True
 
     def ack(cur):
         # If the process stops before acknowledgement the lease becomes claimable again.
         # An intervening edit replaced this ticket and must not be acknowledged here.
+        if retry:
+            failures = ticket.get('failures', 0)
+            # NULL leaves a done marker after the last attempt. A manual
+            # lookup can still succeed, and editing the spelling starts fresh.
+            delay = PREFETCH_RETRY_SECONDS[failures] if failures < len(PREFETCH_RETRY_SECONDS) else None
+            cur.execute("""UPDATE lele.plugin_private_records
+                SET expires_at=now()+%s::int * interval '1 second',
+                    payload=jsonb_set(payload, '{failures}', to_jsonb(%s::int)),
+                    revision=revision+1, updated_at=now()
+                WHERE child_id=%s AND plugin_id=%s AND collection=%s AND record_id=%s AND expires_at=%s""",
+                (delay, failures + 1, child, PLUGIN, QUEUE, identifier, lease))
+            return
         if completed:
             cur.execute("""SELECT 1 FROM lele.plugin_private_records
                 WHERE child_id=%s AND plugin_id=%s AND collection=%s AND record_id=%s""",

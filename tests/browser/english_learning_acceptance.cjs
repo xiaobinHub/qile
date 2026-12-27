@@ -1144,6 +1144,77 @@ async function main() {
     await wordList.evaluate((node) => node.scrollTo(0, node.scrollHeight))
     await waitForStatus("sample word 169", "生词")
     console.log(`Long word list mounted ${initialRows} rows at the start and ${bottomRows} at the end of 170.`)
+
+    // An exhausted ticket stays blank. Only the other two words should drive polling.
+    let polls = 0
+    let manualGloss = ""
+    let imported = false
+    const bookRoute = "**/english-learning/runtime/wordbook"
+    await page.unroute(bookRoute)
+    await page.route(bookRoute, (route) => {
+      polls++
+      const words = [
+        { ...longBook[0], gloss: manualGloss },
+        { ...longBook[1], ...(polls < 2 ? { gloss: "", glossPollAfter: 5 } : { gloss: "首次补全" }) },
+        { ...longBook[2], ...(polls < 3 ? { gloss: "", glossPollAfter: 35 } : { gloss: "重试成功" }) },
+      ]
+      if (imported) {
+        words.push({
+          ...longBook[3],
+          ...(polls === 5 ? { gloss: "", glossPollAfter: 5 } : { gloss: "新词补全" }),
+        })
+      }
+      return route.fulfill({ json: { ok: true, data: { words, nextCursor: null } } })
+    })
+    await page.clock.install()
+    await page.setViewportSize(originalViewport)
+    await page.reload()
+    await nav.click()
+    await wordBook.click()
+    await waitForStatus("sample word 1", "生词")
+    assert.equal(polls, 1)
+    async function expectNoPoll() {
+      // Wait for browser network events too, since the mock clock only advances JS timers.
+      const unexpected = page.waitForRequest(bookRoute, { timeout: 500 }).catch((error) => {
+        if (error.name !== "TimeoutError") throw error
+      })
+      await page.clock.fastForward(20000)
+      assert.equal((await unexpected)?.url(), undefined)
+    }
+    await page.clock.fastForward(6000)
+    await app.locator(".elw-gloss-text", { hasText: "首次补全" }).waitFor()
+    await expectNoPoll()
+    assert.equal(polls, 2, "do not refresh during retry backoff")
+    await page.clock.fastForward(20000)
+    await app.locator(".elw-gloss-text", { hasText: "重试成功" }).waitFor()
+    await expectNoPoll()
+    assert.equal(polls, 3, "a blank word with no pending work must not keep polling alive")
+
+    await page.route("**/english-learning/runtime/wordbook-detail", (route) => {
+      manualGloss = "手动查询成功"
+      const data = {
+        state: "matched", commonMeanings: [{ pos: "", zh: manualGloss }],
+        phones: [], readings: [], senses: [], summaries: [], examples: [], forms: [], phrases: [],
+      }
+      return route.fulfill({ json: { ok: true, data } })
+    })
+    await button("sample word 1").click()
+    await app.locator(".eld-summary", { hasText: "手动查询成功" }).waitFor()
+    await button("返回单词书").click()
+    await app.locator(".elw-gloss-text", { hasText: "手动查询成功" }).waitFor()
+    assert.equal(polls, 4)
+    await page.route("**/english-learning/runtime/wordbook-import", (route) => {
+      imported = true
+      return route.fulfill({ json: { ok: true, data: { created: 1, existing: 0 } } })
+    })
+    await button("批量录入").click()
+    await dialog.getByRole("textbox", { name: "英文单词" }).fill("sample word 4")
+    await dialog.getByRole("button", { name: "保存单词", exact: true }).click()
+    await waitForStatus("sample word 4", "生词")
+    await page.clock.fastForward(6000)
+    await app.locator(".elw-gloss-text", { hasText: "新词补全" }).waitFor()
+    assert.equal(polls, 6, "importing a word should restart polling")
+    console.log("Gloss polling passed: backoff, stop, manual recovery and new import.")
     assert.deepEqual(errors, [])
     console.log(
       "English learning acceptance passed: word statuses, sentence filters, printing and pagination, editing, deletion, and A4 worksheets.",

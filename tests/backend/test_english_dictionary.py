@@ -457,6 +457,43 @@ class DictionaryStorageTests(PluginDatabaseCase):
         row, = domain.handle(self.transact, 'wordbook', {})['words']
         self.assertEqual(row['gloss'], 'n. 学校；学院，系；学业，上课')
 
+    def test_long_common_meanings_only_shorten_the_list_projection(self):
+        body = self.add()
+        large = fake_fetch('school', 'core', 0)
+        large['commonMeanings'] = [{'pos': 'n.', 'zh': '词义' * 12000}]
+        self.fetch.side_effect = lambda *args: large
+        dictionary.prefetch_one(self.service)
+        def stored():
+            return self.transact(lambda c, s: private_store.get(c, s, dictionary.CACHE['core'], body['id']))
+        saved = stored()
+        self.assertGreater(saved['payload']['parts'], 1)
+        row, = domain.handle(self.transact, 'wordbook', {})['words']
+        self.assertEqual(row['gloss'], saved['payload']['brief']['gloss'])
+        self.assertEqual(len(row['gloss']), 384)
+        self.assertTrue(row['gloss'].endswith('…'))
+        self.assertEqual(dictionary.detail(self.transact, body), large)
+        self.assertEqual(stored()['revision'], saved['revision'])
+        self.assertEqual(self.fetch.call_count, 1)
+
+    def test_byte_page_only_queues_returned_words_and_cursor_always_advances(self):
+        domain.handle(self.transact, 'import', dict(kind='word', entries=['one', 'two', 'three'],
+                                                   operationId=str(uuid4())))
+        with patch.object(domain, 'PAGE_BYTES', 490):
+            cursor = ''
+            seen = []
+            for _ in range(3):
+                page = domain.handle(self.transact, 'wordbook', {'cursor': cursor})
+                word, = page['words']
+                seen.append(word['source'])
+                cursor = page['nextCursor']
+                self.assertEqual(cursor, word['id'] if len(seen) < 3 else None)
+                self.assertLessEqual(len(json.dumps(page)), domain.PAGE_BYTES)
+                count = self.transact(lambda c, s: c.execute('''SELECT count(*) FROM lele.plugin_private_records
+                    WHERE child_id=%s AND plugin_id=%s AND collection=%s''',
+                    (s['child_id'], s['plugin_id'], dictionary.QUEUE)).fetchone()[0])
+                self.assertEqual(count, len(seen))
+        self.assertCountEqual(seen, ['one', 'two', 'three'])
+
     def test_legacy_record_derives_gloss(self):
         # 旧版导入（domain 'import'，与打包测试 legacy_import 同路径，不进预取队列）
         domain.handle(self.transact, 'import', {'kind': 'word', 'entries': ['classroom'],
@@ -476,11 +513,84 @@ class DictionaryStorageTests(PluginDatabaseCase):
                                                'operationId': str(uuid4())})
         row, = domain.handle(self.transact, 'wordbook', {})['words']
         self.assertEqual(row['gloss'], '')           # 未缓存留空
+        self.assertEqual(row['glossPollAfter'], 5)
         self.assertEqual(self.fetch.call_count, 0)   # 列表只读，不查词
         dictionary.prefetch_one(self.service)        # 回填票据被预取消费
         self.assertEqual(self.fetch.call_count, 1)
         row, = domain.handle(self.transact, 'wordbook', {})['words']
         self.assertEqual(row['gloss'], 'n. 学校；学院，系；学业，上课')
+        self.assertNotIn('glossPollAfter', row)
+
+    def make_due(self, key):
+        self.transact(lambda c, s: c.execute('''UPDATE lele.plugin_private_records SET expires_at=now()
+            WHERE child_id=%s AND plugin_id=%s AND collection=%s AND record_id=%s''',
+            (s['child_id'], s['plugin_id'], dictionary.QUEUE, key)))
+
+    def test_failed_prefetch_survives_refresh_and_retries_when_due(self):
+        body = self.add()
+        self.fetch.side_effect = dictionary._unavailable()
+        for _ in range(3):
+            dictionary.prefetch_one(self.service)
+            row, = domain.handle(self.transact, 'wordbook', {})['words']
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertTrue(30 <= row['glossPollAfter'] <= 35)
+        self.make_due(body['id'])
+        self.fetch.side_effect = fake_fetch
+        dictionary.prefetch_one(self.service)
+        row, = domain.handle(self.transact, 'wordbook', {})['words']
+        self.assertEqual(self.fetch.call_count, 2)
+        self.assertTrue(row['gloss'])
+        self.assertNotIn('glossPollAfter', row)
+        self.assertIsNone(self.transact(lambda c, s: private_store.get(
+            c, s, dictionary.QUEUE, body['id'], include_expired=True)))
+
+    def test_failed_prefetch_budget_stops_polling_but_allows_manual_lookup(self):
+        body = self.add()
+        self.fetch.side_effect = dictionary._unavailable()
+        for delay in (30, 60, 120):
+            dictionary.prefetch_one(self.service)
+            row, = domain.handle(self.transact, 'wordbook', {})['words']
+            self.assertTrue(delay <= row['glossPollAfter'] <= delay + 5)
+            self.make_due(body['id'])
+        for _ in range(3):
+            dictionary.prefetch_one(self.service)
+            row, = domain.handle(self.transact, 'wordbook', {})['words']
+            self.assertNotIn('glossPollAfter', row)
+        self.assertEqual(self.fetch.call_count, 4)
+        self.fetch.side_effect = fake_fetch
+        self.assertEqual(dictionary.detail(self.transact, body)['state'], 'matched')
+        self.assertEqual(self.fetch.call_count, 5)
+
+    def test_disabled_lookup_and_provider_pauses_do_not_drive_fast_polling(self):
+        self.add()
+        def word():
+            return domain.handle(self.transact, 'wordbook', {})['words'][0]
+        for flag in ('LELE_YOUDAO_DISABLED', 'LELE_YOUDAO_LIVE_ONLY'):
+            with patch.dict(os.environ, {flag: '1'}):
+                self.assertNotIn('glossPollAfter', word())
+                dictionary.prefetch_one(self.service)
+        with patch.object(dictionary, '_resume_at', float('inf')):
+            self.assertNotIn('glossPollAfter', word())
+            dictionary.prefetch_one(self.service)
+        with patch.object(dictionary, '_resume_at', time.monotonic() + 60):
+            self.assertTrue(60 <= word()['glossPollAfter'] <= 65)
+            dictionary.prefetch_one(self.service)
+        self.fetch.assert_not_called()
+        dictionary.prefetch_one(self.service)
+        self.assertTrue(word()['gloss'])
+
+    def test_prefetch_failure_does_not_delay_an_intervening_edit(self):
+        body = self.add()
+        def edit_during_fetch(*args):
+            self.invoke('edit', id=body['id'], version=1, source='bass')
+            raise dictionary._unavailable()
+        self.fetch.side_effect = edit_during_fetch
+        dictionary.prefetch_one(self.service)
+        self.fetch.side_effect = fake_fetch
+        dictionary.prefetch_one(self.service)
+        self.assertEqual([call.args[0] for call in self.fetch.call_args_list], ['school', 'bass'])
+        row, = domain.handle(self.transact, 'wordbook', {})['words']
+        self.assertTrue(row['gloss'])
 
     def test_attempted_without_data_ticket_blocks_re_enqueue(self):
         domain.handle(self.transact, 'import', {'kind': 'word', 'entries': ['appple'],
@@ -490,7 +600,8 @@ class DictionaryStorageTests(PluginDatabaseCase):
         self.assertEqual(self.fetch.call_count, 1)
         self.assertIsNone(self.transact(lambda c, s: private_store.get(
             c, s, dictionary.CACHE['core'], word['id'])))
-        domain.handle(self.transact, 'wordbook', {})                  # 再开列表
+        row, = domain.handle(self.transact, 'wordbook', {})['words']  # 再开列表
+        self.assertNotIn('glossPollAfter', row)
         dictionary.prefetch_one(self.service)
         self.assertEqual(self.fetch.call_count, 1)                    # 不再重查
 
@@ -502,6 +613,7 @@ class DictionaryStorageTests(PluginDatabaseCase):
                 active_context(cur, self.plugin_id, self.a['id']), actorId='admin')))
         rows = domain.handle(admin_transact, 'wordbook', {})['words']  # admin 的 require_parent 不通过
         for row in rows:
+            self.assertNotIn('glossPollAfter', row)
             self.assertIsNone(self.transact(lambda c, s: private_store.get(
                 c, s, dictionary.QUEUE, row['id'], include_expired=True)))  # 不产生回填票据
         dictionary.prefetch_one(self.service)

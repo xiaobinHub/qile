@@ -117,7 +117,7 @@ class PackagedEnglishTests(PluginDatabaseCase):
         saved_word, = request('wordbook', actor='member')['data']['words']
         self.assertEqual(saved_word.pop('importOrder')['index'], 0)
         self.assertEqual(saved_word, {'id':bat, 'source':'bat', 'mark':'会写', 'version':1,
-                                     'printed':0, 'gloss':''})
+                                     'printed':0, 'gloss':'', 'glossPollAfter':5})
         existing_sentence, = request('sentences', actor='member')['data']['sentences']
         self.assertEqual((existing_sentence['id'], existing_sentence['source'], existing_sentence['mark']),
                          (dialogue, "What color is it? It's red.", '待练习'))
@@ -289,3 +289,39 @@ class PackagedEnglishTests(PluginDatabaseCase):
                 subprocess.run(['node', 'tests/browser/english_dictionary_acceptance.cjs'], cwd=ROOT,
                     input=json.dumps({'origin': browser_origin, 'child': child, 'cookie': self.sessions['owner'][0],
                                       'live': live}), text=True, check=True, timeout=100)
+
+        self.check_large_wordbook(request, transact, legacy_import)
+
+    def check_large_wordbook(self, request, transact, legacy_import):
+        # Non-BMP characters cost 12 bytes each on the actual ASCII-escaped worker wire.
+        # Even after shortening the gloss, this page must split before the row limit.
+        sources = [f'oversize {i}' for i in range(250)]
+        for offset in range(0, len(sources), 100):
+            legacy_import('word', sources[offset:offset + 100])
+        gloss = '𠮷' * 800
+        def seed(cur, scope):
+            cur.execute("""SELECT record_id FROM lele.plugin_private_records
+                WHERE child_id=%s AND plugin_id=%s AND collection=%s AND payload->>'source'=ANY(%s)""",
+                (scope['child_id'], scope['plugin_id'], domain.ITEM, sources))
+            keys = [key for key, in cur.fetchall()]
+            data = fake_fetch('school', 'core', 0)
+            data['commonMeanings'] = [{'pos': '', 'zh': gloss}]
+            for index, key in enumerate(keys):
+                payload = dict(version=1, formatVersion=2, data=data)
+                if index % 2:
+                    payload['brief'] = {'gloss': gloss}
+                private_store.put(cur, scope, dictionary.CACHE['core'], key, payload)
+            return keys
+        keys = transact(seed)
+        self.assertEqual(len(keys), 250)
+        with patch.object(domain, 'WORD_BOOK_PAGE_SIZE', 250):
+            first = request('wordbook')['data']
+            self.assertLess(len(first['words']), 250)
+            self.assertEqual(first['nextCursor'], first['words'][-1]['id'])
+            second = request('wordbook', {'cursor': first['nextCursor']})['data']
+        self.assertIsNone(second['nextCursor'])
+        rows = [w for w in first['words'] + second['words'] if w['source'].startswith('oversize ')]
+        self.assertCountEqual([w['id'] for w in rows], keys)
+        self.assertEqual({w['gloss'] for w in rows}, {gloss[:383] + '…'})
+        detail = request('wordbook-detail', dict(id=keys[0], version=1, section='core'))['data']
+        self.assertEqual(detail['commonMeanings'][0]['zh'], gloss)

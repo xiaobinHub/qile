@@ -239,35 +239,40 @@ export function Words({
   )
   const listViewport = useRef<HTMLDivElement>(null)
   const lastScroll = useRef(-Infinity)
-  const wordsRef = useRef(words)
-  wordsRef.current = words
-  const refreshRef = useRef(refresh)
-  refreshRef.current = refresh
+  // A blank gloss can be final. Only pending work across the loaded pages
+  // drives refreshes, and a delayed retry shouldn't poll every five seconds.
+  const pollAfter = useMemo(
+    () => words.reduce((delay, word) => Math.min(delay, word.glossPollAfter ?? Infinity), Infinity),
+    [words],
+  )
+  const pollUntil = useRef(0)
   useEffect(() => {
-    let ticks = 0
-    let refreshing = false
-    const timer = setInterval(() => {
-      ticks += 1
-      if (ticks > 60) {
-        clearInterval(timer)
-        return
+    if (!Number.isFinite(pollAfter)) {
+      pollUntil.current = 0
+      return
+    }
+    pollUntil.current ||= performance.now() + 300_000
+    let cancelled = false
+    let timer = setTimeout(poll, pollAfter * 1000)
+    async function poll() {
+      if (cancelled || context.signal.aborted || performance.now() > pollUntil.current) return
+      if (
+        document.hidden ||
+        !context.isActive() ||
+        !listViewport.current ||
+        performance.now() - lastScroll.current < 350
+      ) {
+        timer = setTimeout(poll, 5000)
+      } else {
+        await refresh()
+        if (!cancelled) timer = setTimeout(poll, pollAfter * 1000)
       }
-      if (document.hidden || context.signal.aborted || !context.isActive() || !listViewport.current) {
-        return
-      }
-      const rows = wordsRef.current
-      if (rows.length && rows.every((word) => word.gloss)) {
-        clearInterval(timer)
-        return
-      }
-      if (refreshing || performance.now() - lastScroll.current < 350) return
-      refreshing = true
-      void refreshRef.current().finally(() => {
-        refreshing = false
-      })
-    }, 5000)
-    return () => clearInterval(timer)
-  }, [context])
+    }
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [context, pollAfter, refresh])
   const detail = detailId ? words.find((word) => word.id === detailId) : undefined
   const returnId = useRef("")
   const { captureListPosition, headingRef } = useListPosition(

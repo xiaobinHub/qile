@@ -22,6 +22,7 @@ OPERATION = 'english-operation'
 DIALOGUE_RESULT = 'english-dialogue-result'
 PAGE_SIZE = 50
 WORD_BOOK_PAGE_SIZE = 250
+POLL_HINT_BYTES = len(json.dumps({'glossPollAfter': dictionary.POLL_BUDGET_SECONDS}))
 # Both the bridge and worker wrap the payload, ASCII-escape it and cap it at 1 MiB.
 PAGE_BYTES = 1024 * 1024 - 8192
 MAX_PRINT_WORDS = 100
@@ -154,7 +155,7 @@ def word_status(mark, skills):
 def _row_display(brief, common):
     # Cached rows carry the stamped projection; older rows derive it from stored data.
     if isinstance(brief, dict):
-        return brief.get('gloss') or ''
+        return dictionary.compact_gloss(brief.get('gloss'))
     return dictionary.list_display({'commonMeanings': common})['gloss']
 
 
@@ -173,7 +174,9 @@ def wordbook(cur, scope, body):
                    FROM jsonb_array_elements_text(batch.payload->'createdIds') WITH ORDINALITY AS entry(id)
                    WHERE entry.id=word.record_id
                ), 0),
-               dict.record_id, dict.payload->'brief', dict.payload->'data'->'commonMeanings'
+               dict.record_id, dict.payload->'brief',
+               CASE WHEN jsonb_typeof(dict.payload->'brief') IS DISTINCT FROM 'object'
+                    THEN dict.payload->'data'->'commonMeanings' END
         FROM lele.plugin_private_records word
         LEFT JOIN lele.plugin_private_records batch
           ON batch.child_id=word.child_id AND batch.plugin_id=word.plugin_id
@@ -189,21 +192,31 @@ def wordbook(cur, scope, body):
     rows = cur.fetchall()
     words = []
     missing = []
+    used = len(json.dumps({'words': [], 'nextCursor': None}))
     single_status = supports_word_status(scope)
     for (key, source, mark, version, can_read, can_write, printed, imported_at, import_id, import_index,
          cache_id, brief, common) in rows[:WORD_BOOK_PAGE_SIZE]:
-        gloss = _row_display(brief, common)
-        if cache_id is None:
-            missing.append({'id': key, 'version': version})
         skills = word_skills(mark, can_read, can_write)
         state = ({'mark': word_status(mark, skills)} if single_status else
                  {'mark': mark if mark in WORD_MARKS else WORD_MARKS[0], **skills})
-        words.append({'id': key, 'source': source, **state, 'version': version, 'printed': printed or 0,
-                      'gloss': gloss,
-                      'importOrder': {'at': imported_at.astimezone(timezone.utc).isoformat(timespec='microseconds'),
-                                      'batchId': import_id, 'index': import_index}})
-    dictionary.enqueue_missing(cur, scope, missing)
-    return {'words': words, 'nextCursor': words[-1]['id'] if len(rows) > WORD_BOOK_PAGE_SIZE else None}
+        word = {'id': key, 'source': source, **state, 'version': version, 'printed': printed or 0,
+                'gloss': _row_display(brief, common),
+                'importOrder': {'at': imported_at.astimezone(timezone.utc).isoformat(timespec='microseconds'),
+                                'batchId': import_id, 'index': import_index}}
+        # ASCII-escaped JSON is one byte per character. Reserve the optional poll hint
+        # before arming tickets so a continuation never starts work for unseen rows.
+        size = len(json.dumps(word)) + 2 + (POLL_HINT_BYTES if cache_id is None else 0)
+        if words and used + size + len(key) > PAGE_BYTES:
+            break
+        words.append(word)
+        used += size
+        if cache_id is None:
+            missing.append(word)
+    pending = dictionary.enqueue_missing(cur, scope, missing)
+    for word in missing:
+        if word['id'] in pending:
+            word['glossPollAfter'] = pending[word['id']]
+    return {'words': words, 'nextCursor': words[-1]['id'] if len(words) < len(rows) else None}
 
 
 def sentences(cur, scope, body):
