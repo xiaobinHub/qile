@@ -70,6 +70,23 @@ async function main() {
     await context.addCookies([{ name: "lele_parent", value: config.cookie, url: config.origin }])
     const page = await context.newPage()
     page.setDefaultTimeout(8000)
+    // Model the iPad keyboard reducing the visual viewport without resizing the layout viewport.
+    await page.addInitScript(() => {
+      const viewport = window.visualViewport
+      const prototype = Object.getPrototypeOf(viewport)
+      const nativeHeight = Object.getOwnPropertyDescriptor(prototype, "height").get
+      const nativeTop = Object.getOwnPropertyDescriptor(prototype, "offsetTop").get
+      let keyboard
+      Object.defineProperties(viewport, {
+        height: { get: () => keyboard?.height ?? nativeHeight.call(viewport) },
+        offsetTop: { get: () => keyboard?.offsetTop ?? nativeTop.call(viewport) },
+      })
+      Object.defineProperty(window, "visualViewport", { value: viewport })
+      window.setTestKeyboard = (bounds) => {
+        keyboard = bounds
+        viewport.dispatchEvent(new Event("resize"))
+      }
+    })
     const errors = []
     const routes = []
     page.on("pageerror", (error) => errors.push(error.message))
@@ -177,13 +194,80 @@ async function main() {
     }
     assert.equal(await button("生成字帖").isEnabled(), false)
 
-    await button("批量录入").click()
     const dialog = page.getByRole("dialog", { name: "批量录入单词" })
+    const saveWords = dialog.getByRole("button", { name: "保存单词", exact: true })
+    const closeImport = dialog.getByRole("button", { name: "关闭", exact: true })
+    const setKeyboard = async (bounds) => {
+      await page.evaluate((bounds) => window.setTestKeyboard(bounds), bounds)
+      await page.waitForFunction(
+        (open) => {
+          const root = document.documentElement
+          return (
+            root.hasAttribute("data-app-keyboard-open") === open &&
+            root.style.getPropertyValue("--app-visible-height") === `${visualViewport.height}px`
+          )
+        },
+        Boolean(bounds),
+      )
+    }
+    async function checkImportButtons() {
+      await dialog.evaluate((el) =>
+        Promise.all(el.getAnimations().map((animation) => animation.finished)),
+      )
+      const frame = await dialog.boundingBox()
+      const viewport = await page.evaluate(() => ({
+        top: visualViewport.offsetTop,
+        bottom: visualViewport.offsetTop + visualViewport.height,
+      }))
+      for (const control of [closeImport, saveWords]) {
+        const box = await control.boundingBox()
+        assert.ok(
+          box.y >= Math.max(frame.y, viewport.top) - 1 &&
+            box.y + box.height <= Math.min(frame.y + frame.height, viewport.bottom) + 1,
+          `Import control must fit inside the dialog and above the keyboard: ${JSON.stringify({ box, frame, viewport })}`,
+        )
+      }
+      assert.equal(await dialog.getByRole("button", { name: "取消", exact: true }).count(), 0)
+    }
+
+    const importBefore = routes.filter((route) => route === "wordbook-import").length
+    await button("批量录入").click()
+    await dialog.getByRole("textbox", { name: "英文单词" }).fill("unsaved word")
+    await dialog.getByText("新增 1 · 重复 0", { exact: true }).waitFor()
+    await setKeyboard({ height: 365, offsetTop: 18 })
+    await checkImportButtons()
+    const clippedInputHeight = await dialog.locator(".eng-import-body").evaluate((body) => {
+      const input = body.querySelector("textarea")
+      return input.getBoundingClientRect().bottom - body.getBoundingClientRect().bottom
+    })
+    assert.ok(
+      clippedInputHeight <= 1,
+      `The iPad keyboard should leave the full input visible: ${clippedInputHeight}px clipped`,
+    )
+    await page.mouse.click(12, 50)
+    assert.ok(await dialog.isVisible(), "A tap on the backdrop must keep the draft open")
+    await setKeyboard({ height: 250, offsetTop: 18 })
+    const scrolled = await dialog.locator(".eng-import-body").evaluate((body) => {
+      body.scrollTop = body.scrollHeight
+      return body.scrollTop
+    })
+    assert.ok(scrolled > 0, "In a short viewport, the form body can scroll")
+    await checkImportButtons()
+    await closeImport.click()
+    await dialog.waitFor({ state: "hidden" })
+    await setKeyboard(null)
+    assert.equal(routes.filter((route) => route === "wordbook-import").length, importBefore)
+
+    await button("批量录入").click()
     await dialog
       .getByRole("textbox", { name: "英文单词" })
       .fill("BAT\nred pencil\napple\nAPPLE\ndiscard")
     await dialog.getByText("新增 3 · 重复 2", { exact: true }).waitFor()
-    await dialog.getByRole("button", { name: "保存单词", exact: true }).click()
+    await setKeyboard({ height: 365, offsetTop: 18 })
+    await checkImportButtons()
+    await saveWords.click()
+    await dialog.waitFor({ state: "hidden" })
+    await setKeyboard(null)
     await input("选中 apple").waitFor()
     const spellings = app.locator("tbody .elw-spelling")
     assert.deepEqual(await spellings.allTextContents(), ["red pencil", "apple", "discard", "bat"])
