@@ -81,6 +81,22 @@ const definitiveError = (reason: unknown) =>
   reason instanceof PluginApiError &&
   !["UPSTREAM_UNAVAILABLE", "RESULT_UNCERTAIN"].includes(reason.code)
 const states = { running: "运行中", stopped: "已停止", sleeping: "等待检查时段" }
+const statusPollInterval = 15000
+const activeStatusPollInterval = 2000
+
+function isChecking(status: AutoBookingStatus | null) {
+  return status?.state === "running" && (status.phase === "checking" || status.phase === "booking")
+}
+
+function statusPollDelay(status?: AutoBookingStatus) {
+  if (!status || status.state === "stopped") return statusPollInterval
+  if (isChecking(status)) return activeStatusPollInterval
+  if (!status.nextCheckAt) return statusPollInterval
+  const untilCheck = Date.parse(status.nextCheckAt) - Date.now()
+  return Number.isFinite(untilCheck)
+    ? Math.min(statusPollInterval, Math.max(activeStatusPollInterval, untilCheck))
+    : statusPollInterval
+}
 
 export function AutoBooking({
   context,
@@ -165,21 +181,24 @@ export function AutoBooking({
     async function poll() {
       if (!current()) return
       const seq = ++statusSequence.current
+      let delay = statusPollInterval
       try {
         const result = await getAutoBookingStatus(context)
         if (current() && seq === statusSequence.current && !lock.current) {
           applyStatus(result)
           setStatusError("")
+          delay = statusPollDelay(result)
         }
       } catch (reason) {
         if (current() && seq === statusSequence.current) setStatusError((reason as Error).message)
       } finally {
-        if (current()) timer = setTimeout(() => void poll(), 15000)
+        if (current()) timer = setTimeout(() => void poll(), delay)
       }
     }
     void Promise.allSettled([getAutoBookingConfig(context), getAutoBookingStatus(context)]).then(
       ([configuration, running]) => {
         if (!current()) return
+        let delay = statusPollInterval
         if (!lock.current && sequence === statusSequence.current) {
           if (configuration.status === "fulfilled") {
             try {
@@ -192,10 +211,11 @@ export function AutoBooking({
           if (running.status === "fulfilled") {
             applyStatus(running.value)
             setStatusError("")
+            delay = statusPollDelay(running.value)
           } else setStatusError((running.reason as Error).message)
         }
         setLoading(false)
-        timer = setTimeout(() => void poll(), 15000)
+        timer = setTimeout(() => void poll(), delay)
       },
     )
     return () => {
@@ -551,7 +571,9 @@ export function AutoBooking({
               </div>
               <div>
                 <span>下次检查</span>
-                <strong>{autoBookingTime(status?.nextCheckAt ?? null, true)}</strong>
+                <strong>
+                  {isChecking(status) ? "检查中" : autoBookingTime(status?.nextCheckAt ?? null, true)}
+                </strong>
               </div>
             </div>
             <div className="mison-auto-current-config">
