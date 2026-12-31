@@ -28,6 +28,11 @@ class PluginBridge:
         job = actor_id is None and isinstance(context.get('jobId'), str)
         require(isinstance(plugin_id, str) and isinstance(child_id, str) and (isinstance(actor_id, str) or job),
                 403, '插件上下文不正确。', 'plugin_context_invalid')
+        if action.startswith('reading.'):
+            from . import library_reading
+            require(plugin_id == library_sessions.PLUGIN_ID and not job and isinstance(actor_id, str),
+                    403, '无权操作阅读记录。', 'plugin_capability_denied')
+            return {'ok': True, 'data': library_reading.handle(self.service, context, action, payload)}
         if plugin_id == 'english-learning' or action.startswith('english.'):
             require(plugin_id == 'english-learning' and action.startswith('english.'),
                     403, '此插件不能执行该学习操作。', 'plugin_capability_denied')

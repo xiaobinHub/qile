@@ -34,6 +34,10 @@ const setup=()=>{const r=new Runtime();r.patch({child,user,children:[child,other
  await guarded.enter();assert.equal(guarded.getSnapshot().child.id,child.id);assert.equal(guards,3);
  unguard();guarded.setView('settings');assert.equal(guarded.getSnapshot().view,'settings');
  guarded.patch({quickEditing:true});guarded.reset();assert.equal(guarded.getSnapshot().quickEditing,false);
+ const draft=setup();let prompts=0;const releaseDraft=draft.guardChildChange(()=>{prompts++;return false});
+ draft.setView('settings');assert.equal(draft.getSnapshot().view,'settings');assert.equal(prompts,0);
+ await draft.selectChild(other.id);await draft.enter();assert.equal(prompts,2);assert.equal(draft.getSnapshot().child.id,child.id);
+ releaseDraft();global.fetch=async()=>Response.json(pkg('child2'));await draft.selectChild(other.id);assert.equal(draft.getSnapshot().child.id,other.id);
  // Legacy HTTP LAN browsers lack randomUUID; getRandomValues still supplies an id.
  const original=Object.getOwnPropertyDescriptor(global,'crypto');Object.defineProperty(global,'crypto',{configurable:true,value:{getRandomValues:b=>{for(let i=0;i<b.length;i++)b[i]=i;return b}}});assert.equal(operationId().length,32);if(original)Object.defineProperty(global,'crypto',original);
  console.log(JSON.stringify({passed:true,checks:['uncertain operation id reuse','different operation blocked','pending child switch blocked','pending history blocked','monotonic reads','cross-context stale response discarded','refresh keeps uncertain id and retry commits once','deleted context clears uncertain save','HTTP LAN id fallback']}));

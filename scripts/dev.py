@@ -15,7 +15,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "backend"))
+sys.path[:0] = [str(ROOT / "backend"), str(ROOT)]
+from scripts import dev_https
 RUNTIME = ROOT / 'data' / 'development'
 CONFIG = RUNTIME / 'config.json'
 TEST_RUNTIME = ROOT / 'data' / 'testing' / 'backend'
@@ -291,6 +292,11 @@ def start():
     if lan_ip:
         print('局域网家长端：http://{}:18787'.format(lan_ip))
         print('局域网管理端：http://{}:18788'.format(lan_ip))
+    if dev_https.ENABLED.is_file():
+        if dev_https.ENABLED.read_text().strip() == lan_ip:
+            dev_https.start(lan_ip)
+        else:
+            print('局域网地址已变更，HTTPS 未启动。请在受信的 Wi-Fi 下运行 https-start。')
 
 
 def _lan_ip():
@@ -488,6 +494,7 @@ def stop_plugin_frontend_dev(plugin_id):
 
 
 def stop():
+    dev_https.stop()
     for surface in ('parent', 'admin'):
         file = RUNTIME / (surface + '.pid')
         if file.exists():
@@ -622,7 +629,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('setup').add_argument('--source', help='可选：导入到本机开发库的旧版数据包；原文件只读')
     sub.add_parser('reset-admin').add_argument('--login-name', default='admin')
-    for name in ('start', 'stop', 'restart', 'plugins-setup', 'plugins-runtime-start', 'status', 'test'):
+    for name in ('start', 'stop', 'restart', 'https-start', 'https-stop', 'plugins-setup', 'plugins-runtime-start', 'status', 'test'):
         sub.add_parser(name)
     for name in ('plugins-dev-start', 'plugins-dev-stop', 'plugins-dev-status'):
         item = sub.add_parser(name)
@@ -637,6 +644,13 @@ def main():
         if args.command == 'setup': setup(args.source)
         elif args.command == 'start': start()
         elif args.command == 'stop': stop()
+        elif args.command == 'https-start':
+            if not health('http://127.0.0.1:18787') or not plugin_runtime_ready():
+                raise RuntimeError('请先运行 scripts/dev.py start 启动本地测试环境。')
+            dev_https.start(_lan_ip())
+        elif args.command == 'https-stop':
+            dev_https.stop(disable=True)
+            print('已关闭本地 HTTPS，保留了证书和原有 HTTP 服务。')
         elif args.command == 'restart':
             stop()
             for _ in range(30):
@@ -671,7 +685,7 @@ def main():
         elif args.command == 'reset-admin': reset_admin(args.login_name)
         elif args.command == 'status':
             print(json.dumps({**{surface: health('http://127.0.0.1:' + str(port)) for surface, port in [('parent',18787),('admin',18788)]},
-                              'pluginRuntime': plugin_runtime_ready()}))
+                              'pluginRuntime': plugin_runtime_ready(), 'parentHttps': dev_https.status()}))
         else:
             prepare_database()
             environment = {**os.environ, 'PYTHONPATH': str(ROOT / 'backend'), 'LELE_TEST_CONFIG': str(TEST_RUNTIME / 'config.json'),

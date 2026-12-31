@@ -4,9 +4,9 @@
 
 ## 本地构建与安装
 
-知书达里 1.0.88 需要平台 API 1.14 和前端协议 1.1。先更新宿主后端和插件运行服务，再安装新版插件。继续使用插件 v3 表和已有的凭据密钥。
+知书达里 1.1.12 需要平台 API 1.17 和前端协议 1.1。先更新宿主后端、插件运行服务和家长端，确认[私有 OSS 图片存储](../../docs/oss-storage.md)正常，再安装新版插件。继续使用插件 v3 表和已有媒体表，无需为阅读记录建表。
 
-先更新家长端的图片来源白名单，再部署插件。封面使用图书馆返回的已校验 HTTPS 地址，浏览器从图源加载。馆方会话凭据保存在服务端，书目查询复用当前读者的有效会话。
+馆方会话凭据保存在服务端。找书、全库搜索和订单使用当前读者的有效会话，列表封面使用经过校验的馆方 HTTPS 地址。保存到阅读记录的封面转存至私有 OSS。
 
 ```sh
 node_modules/.bin/tsc --noEmit -p plugins/zhishudali/tsconfig.json
@@ -14,6 +14,23 @@ node_modules/.bin/tsc --noEmit -p plugins/zhishudali/tsconfig.json
 ```
 
 在本地环境登记构建产物，设置儿童发布范围，由负责人安装并启用。运营环境按[插件独立部署](../../docs/plugins/deployment.md)中的预览和兼容性检查执行。
+
+## 阅读记录
+
+每个孩子每本书只记一条，整本计入读完当天。新增和修改时，书名、字数、ISBN、读完日期和图书封面五项都必填。字数以「字」为单位输入正整数。电脑端使用日历页的日期选择器，触屏设备沿用系统日期选择器。页面顶部按本月、今年、累计展示读完的本数和字数，点概览行可查看精确字数。
+
+每月阅读量使用双轴柱状图，柱顶数字按对应坐标轴的单位显示，黄色对应左轴字数，青绿色对应右轴本数。可通过下拉框切换年份，也可以在触屏上左右拖动图表。右滑查看更早的年份，左滑查看更新的年份。拖动时可以预览相邻年份，松手后自动停靠。轻微拖动会回到原位。点击图表中的月份可筛选下方时间线，再点一次取消。时间线按读完日期倒序展示，可在搜索框输入书名或 ISBN 查找记录。修改日期、补填字数或删除记录会更新对应月份。
+
+- 在「我的 → 我的订单」点「记为读完」可从该单选书。也可以在「阅读记录 → 从我的订单选」查看已完成的借阅单。选书时隐藏已添加的图书及没有可选图书的订单。每次只选一本，改选其他图书会替换原选择。确认时可返回「重新选书」。
+- 订单选书进入确认页时只自动补齐缺失的书目信息。主动点击「查找书目」会跳过缓存，重新向小花生查询该 ISBN，按返回的非空字段更新表单。读完日期和未返回的字段保持不变，馆方订单不受影响。
+- 「记一本」提供「从我的订单选」和「手工创建」两个入口。无读者证也能手工创建，在表单内扫码或输入 ISBN 查找书目。点击书号旁的扫码图标会打开扫码框。实时扫码需要安全上下文和相机授权，优先使用后置相机。iPad 通过局域网 HTTP 访问时会直接请求系统相机拍摄条码，确认照片后自动识别并查书。也可选择已有条码照片。条码照片和视频帧仅在设备上识别，关闭扫码框时即停止取景。书目或订单缺少资料时，需要补齐后再保存。
+- 每次成功识别条码后，按本次 ISBN 重新填写书名、封面和字数，保留选定的读完日期。移除封面后，可点击「查找书目」重新获取同一 ISBN 的封面，保留已填写的书名和字数。缺少字数时输入框留空，保存时再检查必填项。取消扫码不影响表单。
+- ISBN-10 和 ISBN-13 统一按校验后的 13 位书号比较。同号分册可在书名末尾注明「上册」「下册」或「第 1 册」等。历史记录缺少 ISBN 时，仍可按馆方书目编号核对。
+- 字数达到 100 万、平均每页超过 1500 字、疑似整套或分册引用网页字数时，需核对单册版权页并点击「确认字数」后保存。旧版缺字数的记录仍可查看和补填，在补齐前仅计本数。
+
+服务端按 ISBN 查询小花生公开网页，核对详情书号，查询时不发送孩子、订单、读者证或照片。单进程最多缓存 128 个书号，命中有效期 1 小时，未命中 2 分钟，异常不缓存。查不到或网页异常时可手填。已保存的书目不会随网页变化自动更新。上线前应向小花生确认自动查询、缓存、封面展示及转存的授权范围。
+
+确认保存时，来自小花生、借阅单和手动上传的封面共用宿主的私有图片存储。未保存的草稿不会上传 OSS。查询未命中、填写错误或保存失败时，家长端以 Toast 提示，保留表单供修改或重试。
 
 ## 连接图书馆
 
@@ -58,7 +75,7 @@ node_modules/.bin/tsc --noEmit -p plugins/zhishudali/tsconfig.json
 
 ```sh
 export LELE_TEST_CONFIG=data/testing/backend/config.json
-PYTHONPATH=backend .venv/bin/python -m unittest tests.backend.test_zhishudali_runtime tests.backend.test_zhishudali_member_writes tests.backend.test_zhishudali_upstream
+PYTHONPATH=backend .venv/bin/python -m unittest tests.backend.test_zhishudali_runtime tests.backend.test_zhishudali_member_writes tests.backend.test_zhishudali_upstream tests.backend.test_zhishudali_bibliography
 node tests/browser/zhishudali_member_operations.mjs
 node --test tests/browser/zhishudali_return_address.mjs
 TOUCH_BROWSER=webkit node --test tests/browser/zhishudali_return_address.mjs

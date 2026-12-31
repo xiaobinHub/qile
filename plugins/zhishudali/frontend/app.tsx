@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { BookOpen, CircleUserRound, Search, UserRound } from "lucide-react"
+import { BookMarked, BookOpen, CircleUserRound, Search, UserRound } from "lucide-react"
 import type { PluginContext } from "@plugin-sdk/index"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@shared/components/ui/tabs"
 import { LibraryAccount } from "./account"
-import { createApi, errorText, useResource } from "./api"
+import { createApi, errorText, useResource, type LibraryApi } from "./api"
 import { FindPane, SearchPane, type OpenBook } from "./catalog"
 import { Detail } from "./detail"
 import { OperationNotice, useMemberOperations } from "./member-operations"
@@ -12,11 +12,16 @@ import { useReceipts } from "./receipts"
 import type { BookSelection, Items, Library, SessionStatus } from "./types"
 import { Button, Loading, Retry, SurfaceContext } from "./ui"
 import "./utilities.css"
+import { ReadingContext, type Shortcut } from "./reading/shared"
+import { ReadingPane } from "./reading/page"
+import { loadBooks } from "./reading/model"
 import "./style.css"
+import "./reading/style.css"
 
 const tabs = [
   { id: "find", label: "找书", icon: BookOpen },
   { id: "search", label: "全库搜索", icon: Search },
+  { id: "reading", label: "阅读记录", icon: BookMarked },
   { id: "my", label: "我的", icon: UserRound },
 ] as const
 type Page = (typeof tabs)[number]["id"]
@@ -30,27 +35,14 @@ function LibraryWorkspace({
   scope,
   page,
   active,
-  isCurrentBinding,
-  onSessionError,
+  api,
 }: {
   context: PluginContext
   scope: Binding
   page: Page
   active: boolean
-  isCurrentBinding: (scope: Binding) => boolean
-  onSessionError: (scope: Binding, code: string) => void
+  api: LibraryApi
 }) {
-  const api = useMemo(
-    () =>
-      createApi(context, {
-        bindingRevision: scope.bindingRevision,
-        isCurrent: () => isCurrentBinding(scope),
-        onError: (code) => {
-          if (libraryErrors.has(code)) onSessionError(scope, code)
-        },
-      }),
-    [context, isCurrentBinding, onSessionError, scope],
-  )
   const notify = useCallback(
     (message: string) => {
       if (api.isCurrent() && context.isActive()) context.notify(message)
@@ -59,7 +51,10 @@ function LibraryWorkspace({
   )
   const [detail, setDetail] = useState<{ selection: BookSelection; anchor: HTMLElement }>()
   const loadLibraries = useCallback(() => api.get<Items<Library>>("catalog/libraries"), [api])
-  const libraryList = useResource(loadLibraries, active && (page !== "find" || Boolean(detail)))
+  const libraryList = useResource(
+    loadLibraries,
+    active && (page === "search" || page === "my" || Boolean(detail)),
+  )
   const libraries = libraryList.data?.items ?? emptyLibraries
   const operations = useMemberOperations(
     api,
@@ -68,16 +63,24 @@ function LibraryWorkspace({
     context.child.id,
     scope.bindingRevision,
   )
-  const receipts = useReceipts(api, active, operations.refresh, context.child.id, scope.bindingRevision)
+  const receipts = useReceipts(
+    api,
+    active,
+    operations.refresh,
+    context.child.id,
+    scope.bindingRevision,
+  )
   const openBook: OpenBook = (selection, anchor) => setDetail({ selection, anchor })
 
   return (
     <>
-      {page !== "my" && (operations.pending.length > 0 || operations.lookups.length > 0) && (
-        <div className="zsd-operation">
-          <OperationNotice operations={operations} />
-        </div>
-      )}
+      {page !== "my" &&
+        page !== "reading" &&
+        (operations.pending.length > 0 || operations.lookups.length > 0) && (
+          <div className="zsd-operation">
+            <OperationNotice operations={operations} />
+          </div>
+        )}
       <TabsContent value="find" forceMount hidden={page !== "find"} className="zsd-tab-panel">
         <FindPane api={api} active={active && page === "find"} openBook={openBook} />
       </TabsContent>
@@ -148,7 +151,7 @@ function AppScope({ context }: { context: PluginContext }) {
     currentScope.current = scope
     setConnection({ session: next, scope })
     if (!scope) {
-      setPage("find")
+      setPage((value) => (value === "reading" ? value : "find"))
       setAccount(undefined)
     }
   }, [])
@@ -177,7 +180,7 @@ function AppScope({ context }: { context: PluginContext }) {
         (current) => current && { session: { ...current.session, status: "reconnect_required" } },
       )
       setChecking(false)
-      setPage("find")
+      setPage((value) => (value === "reading" ? value : "find"))
       setAccount(undefined)
       if (code === "BINDING_CHANGED" && context.isActive()) void refreshStatus()
     },
@@ -220,6 +223,25 @@ function AppScope({ context }: { context: PluginContext }) {
     }
   }
 
+  const [shortcut, setShortcut] = useState<Shortcut>()
+  const [ordersActive, setOrdersActive] = useState(false)
+  const loadReading = useCallback(() => loadBooks(api), [api])
+  const reading = useResource(loadReading, active && (page === "reading" || ordersActive))
+  const library = useMemo(
+    () =>
+      scope &&
+      createApi(context, {
+        bindingRevision: scope.bindingRevision,
+        isCurrent: () => isCurrentBinding(scope),
+        onError: (code) => {
+          if (libraryErrors.has(code)) onSessionError(scope, code)
+        },
+      }),
+    [context, scope, isCurrentBinding, onSessionError],
+  )
+  useEffect(() => {
+    if (shortcut && shortcut.api !== library) setShortcut(undefined)
+  }, [library, shortcut])
   const ready = active && !checking && !statusError
   const accountTail = /^\*{4}([A-Za-z0-9]{4})$/.exec(session?.maskedAccount ?? "")?.[1]
   const accountProps = session && {
@@ -242,18 +264,41 @@ function AppScope({ context }: { context: PluginContext }) {
   return (
     <SurfaceContext.Provider value={surface}>
       <div className="zhishudali-ui">
-        {scope && accountProps ? (
-          <>
-            <Tabs className="zsd-app" value={page} onValueChange={(next) => setPage(next as Page)}>
-              <div className="zsd-nav">
-                <TabsList variant="line" className="zsd-main-tabs" aria-label="知书达里">
-                  {tabs.map(({ id, label, icon: Icon }) => (
+        <ReadingContext.Provider
+          value={{
+            api,
+            library,
+            books: reading.data ?? [],
+            refresh: reading.refresh,
+            bindingRevision: scope?.bindingRevision,
+            open: setShortcut,
+            setOrdersActive,
+          }}
+        >
+          <Tabs className="zsd-app" value={page} onValueChange={(next) => setPage(next as Page)}>
+            <div className="zsd-nav">
+              <TabsList variant="line" className="zsd-main-tabs" aria-label="知书达里">
+                {scope ? (
+                  tabs.map(({ id, label, icon: Icon }) => (
                     <TabsTrigger key={id} value={id}>
                       <Icon data-icon="inline-start" />
                       {label}
                     </TabsTrigger>
-                  ))}
-                </TabsList>
+                  ))
+                ) : (
+                  <>
+                    <TabsTrigger value="find">
+                      <BookOpen />
+                      图书馆登录
+                    </TabsTrigger>
+                    <TabsTrigger value="reading">
+                      <BookMarked />
+                      阅读记录
+                    </TabsTrigger>
+                  </>
+                )}
+              </TabsList>
+              {scope && (
                 <Button
                   variant="ghost"
                   size={accountTail ? "default" : "icon"}
@@ -264,49 +309,77 @@ function AppScope({ context }: { context: PluginContext }) {
                   <CircleUserRound aria-hidden="true" className="size-5" data-icon="inline-start" />
                   {accountTail && <span className="tabular-nums">{accountTail}</span>}
                 </Button>
-              </div>
-              {statusError && (
-                <div className="zsd-operation">
-                  <Retry message={statusError} onRetry={refreshStatus} />
-                </div>
               )}
-              <LibraryWorkspace
-                key={scope.generation}
-                scope={scope}
-                context={context}
-                page={page}
-                active={ready}
-                isCurrentBinding={isCurrentBinding}
-                onSessionError={onSessionError}
-              />
-            </Tabs>
-            {account && (
-              <LibraryAccount
-                key={accountKey}
-                {...accountProps}
-                display="dialog"
-                returnFocus={account}
-                onClose={() => setAccount(undefined)}
-              />
-            )}
-          </>
-        ) : (
-          <div className="zsd-app">
-            {accountProps ? (
-              <LibraryAccount key={accountKey} {...accountProps} display="page" />
-            ) : (
-              <div className="zsd-scroll zsd-login">
-                <div className="zsd-login-panel">
-                  {statusError ? (
+            </div>
+            {scope && library ? (
+              <>
+                {statusError && page !== "reading" && (
+                  <div className="zsd-operation">
                     <Retry message={statusError} onRetry={refreshStatus} />
-                  ) : (
-                    <Loading label="正在读取图书馆账号状态…" />
-                  )}
-                </div>
-              </div>
+                  </div>
+                )}
+                <LibraryWorkspace
+                  key={scope.generation}
+                  scope={scope}
+                  api={library}
+                  context={context}
+                  page={page}
+                  active={ready}
+                />
+              </>
+            ) : (
+              <TabsContent
+                value="find"
+                className="zsd-tab-panel"
+                forceMount
+                hidden={page !== "find"}
+              >
+                {accountProps ? (
+                  <LibraryAccount
+                    key={accountKey}
+                    {...accountProps}
+                    active={ready && page === "find"}
+                    display="page"
+                  />
+                ) : (
+                  <div className="zsd-scroll zsd-login">
+                    <div className="zsd-login-panel">
+                      {statusError ? (
+                        <Retry message={statusError} onRetry={refreshStatus} />
+                      ) : (
+                        <Loading label="正在读取图书馆账号状态…" />
+                      )}
+                    </div>
+                  </div>
+                )}
+              </TabsContent>
             )}
-          </div>
-        )}
+            <TabsContent
+              value="reading"
+              forceMount
+              hidden={page !== "reading"}
+              className="zsd-tab-panel"
+            >
+              <ReadingPane
+                active={active && page === "reading"}
+                shortcut={shortcut}
+                clearShortcut={() => setShortcut(undefined)}
+                showPage={() => setPage("reading")}
+                loading={reading.loading}
+                error={reading.error}
+              />
+            </TabsContent>
+          </Tabs>
+          {scope && accountProps && account && (
+            <LibraryAccount
+              key={accountKey}
+              {...accountProps}
+              display="dialog"
+              returnFocus={account}
+              onClose={() => setAccount(undefined)}
+            />
+          )}
+        </ReadingContext.Provider>
       </div>
     </SurfaceContext.Provider>
   )

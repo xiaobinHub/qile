@@ -21,7 +21,8 @@ SESSIONS = 'login-session'
 CHALLENGE = 'library-login-challenge'
 REMEMBERED = 'library-remembered-login'
 REFRESH = 'library-refresh'
-RESERVED_COLLECTIONS = frozenset({BINDING, SESSIONS, CHALLENGE, REMEMBERED, REFRESH})
+RESERVED_COLLECTIONS = frozenset({BINDING, SESSIONS, CHALLENGE, REMEMBERED, REFRESH,
+                                  'reading-books', 'reading-index'})
 JOB_ACTIONS = frozenset({'library.get', 'library.refresh.begin', 'library.invalidate'})
 MANAGE_ACTIONS = frozenset({'library.challenge', 'library.login.begin', 'library.login.finish', 'library.login.fail',
                             'library.disconnect', 'library.forget-login', 'library.reveal-password'})

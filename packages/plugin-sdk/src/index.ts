@@ -9,6 +9,8 @@ export type PluginContext = {
   isActive(): boolean
   /** Fired when the user leaves or returns. Do not close drafts or dialogs on leave. */
   onVisibility(listener: (active: boolean) => void): () => void
+  /** Prompt before a voluntary child change. Hidden tabs keep drafts until unmount. */
+  guardChildChange?(guard: () => boolean): () => void
   api<T>(
     path: string,
     options?: { method?: "GET" | "POST" | "PUT" | "DELETE"; body?: unknown },

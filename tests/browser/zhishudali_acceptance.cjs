@@ -178,7 +178,7 @@ const pagination = (page, total, pageSize = 12) => ({
 
 function mockLibrary(initial = true, {
   configured = true, failFirstNextPage = false, holdFirstFavoriteAdd = false,
-  cartInitially = false, favoritesInitially = [],
+  cartInitially = false, favoritesInitially = [], initialRevision,
 } = {}) {
   let connected = initial,
     cart = cartInitially,
@@ -191,7 +191,7 @@ function mockLibrary(initial = true, {
   let loseSubmitResponse = false
   let failFirstReceiptLookup = false
   const operationResults = new Map()
-  let revision = initial ? 2 : 1
+  let revision = initialRevision ?? (initial ? 2 : 1)
   let captchaCount = 0
   let rememberedUsername
   let rememberedPassword
@@ -217,6 +217,10 @@ function mockLibrary(initial = true, {
   async function respond(route) {
     const request = route.request()
     const runtimePath = new URL(request.url()).pathname.split("/runtime/")[1]
+    if (runtimePath.startsWith("reading/")) {
+      if (runtimePath === "reading/lookup") return route.fulfill({ json: ok({items:[]}) })
+      return route.continue()
+    }
     const scoped = /^binding\/([0-9]+)\/(.+)$/.exec(runtimePath)
     if (!runtimePath.startsWith("auth/")) {
       assert.equal(Number(scoped?.[1]), session().bindingRevision)
@@ -930,6 +934,14 @@ async function run() {
 
   const desktop = await chromium.launch()
   browsers.push(desktop)
+  await require("./zhishudali_reading.cjs")({
+    desktop, webkit, origin, childId: fixture.childId, checks, watch, mockLibrary, mockCoverCdn,
+    signIn, screenshot, noOverflow, image, orderRecords, ok, pagination,
+  })
+  if (process.env.LELE_ZHISHUDALI_READING_ONLY === "1") {
+    assert.deepEqual(failures, [])
+    return
+  }
   if (process.env.LELE_ZHISHUDALI_LIVE_CAPTCHA === "1") {
     await verifyLiveCaptcha(desktop, origin, fixture.childId)
   }

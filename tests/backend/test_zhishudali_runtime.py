@@ -206,6 +206,202 @@ class LibraryRuntimeTests(DatabaseFixture):
 
         return self.service.transaction(configure)
 
+    def reading(self, action, body=None, context=None):
+        signed = self.gateway.signer.issue(context or self.context(), actor=self.user_id, ttl=60)
+        return handle(partial(self.call, context=signed), self.client, 'reading/' + action, 'POST', body or {})
+
+    def reading_book(self, **changes):
+        from tests.backend.test_media_storage import png, data_url
+        from lele_growth.object_storage import ObjectStorage
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(self.service.media, 'objects',
+            ObjectStorage({'provider': 'test-filesystem', 'root': str(Path(folder).resolve())})))
+        return dict(id=uuid.uuid4().hex, revision=0, source='manual', date='2025-12-30', title='一本书',
+                    isbn='9787501611935', words=35000, wordSource='manual', cover=data_url(png())) | changes
+
+    def test_reading_requires_all_five_fields_before_upload(self):
+        book = self.reading_book()
+        with patch.object(self.service.media, 'stage') as stage:
+            for field in ('title', 'isbn', 'date', 'words', 'cover'):
+                for value in (None, '  ', ''):
+                    with self.subTest(field=field, value=value), self.assertRaises(LibraryError):
+                        self.reading('save', book | {field: value})
+                with self.subTest(missing=field), self.assertRaises(LibraryError):
+                    self.reading('save', {k: v for k, v in book.items() if k != field})
+            for words in (-1, 0, 3.5, '1万', True, 1000000000):
+                with self.subTest(words=words), self.assertRaises(LibraryError):
+                    self.reading('save', book | {'words': words})
+            stage.assert_not_called()
+        self.assertEqual(self.reading('list')['items'], [])
+
+    def test_reading_without_a_card_versions_and_child_scope(self):
+        self.remove_fixture_binding()
+        book = self.reading_book()
+        self.assertEqual(self.reading('list')['items'], [])
+        saved = self.reading('save', book)['item']
+        self.assertEqual(saved['words'], 35000)
+        self.assertEqual(self.reading('save', book)['item'], saved)
+        self.assertEqual(self.reading('list', context=self.sibling_context())['items'], [])
+        for changes in ({'title': ''}, {'date': '2999-01-01'}, {'date': '2025-02-29'}, {'words': 0},
+                        {'words': True}, {'isbn': '9787501611939'}, {'cover': 'http://127.0.0.1/x.jpg'},
+                        {'cover': 'https://img.xiaohuasheng.cn/1/Book/test.jpg'},
+                        {'pages': 159, 'words': 300000, 'wordSource': 'web'}):
+            with self.subTest(changes=changes), self.assertRaises(LibraryError):
+                self.reading('save', saved | changes)
+        with self.assertRaises(BridgeError) as duplicate:
+            self.reading('save', book | {'id': uuid.uuid4().hex})
+        self.assertEqual(duplicate.exception.code, 'BOOK_EXISTS')
+        updated = self.reading('save', saved | {'words': 59000, 'wordSource': 'manual', 'date': '2024-11-11'})['item']
+        self.assertEqual(self.reading('list')['items'], [updated])
+        self.assertEqual(updated['revision'], 2)
+        with self.assertRaises(BridgeError):
+            self.reading('delete', saved)
+        self.assertTrue(self.reading('delete', updated)['deleted'])
+        self.assertEqual(self.reading('list')['items'], [])
+        with self.assertRaises(BridgeError):
+            self.reading('save', book)
+
+    def test_reading_concurrent_entry_and_separate_volumes(self):
+        cover = self.reading_book()['cover']
+
+        def submit(code):
+            try:
+                return self.reading('save', dict(id=uuid.uuid4().hex, revision=0, source='isbn', isbn=code,
+                    title='图书', volume='上册', date='2025-02-01', cover=cover, words=32000, wordSource='verified'))['item']
+            except BridgeError as error:
+                return error.code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result = list(pool.map(submit, ['0-8044-2957-x', '9780804429573']))
+        self.assertIn('BOOK_EXISTS', result)
+        book, = self.reading('list')['items']
+        self.assertEqual(book['isbn'], '9780804429573')
+        with self.assertRaises(BridgeError) as empty_volume:
+            self.reading('save', book | {'id': uuid.uuid4().hex, 'revision': 0, 'cover': cover, 'volume': ''})
+        self.assertEqual(empty_volume.exception.code, 'BOOK_VOLUME_REQUIRED')
+        self.reading('save', book | {'id': uuid.uuid4().hex, 'revision': 0, 'cover': cover, 'volume': '下册'})
+        with self.assertRaises(BridgeError):
+            self.reading('save', book | {'volume': ''})
+        self.assertEqual(len(self.reading('list')['items']), 2)
+        with patch('lele_growth.plugins.library_reading.PAGE', 1):
+            page = self.reading('list')
+            self.assertEqual(page['next'], 1)
+            next_page = {'start': page['next'], 'revision': page['revision']}
+            self.assertNotEqual(page['items'], self.reading('list', next_page)['items'])
+            self.reading('delete', book)
+            with self.assertRaises(BridgeError):
+                self.reading('list', next_page)
+
+    def test_reading_legacy_pending_words_require_confirmation_when_edited(self):
+        book = self.reading_book(title='宇宙与地球', isbn='9787541065538', pages=159,
+                                 words=300000, wordSource='verified')
+        saved = self.reading('save', book)['item']
+        # Recreate an incomplete record from 1.1.2, without weakening the new save contract.
+        self.sql("""UPDATE lele.plugin_private_records SET payload=(payload - 'imageAssetId') || %s
+                    WHERE child_id=%s AND collection='reading-books' AND record_id=%s""",
+                 (Jsonb(dict(isbn='', words=None, pendingWords=300000, wordSource='web')),
+                  self.child_id, saved['id']))
+        item, = self.reading('list')['items']
+        self.assertIsNone(item['words'])
+        self.assertEqual(item['pendingWords'], 300000)
+        self.assertEqual(item['cover'], '')
+        with self.assertRaises(BridgeError) as similar:
+            self.reading('save', book | {'id': uuid.uuid4().hex})
+        self.assertEqual(similar.exception.code, 'BOOK_SIMILAR')
+        complete = item | {'isbn': book['isbn'], 'cover': book['cover']}
+        for changes in ({}, {'words': 300000, 'wordSource': 'verified'},
+                        {'words': 300000, 'pendingWords': None}):
+            with self.subTest(changes=changes), self.assertRaises(LibraryError):
+                self.reading('save', complete | changes)
+        confirmed = self.reading('save', complete | {'words': 300000, 'wordSource': 'verified', 'pendingWords': None})
+        self.assertEqual(confirmed['item']['words'], 300000)
+        self.assertEqual(confirmed['item']['date'], book['date'])
+
+    def reading_member(self):
+        from lele_growth.child_service import USER_COLUMNS
+        member = str(uuid.uuid4())
+        self.sql(f"INSERT INTO lele.users({USER_COLUMNS}) VALUES(%s,%s,'成员','parent','active',false,'unused')",
+                 (member, 'member-' + member))
+        self.sql('INSERT INTO lele.memberships(child_id,user_id,membership_version) VALUES(%s,%s,%s)',
+                 (self.child_id, member, str(uuid.uuid4())))
+        return member, self.gateway.signer.issue(self.context(), actor=member)
+
+    def test_reading_bridge_rechecks_child_membership_and_denies_direct_record_writes(self):
+        member, context = self.reading_member()
+        self.assertEqual(self.call('reading.list', {}, context=context)['items'], [])
+        book = self.reading_book()
+        for collection in ('reading-books', 'reading-index'):
+            with self.assertRaises(BridgeError):
+                self.call('private.put', {'collection': collection, 'recordId': book['id'], 'payload': book},
+                          context=context)
+        self.sql('DELETE FROM lele.memberships WHERE user_id=%s AND child_id=%s', (member, self.child_id))
+        with self.assertRaises(BridgeError) as caught:
+            handle(partial(self.call, context=context), self.client, 'reading/save', 'POST', book)
+        self.assertEqual(caught.exception.code, 'membership_revoked')
+
+    def test_reading_cover_revoked_during_object_write_is_not_attached(self):
+        from lele_growth.object_storage import ObjectStorage
+        member, context = self.reading_member()
+        book = self.reading_book(title='上传中撤权')
+        with tempfile.TemporaryDirectory() as folder:
+            objects = ObjectStorage({'provider': 'test-filesystem', 'root': str(Path(folder).resolve())})
+            put = objects.put
+
+            def revoke_after_put(key, image):
+                put(key, image)
+                self.sql('DELETE FROM lele.memberships WHERE user_id=%s AND child_id=%s', (member, self.child_id))
+
+            with patch.object(self.service.media, 'objects', objects), patch.object(objects, 'put', side_effect=revoke_after_put):
+                with self.assertRaises(BridgeError) as caught:
+                    handle(partial(self.call, context=context), self.client, 'reading/save', 'POST', book)
+            self.assertEqual(caught.exception.code, 'membership_revoked')
+            self.assertEqual(self.reading('list')['items'], [])
+            self.assertEqual(self.sql('SELECT state FROM lele.media_assets WHERE child_id=%s', (self.child_id,)),
+                             [('failed',)])
+
+    def test_reading_cover_asset_ownership_and_retry(self):
+        from tests.backend.test_media_storage import png, data_url
+        from lele_growth.object_storage import ObjectStorage
+        from lele_growth.storage import StoreError
+        raw = png()
+        new = self.reading_book(title='封面测试')
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.service.media, 'objects',
+                ObjectStorage({'provider':'test-filesystem', 'root':str(Path(folder).resolve())})) as objects:
+            with patch.object(objects, 'put', side_effect=StoreError(503, '模拟上传中断')), self.assertRaises(BridgeError):
+                self.reading('save', new)
+            self.assertFalse(self.reading('list')['items'])
+            saved = self.reading('save', new)['item']
+            self.assertTrue(saved['cover'].startswith(f'/api/children/{self.child_id}/assets/'))
+            self.assertEqual(self.reading('save', new)['item'], saved)
+            asset = saved['cover'].split('/')[-1]
+            key, state = self.sql('SELECT object_key,state FROM lele.media_assets WHERE id=%s', (asset,))[0]
+            self.assertIn(f'/children/{self.child_id}/images/', key)
+            self.assertEqual(state, 'attached')
+            self.assertEqual(self.service.media.read_asset(self.child_id, asset, self.token).content, raw)
+            payload, = self.sql("SELECT payload FROM lele.plugin_private_records WHERE child_id=%s AND collection='reading-books'", (self.child_id,))[0]
+            self.assertEqual(payload['imageAssetId'], asset)
+            self.assertNotIn('cover', payload)
+            self.assertNotIn('base64', json.dumps(payload))
+            sibling = self.sibling_context()
+            with self.assertRaises(ApiError):
+                self.service.media.read_asset(sibling['child_id'], asset, self.token)
+            with self.assertRaises(BridgeError):
+                self.reading('save', new | {'cover': saved['cover']}, sibling)
+            updated = self.reading('save', saved | {'date':'2025-01-01'})['item']
+            self.assertEqual(updated['cover'],saved['cover'])
+            with self.assertRaises(LibraryError):
+                self.reading('save', updated | {'cover': ''})
+            self.assertEqual(self.reading('list')['items'], [updated])
+            with patch('zhishudali.bibliography._fetch', return_value=raw) as fetched:
+                ordered = dict(new, source='order', title='借阅单', isbn='9787556236572', id=uuid.uuid4().hex, recordId='120',
+                               bindingRevision=self.call('library.get', {})['bindingRevision'],
+                               cover='https://img1.doubanio.com/mpic/test.jpg')
+                another = self.reading('save', ordered)['item']
+                self.assertTrue(another['cover'].startswith('/api/children/'))
+                self.assertEqual(fetched.call_args.args[:2], ('img1.doubanio.com', '/mpic/test.jpg'))
+                self.assertEqual(len(list(Path(folder).rglob('*.png'))), 1)
+            with self.assertRaises(BridgeError):
+                self.reading('save', dict(ordered, cover=data_url(raw), bindingRevision=-1, id=uuid.uuid4().hex))
+
     def test_old_member_id_is_closed_atomically_and_never_applied_to_another_book(self):
         self.login()
         target = self.selection['items'][0]
