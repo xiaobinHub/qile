@@ -59,16 +59,33 @@ class MediaService:
 
     def _upload(self,child,content,mime,upload_id,member,token,csrf,origin):
         image=inspect_image(content,mime)
+        return self.stage(child, image, upload_id, lambda cur: self.auth(
+            cur, child, token, csrf, origin, write=True, member=member))
+
+    def stage(self, child, image, upload_id, authorize, *, retry_expired=False):
+        """Share the verified upload lifecycle with authenticated host adapters."""
+        require(isinstance(upload_id,str) and UPLOAD_ID.fullmatch(upload_id),400,'上传编号不正确。')
         key=self.objects.key(child,image)
         lease=identity()
         def begin(cur):
-            user,context=self.auth(cur,child,token,csrf,origin,write=True,member=member)
+            user,context=authorize(cur)
             cur.execute("SELECT 1 FROM lele.media_assets WHERE child_id=%s AND object_key=%s AND state='deleted' AND lease_token IS NOT NULL LIMIT 1",(child,key))
             require(cur.fetchone() is None,409,'图片正在清理，请稍后重试原上传。','asset_cleanup')
-            cur.execute('SELECT id,content_sha256,state,lease_until>now(),membership_version FROM lele.media_assets WHERE child_id=%s AND uploaded_by=%s AND upload_id=%s FOR UPDATE',(child,user[0],upload_id))
-            row=cur.fetchone()
-            if row:
+            # Host-derived IDs repeat across attempts. Under the child lock, skip only
+            # fully cleaned generations and keep retries on the same live upload.
+            current_id = upload_id
+            generation = 0
+            while True:
+                cur.execute('SELECT id,content_sha256,state,lease_until>now(),membership_version,lease_token FROM lele.media_assets WHERE child_id=%s AND uploaded_by=%s AND upload_id=%s FOR UPDATE',(child,user[0],current_id))
+                row = cur.fetchone()
+                if not row:
+                    break
                 require(row[1]==image.sha256 and row[4]==context[4],409,'此上传编号已用于其他图片或权限版本。')
+                if not retry_expired or row[2] != 'deleted' or row[5] is not None:
+                    break
+                generation += 1
+                current_id = f'{upload_id}:{generation}'
+            if row:
                 if row[2] in ('staged','attached'): return {'assetId':row[0],'status':row[2],'imageUrl':image_url(child,row[0])}
                 require(row[2]!='deleted',409,'此上传已过期，请重新选择图片。')
                 if row[2]=='uploading' and row[3]: return {'assetId':row[0],'status':'uploading'}
@@ -76,7 +93,7 @@ class MediaService:
                 cur.execute("UPDATE lele.media_assets SET state='uploading',lease_token=%s,lease_until=now()+interval '2 minutes' WHERE id=%s",(lease,asset))
             else:
                 asset=identity()
-                cur.execute("INSERT INTO lele.media_assets(id,child_id,uploaded_by,upload_id,membership_version,object_key,content_sha256,mime_type,byte_size,width,height,state,lease_token,lease_until) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'uploading',%s,now()+interval '2 minutes')",(asset,child,user[0],upload_id,context[4],key,image.sha256,image.mime,len(content),image.width,image.height,lease))
+                cur.execute("INSERT INTO lele.media_assets(id,child_id,uploaded_by,upload_id,membership_version,object_key,content_sha256,mime_type,byte_size,width,height,state,lease_token,lease_until) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'uploading',%s,now()+interval '2 minutes')",(asset,child,user[0],current_id,context[4],key,image.sha256,image.mime,len(image.content),image.width,image.height,lease))
             return asset
         result=self.service.transaction(begin)
         if isinstance(result,dict): return result
@@ -84,7 +101,7 @@ class MediaService:
         try:
             self.objects.put(key,image)
             def finish(cur):
-                self.auth(cur,child,token,csrf,origin,write=True,member=member)
+                authorize(cur)
                 cur.execute("UPDATE lele.media_assets SET state='staged',lease_token=NULL,lease_until=NULL WHERE id=%s AND lease_token=%s AND state='uploading'",(asset,lease))
                 require(cur.rowcount==1,409,'上传状态已变化，请检查原上传结果。')
             self.service.transaction(finish)

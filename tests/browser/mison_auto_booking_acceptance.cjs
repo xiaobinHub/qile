@@ -54,6 +54,7 @@ exports.createAutoBookingFixture = function () {
     minNoticeHours = 25,
     sleep = { enabled: true, start: "23:00", end: "08:00" },
     notifications = { enabled: false, barkKeys: [], events: ["booked"] },
+    initialStatus,
   } = {}) {
     canManage = !member
     scheduleError = failSchedule
@@ -99,6 +100,7 @@ exports.createAutoBookingFixture = function () {
         message: "已完成本轮检查。",
       },
       canManage,
+      ...initialStatus,
     }
     if (visual) {
       config.teachers = [teachers[0], teachers[3], teachers[5]].map(teacherDTO)
@@ -176,6 +178,9 @@ exports.createAutoBookingFixture = function () {
     },
     get status() {
       return structuredClone(status)
+    },
+    setStatus(update) {
+      Object.assign(status, update)
     },
     getScheduleDays(teacherId, from = today, to = addDays(from, 13)) {
       return structuredClone(
@@ -761,7 +766,7 @@ exports.exerciseAutoBooking = async function ({
       "visual fixture captures never start or modify a strategy",
     )
   }
-  async function load(options = {}) {
+  async function openAutoBooking(options) {
     fixture.reset(options)
     child.role = options.member ? "member" : "owner"
     await page.setViewportSize(options.viewport ?? { width: 1440, height: 1000 })
@@ -779,6 +784,9 @@ exports.exerciseAutoBooking = async function ({
     )
     await tabs.getByRole("tab", { name: "自动约课", exact: true }).click()
     await auto.waitFor()
+  }
+  async function load(options = {}) {
+    await openAutoBooking(options)
     if (options.settings) await internalTab("预约设置").click()
     if (options.scheduleSwitch) return
     await (
@@ -789,6 +797,8 @@ exports.exerciseAutoBooking = async function ({
     if (!options.empty && !options.settings && !options.failSchedule) await ready()
   }
   async function run(name, fn) {
+    const selected = process.env.AUTO_BOOKING_CASE
+    if (selected && !name.includes(selected)) return
     try {
       await fn()
       checks.push(name)
@@ -1282,6 +1292,43 @@ exports.exerciseAutoBooking = async function ({
       )
     },
   )
+
+  await run("next check shows progress until the round finishes", async () => {
+    await openAutoBooking({
+      initialStatus: {
+        state: "running",
+        phase: "waiting",
+        enabled: true,
+        nextCheckAt: `${today}T22:02:53+08:00`,
+      },
+    })
+    const nextCheck = auto.locator(".mison-auto-metrics > div").filter({
+      has: page.getByText("下次检查", { exact: true }),
+    })
+    await nextCheck.getByText("22:02:53", { exact: true }).waitFor()
+
+    fixture.setStatus({ phase: "checking" })
+    await nextCheck.getByText("检查中", { exact: true }).waitFor()
+
+    fixture.setStatus({
+      phase: "booking",
+      totalBooked: 4,
+      nextCheckAt: `${today}T22:03:15+08:00`,
+    })
+    await auto
+      .locator(".mison-auto-metrics > div")
+      .filter({ has: page.getByText("累计自动预约", { exact: true }) })
+      .getByText("4 节", { exact: true })
+      .waitFor()
+    assert.equal(await nextCheck.locator("strong").textContent(), "检查中")
+
+    fixture.setStatus({
+      phase: "waiting",
+      lastCheckAt: `${today}T22:03:25+08:00`,
+      nextCheckAt: `${today}T22:07:36+08:00`,
+    })
+    await nextCheck.getByText("22:07:36", { exact: true }).waitFor()
+  })
 
   await run("start confirmation, immediate stop and reconciliation uses enabled", async () => {
     await load()

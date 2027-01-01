@@ -97,6 +97,7 @@ export class Runtime {
   private checking = false
   private editing = 0
   private navigationGuard: (() => boolean) | null = null
+  private childChangeGuards = new Set<() => boolean>()
   private pending: { signature: string; path: string; body: unknown } | null = null
   private writing = false
   private normalUnconfirmed = false
@@ -130,6 +131,7 @@ export class Runtime {
     this.completionJobs.clear()
     this.editing = 0
     this.navigationGuard = null
+    this.childChangeGuards.clear()
     this.patch({
       child: null,
       data: null,
@@ -294,7 +296,7 @@ export class Runtime {
     this.patch({ children })
   }
   enter = async () => {
-    if (this.navigationGuard && !this.navigationGuard()) {
+    if (!this.canChangeChild()) {
       if (this.state.child) history.replaceState(null, "", `/children/${this.state.child.id}`)
       return
     }
@@ -334,7 +336,7 @@ export class Runtime {
     await this.enter()
   }
   selectChild = async (id: string, replace: boolean | "replace" = true) => {
-    if (this.navigationGuard && !this.navigationGuard()) return
+    if (!this.canChangeChild()) return
     if (this.state.busy || this.pending || this.completionJobs.size)
       throw new ApiError("请先完成保存，或刷新核对上一项保存结果。", "busy")
     const child = this.state.children.find((c) => c.id === id)
@@ -633,6 +635,17 @@ export class Runtime {
     return () => {
       if (this.navigationGuard === guard) this.navigationGuard = null
     }
+  }
+  guardChildChange = (guard: () => boolean) => {
+    this.childChangeGuards.add(guard)
+    return () => {
+      this.childChangeGuards.delete(guard)
+    }
+  }
+  private canChangeChild() {
+    if (this.navigationGuard && !this.navigationGuard()) return false
+    for (const guard of this.childChangeGuards) if (!guard()) return false
+    return true
   }
   checkContext = async () => {
     if (

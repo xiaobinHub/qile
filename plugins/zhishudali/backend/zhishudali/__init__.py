@@ -7,7 +7,7 @@ from functools import partial
 
 from lele_plugin_sdk.bridge import BridgeClient, BridgeError
 
-from . import auth, member_writes, return_booking
+from . import auth, member_writes, reading, return_booking
 from .checkout import Checkout
 from .journal import Journal
 from .upstream import LibraryClient, LibraryError, LibraryView
@@ -62,6 +62,8 @@ def handle(call, client, path, method, body):
         raise LibraryError('VALIDATION_ERROR', '请求格式不正确。')
     if AUTH_ROUTES.get(path) == method:
         return auth.handle(call, client, path, body)
+    if path.startswith('reading/'):
+        return reading.handle(call, path, method, body)
     scoped = re.fullmatch(r'binding/([0-9]{1,12})/(.+)', path)
     if not scoped:
         raise LibraryError('BINDING_CHANGED', '请刷新图书馆连接后再继续。')

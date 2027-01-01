@@ -71,6 +71,8 @@ let discoverable = [],
 function libraryApi(path, { body = {} } = {}) {
   const route = path.replace(/^binding\/4\//, "")
   switch (route) {
+    case "reading/list":
+      return ok({ items: [], next: null, revision: 0 })
     case "auth/status":
       return ok({ status: "connected", configured: true, bindingRevision: 4 })
     case "catalog/categories":
@@ -769,7 +771,8 @@ try {
     const before = lookups.length
     await trigger.click()
     await expect.poll(() => lookups.slice(before)).toEqual(expectedBodies)
-    await expect(stale.getByText(message, { exact: true })).toBeVisible()
+    const account = stale.getByRole("tabpanel", { name: "我的", exact: true })
+    await expect(account.getByText(message, { exact: true })).toBeVisible()
     assert.deepEqual(lookups.slice(before), expectedBodies)
   }
   await lookupWith(() => ok({ items: [] }), staleButton("续借"), [dated], emptyLookup)

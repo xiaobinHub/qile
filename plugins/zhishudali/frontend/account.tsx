@@ -210,7 +210,7 @@ export function LibraryAccount(
   const form = loginPage ? (
     <form
       id={id}
-      aria-label="佛山图书馆登录"
+      aria-labelledby={id + "-title"}
       aria-busy={Boolean(busy)}
       onSubmit={changeConnection}
       autoComplete="off"
@@ -319,7 +319,7 @@ export function LibraryAccount(
     return (
       <section className="zsd-scroll zsd-login" aria-labelledby={id + "-title"}>
         <div className="zsd-login-panel">
-          <h2 id={id + "-title"}>登录佛山图书馆</h2>
+          <h2 id={id + "-title"}>登录「知书达里」</h2>
           {statusNotice}
           {connectionNotice}
           {form}

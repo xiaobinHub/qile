@@ -27,11 +27,31 @@ npm run build
 
 密码重置采用交互输入，不写入命令参数，并撤销旧管理员会话。
 
+## iPad 局域网 HTTPS
+
+在可信 Wi-Fi 下，先启动本地环境，再按需开启独立的家长端 HTTPS 服务。需要虚拟环境中有 `cryptography>=42`。
+
+```sh
+.venv/bin/python scripts/dev.py https-start
+.venv/bin/python scripts/dev.py status
+```
+
+命令会显示 HTTPS 网址、公开证书路径和 SHA-256 指纹。服务只监听所选局域网 IPv4 的 18443 端口，使用现有开发数据库和插件。它使用独立的 Secure 登录 Cookie，只对该进程授权当前 HTTPS 来源。原来的两个 HTTP 入口、管理端和生产配置保持不变。
+
+1. 在 Mac 上通过隔空投送将 `certificate` 指向的 `public/Lele-iPad.cer` 传到 iPad。只传这个公开文件，不要发送私钥或整个运行目录。
+2. 在 iPad 的“设置”里打开“已下载描述文件”，核对证书名称和指纹后安装。再到“通用 → 关于本机 → 证书信任设置”，仅对本次的 `Lele iPad Test` 证书开启完全信任。参见 Apple 的[安装说明](https://support.apple.com/zh-cn/102400)和[信任设置](https://support.apple.com/zh-cn/102390)。
+3. 用 iPad Safari 打开命令返回的 HTTPS 地址，重新登录。进入“阅读 → 阅读记录 → 记一本 → 扫码或手工录入”，点 ISBN 右侧的扫码图标，允许相机权限。遇到证书警告时，请先核对地址、证书和信任设置。
+
+首次开启后，`start` 和 `restart` 会在局域网地址相同时启动 HTTPS。`stop` 同时停止 HTTPS。地址改变或证书过期后，重新执行 `https-start`，按新输出更新 iPad 上的证书。证书有效期 90 天，签发私钥仅在生成时使用，不写入磁盘。
+
+测试结束后，可用 `.venv/bin/python scripts/dev.py https-stop` 单独停用 HTTPS 和自动启动。在 iPad 的“设置 → 通用 → VPN 与设备管理”里[移除测试描述文件](https://support.apple.com/zh-cn/guide/ipad/ipad03886972/ipados)。
+
 ## 私有运行目录
 
 ```text
 data/development/
   config.json           现用数据库、来源及 OSS 配置
+  https/                可选的家长端 HTTPS 证书、服务端私钥和运行状态
   oss-credentials.json  现用 OSS 凭据
   accounts.json         初始化资料
   pg-password           初始化 PostgreSQL 用的本地密码文件

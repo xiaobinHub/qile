@@ -1,4 +1,6 @@
-import { useCallback, useId, useState } from "react"
+import { useCallback, useEffect, useId, useState } from "react"
+import { dateLabel, eligible, fromOrder, sameBook } from "./reading/model"
+import { useReading } from "./reading/shared"
 import { ChevronDown, Truck } from "lucide-react"
 import { Badge } from "@shared/components/ui/badge"
 import { Skeleton } from "@shared/components/ui/skeleton"
@@ -44,6 +46,7 @@ function OrderCard({
   onTrack: (anchor: HTMLButtonElement) => void
 }) {
   const [expanded, setExpanded] = useState(false)
+  const { library, open, books: read } = useReading()
   const booksId = useId()
   const books = order.books ?? []
   const visibleBooks = expanded ? books : books.slice(0, previewBookCount)
@@ -69,18 +72,30 @@ function OrderCard({
             {order.waybill && <span>运单号 {order.waybill}</span>}
           </p>
         </div>
-        {order.waybill && order.logisticsReference && (
-          <Button variant="outline" onClick={(event) => onTrack(event.currentTarget)}>
-            <Truck data-icon="inline-start" />
-            查看物流
-          </Button>
-        )}
+        <div className="zsd-wrap">
+          {library && eligible(order) && (
+            <Button
+              variant="outline"
+              onClick={(event) => open({ order, anchor: event.currentTarget, api: library })}
+            >
+              记为读完
+            </Button>
+          )}
+          {order.waybill && order.logisticsReference && (
+            <Button variant="outline" onClick={(event) => onTrack(event.currentTarget)}>
+              <Truck data-icon="inline-start" />
+              查看物流
+            </Button>
+          )}
+        </div>
       </header>
       {books.length ? (
         <ul className="zsd-order-books" id={booksId}>
           {visibleBooks.map((book) => {
             const publication = bookPublication(book)
             const volume = displayVolume(book.volume)
+            const entry = fromOrder(book, "")
+            const finished = eligible(order) && read.find((item) => sameBook(item, entry))
             return (
               <li key={book.id}>
                 <Cover className="zsd-cart-cover" url={book.cover} />
@@ -91,6 +106,7 @@ function OrderCard({
                   </h4>
                   <span>{book.author || "作者未提供"}</span>
                   {publication && <span>{publication}</span>}
+                  {finished && <span>已于 {dateLabel(finished.date)}读完</span>}
                 </div>
               </li>
             )
@@ -212,6 +228,7 @@ export function OrdersPane({
   initialType?: OrderType
 }) {
   const [track, setTrack] = useState<{ order: LibraryOrder; anchor: HTMLElement }>()
+  const { setOrdersActive } = useReading()
   const initialQuery = initialType === "2" ? initialReturnOrder : initialOrder
   const pages = usePages<LibraryOrder, OrderQuery>(
     api,
@@ -225,6 +242,10 @@ export function OrdersPane({
   const { ref, onScroll } = scroll
   const orders = [...new Map(pages.items.map((order) => [order.id, order])).values()]
   const { type, status } = pages.query ?? initialQuery
+  useEffect(() => {
+    setOrdersActive(active && type === "1")
+    return () => setOrdersActive(false)
+  }, [active, type, setOrdersActive])
   const typeName = type === "1" ? "借阅单" : "还回单"
   const emptyTitle = status === "all" ? `暂无${typeName}` : `暂无${statuses[status]}的${typeName}`
 

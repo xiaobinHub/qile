@@ -178,7 +178,7 @@ const pagination = (page, total, pageSize = 12) => ({
 
 function mockLibrary(initial = true, {
   configured = true, failFirstNextPage = false, holdFirstFavoriteAdd = false,
-  cartInitially = false, favoritesInitially = [],
+  cartInitially = false, favoritesInitially = [], initialRevision,
 } = {}) {
   let connected = initial,
     cart = cartInitially,
@@ -191,7 +191,7 @@ function mockLibrary(initial = true, {
   let loseSubmitResponse = false
   let failFirstReceiptLookup = false
   const operationResults = new Map()
-  let revision = initial ? 2 : 1
+  let revision = initialRevision ?? (initial ? 2 : 1)
   let captchaCount = 0
   let rememberedUsername
   let rememberedPassword
@@ -217,6 +217,10 @@ function mockLibrary(initial = true, {
   async function respond(route) {
     const request = route.request()
     const runtimePath = new URL(request.url()).pathname.split("/runtime/")[1]
+    if (runtimePath.startsWith("reading/")) {
+      if (runtimePath === "reading/lookup") return route.fulfill({ json: ok({items:[]}) })
+      return route.continue()
+    }
     const scoped = /^binding\/([0-9]+)\/(.+)$/.exec(runtimePath)
     if (!runtimePath.startsWith("auth/")) {
       assert.equal(Number(scoped?.[1]), session().bindingRevision)
@@ -774,9 +778,14 @@ async function verifyFindPagination(page, mock, { retry = false } = {}) {
   )
 }
 
+async function openLoginTab(page) {
+  await page.getByRole("tab", { name: "登录图书馆", exact: true }).click()
+  return loginPage(page)
+}
+
 async function loginPage(page) {
-  await page.getByRole("heading", { name: "登录佛山图书馆", exact: true }).waitFor()
-  const form = page.getByRole("form", { name: "佛山图书馆登录", exact: true })
+  await page.getByRole("heading", { name: "登录「知书达里」", exact: true }).waitFor()
+  const form = page.getByRole("form", { name: "登录「知书达里」", exact: true })
   assert.deepEqual(await form.locator("label").allTextContents(), [
     "读者证号", "密码", "图片验证码", "记住账号和密码",
   ])
@@ -834,7 +843,8 @@ async function verifyLiveCaptcha(browser, origin, childId) {
     assert.ok(decoded)
     return data.challengeId
   }
-  const first = await load(page.locator('[data-view="plugin:zhishudali"]'))
+  await page.locator('[data-view="plugin:zhishudali"]').click()
+  const first = await load(page.getByRole("tab", { name: "登录图书馆", exact: true }))
   // The host permits one challenge every two seconds.
   await new Promise((resolve) => setTimeout(resolve, 2100))
   const next = await load(page.getByRole("button", { name: "刷新验证码" }))
@@ -844,7 +854,7 @@ async function verifyLiveCaptcha(browser, origin, childId) {
   checks.push("Installed worker loads and refreshes a real library CAPTCHA without submitting a login")
 }
 
-async function connectOnHomepage(page, form, { touch = false } = {}) {
+async function connectLibrary(page, form, { touch = false } = {}) {
   await form.getByLabel("读者证号").fill("QA1234")
   await form.getByLabel("密码", { exact: true }).fill("fixture-library-password")
   const password = form.getByLabel("密码", { exact: true })
@@ -930,6 +940,14 @@ async function run() {
 
   const desktop = await chromium.launch()
   browsers.push(desktop)
+  await require("./zhishudali_reading.cjs")({
+    desktop, webkit, origin, childId: fixture.childId, checks, watch, mockLibrary, mockCoverCdn,
+    signIn, screenshot, noOverflow, image, orderRecords, ok, pagination,
+  })
+  if (process.env.LELE_ZHISHUDALI_READING_ONLY === "1") {
+    assert.deepEqual(failures, [])
+    return
+  }
   if (process.env.LELE_ZHISHUDALI_LIVE_CAPTCHA === "1") {
     await verifyLiveCaptcha(desktop, origin, fixture.childId)
   }
@@ -939,14 +957,20 @@ async function run() {
   const unconfigured = mockLibrary(false, { configured: false })
   await firstLogin.route("**/plugins/zhishudali/runtime/**", unconfigured.respond)
   await signIn(firstLogin, origin, fixture.childId)
-  await firstLogin.locator('[data-view="plugin:zhishudali"]').click()
-  const firstLoginForm = await loginPage(firstLogin)
+  const readingNav = firstLogin.locator('[data-view="plugin:zhishudali"]')
+  assert.equal(await readingNav.innerText(), "阅读")
+  await readingNav.click()
+  await firstLogin.getByRole("tablist", { name: "阅读", exact: true }).waitFor()
+  await firstLogin.getByRole("button", { name: "记一本", exact: true }).waitFor()
+  assert.ok(!unconfigured.seen.includes("auth/captcha"))
+  const firstLoginForm = await openLoginTab(firstLogin)
+  checks.push("The plugin is named 阅读 in navigation and tabs and keeps the 知书达里 login heading")
   assert.ok(unconfigured.seen.includes("auth/captcha"))
   await noOverflow(firstLogin)
   const rememberOption = firstLoginForm.getByRole("checkbox", { name: "记住账号和密码" })
   assert.equal(await rememberOption.getAttribute("aria-checked"), "false")
   await rememberOption.check()
-  await connectOnHomepage(firstLogin, firstLoginForm)
+  await connectLibrary(firstLogin, firstLoginForm)
   const signOutRememberedLogin = async () => {
     await firstLogin.getByRole("button", { name: "图书馆账号，尾号 1234", exact: true }).click()
     await firstLogin.getByRole("button", { name: "退出登录", exact: true }).click()
@@ -955,7 +979,7 @@ async function run() {
   unconfigured.expireSession()
   await firstLogin.reload()
   await firstLogin.locator('[data-view="plugin:zhishudali"]').click()
-  let savedForm = await loginPage(firstLogin)
+  let savedForm = await openLoginTab(firstLogin)
   assert.equal(await firstLogin.getByText("登录状态已失效，请重新登录。", { exact: true }).count(), 0)
   const savedAccount = savedForm.getByLabel("读者证号", { exact: true })
   const savedPassword = savedForm.getByLabel("密码", { exact: true })
@@ -1010,13 +1034,13 @@ async function run() {
   assert.ok(unconfigured.seen.includes("auth/forget-login"))
   await firstLogin.reload()
   await firstLogin.locator('[data-view="plugin:zhishudali"]').click()
-  savedForm = await loginPage(firstLogin)
+  savedForm = await openLoginTab(firstLogin)
   assert.equal(await savedForm.getByLabel("读者证号", { exact: true }).inputValue(), "")
   assert.equal(await rememberOption.getAttribute("aria-checked"), "false")
   await firstLogin.close()
   checks.push("First login uses card, password and CAPTCHA only, then opens the library workspace")
   checks.push("Remembered library passwords reveal on demand, hide again, clear when the card changes, and use the saved credential at login")
-  checks.push("An expired library session opens the login form without the redundant notice; unchecking still clears the remembered login")
+  checks.push("After session expiry the login tab omits redundant notices and unchecking clears the remembered login")
 
   const page = await desktop.newPage({ viewport: { width: 1280, height: 800 } })
   watch(page)
@@ -1046,7 +1070,7 @@ async function run() {
   checks.push("Exact package installed and authenticated status returned by the Python worker")
 
   await page.route("**/plugins/zhishudali/runtime/**", mock.respond)
-  const login = await loginPage(page)
+  const login = await openLoginTab(page)
   assert.equal(mock.seen.filter((path) => path === "auth/captcha").length, 1)
   const cardInput = login.getByLabel("读者证号", { exact: true })
   await cardInput.fill("QA1234")
@@ -1072,7 +1096,7 @@ async function run() {
   await noOverflow(page)
   await screenshot(page, "pc-login")
   await page.setViewportSize({ width: 1024, height: 768 })
-  await connectOnHomepage(page, login)
+  await connectLibrary(page, login)
   checks.push("CAPTCHA errors and refresh preserve the entered reader card")
   await verifyDirectCover(page, mock)
   const initialCategory = page.getByRole("button", { name: "文学", exact: true })
@@ -1114,7 +1138,7 @@ async function run() {
   checks.push(
     "Chromium touch gestures scroll the catalog vertically with a fixed horizontal position",
   )
-  checks.push("PC login-only homepage, CAPTCHA refresh and workspace after login")
+  checks.push("PC reading homepage loads no CAPTCHA until the library login tab opens, then supports refresh and login")
 
   await desktopFlow(page, mock)
   assert.ok(mock.seen.includes("catalog/libraries"))
@@ -1160,14 +1184,14 @@ async function run() {
   await ipad.route("**/plugins/zhishudali/runtime/**", ipadMock.respond)
   await signIn(ipad, origin, fixture.childId)
   await ipad.locator('[data-view="plugin:zhishudali"]').click()
-  const ipadLogin = await loginPage(ipad)
+  const ipadLogin = await openLoginTab(ipad)
   await noOverflow(ipad)
   await screenshot(ipad, "ipad-login-portrait")
   await ipad.setViewportSize({ width: 1180, height: 820 })
   await noOverflow(ipad)
   await screenshot(ipad, "ipad-login-landscape")
   await ipad.setViewportSize({ width: 1024, height: 768 })
-  await connectOnHomepage(ipad, ipadLogin, { touch: true })
+  await connectLibrary(ipad, ipadLogin, { touch: true })
   await verifyDirectCover(ipad, ipadMock)
   await verifyFindPagination(ipad, ipadMock)
   await verifyFindLayout(ipad)

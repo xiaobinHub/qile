@@ -164,6 +164,7 @@ export async function mountPlugin(options: {
   let compiledStyles: HTMLStyleElement | undefined
   let pageActive = true
   const listeners = new Set<(active: boolean) => void>()
+  const childGuards = new Set<() => void>()
   const overlay = document.createElement("div")
   overlay.className = "plugin-overlay"
   overlay.dataset.pluginOverlay = pluginId
@@ -195,6 +196,8 @@ export async function mountPlugin(options: {
     compiledStyles?.remove()
     signal.removeEventListener("abort", dispose)
     listeners.clear()
+    for (const unregister of childGuards) unregister()
+    childGuards.clear()
     try {
       unmount?.()
     } catch {
@@ -297,6 +300,15 @@ export async function mountPlugin(options: {
       onVisibility: (listener) => {
         listeners.add(listener)
         return () => listeners.delete(listener)
+      },
+      guardChildChange: (guard) => {
+        assertActive()
+        const unregister = runtime.guardChildChange(guard)
+        childGuards.add(unregister)
+        return () => {
+          unregister()
+          childGuards.delete(unregister)
+        }
       },
       api: async <T>(
         path: string,

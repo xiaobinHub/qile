@@ -124,3 +124,17 @@ final result: passed
 - [x] 工作保留在功能分支；不合并、不部署生产。
 
 无待处理P3视觉修整；实际触控设备验证仍为后续硬件验收边界。
+
+## 2027-01-01 知书达里 1.1.18 阅读记录
+
+按[确认稿](/Users/xiaobin/.codex/generated_images/01a2c77a-e32d-7ca2-9611-24434566d3a7/exec-4672e12d-caf8-4b80-9ec9-407ded27d56c.png)还原，字号按[优化方案](output/zhishudali-planning/知书达里阅读记录页面优化方案.pdf)第 7 页执行。把 1448 × 1086 源图等比缩至 1158 × 869，与同尺寸 WebKit 截图对齐。[初版对照](output/zhishudali-qa/1.1.18/before/full.png)与[最终对照](output/zhishudali-qa/1.1.18/visual/full.png)均为左稿右实现，全图每侧宽 845 px，局部按原 CSS 尺寸截取。保留宿主导航，账号和头像使用测试数据。
+
+- **排版与间距**　[1180 × 820 横屏](output/zhishudali-qa/1.1.18/visual/journal-1180.png)的报告区高 232 px，工具栏 64 px，单书行 95 px，首屏完整显示 3 本。1024 × 768 显示 2 本，[820 × 1180 竖屏](output/zhishudali-qa/1.1.18/visual/journal-820.png)显示 5 本。工具栏和月份标题分层吸顶。
+- **文字**　实测默认字号与行高为本月数字 24/32，日期 22/30，月份及次级统计 20/28，书名及区块标题 16/24，以上字重 600。字数和操作用 14/22、字重 500，星期和 ISBN 用 13/20、字重 400，触屏输入用 16/24、字重 400。单位为 CSS px。125% 字号复测未见横向溢出。
+- **配色与图表**　暖白底、奶油色概览、黄色节点。[本数柱和字数线](output/zhishudali-qa/1.1.18/visual/plot.png)分别采用 #4B9B91 和 #BA7000，标签错开。修正窄屏月份拥挤和提示挡住图例的问题，[选中月份](output/zhishudali-qa/1.1.18/visual/journal-filter.png)可看精确值。仅在有更早时段时显示下拉框。
+- **图像**　[本月封面](output/zhishudali-qa/1.1.18/visual/stats.png)最多叠放三张，修复缺图时数字错位和窄屏字数被挤掉的问题。横屏列表封面 68 × 85 px。仅隔离验收使用稿中三张示例封面，页面使用实际记录的封面。
+- **文案与分组**　[列表](output/zhishudali-qa/1.1.18/visual/rows.png)书名下先放字数，后放 ISBN。仅列表省略「[专著]」，详情保留原名。核对一天一本及[同日三本](output/zhishudali-qa/1.1.18/visual/journal-same-day.png)均按日显示一个日期节点，筛选结果展示匹配小计。
+
+[浏览器回归](output/zhishudali-qa/1.1.18/browser-report.json)的 78 项检查通过，[追加验证](output/zhishudali-qa/1.1.18/visual/report.json)覆盖弱网重试、键盘筛选、弹窗焦点返回及同日多书。未发现页面或控制台错误。两组测试与本地部署使用同一个安装包，运行目录的 JS 和 CSS 与构建结果逐字节一致。WebKit 与 Chromium 已验证局域网 HTTPS 和相机接口可用性，实际 iPad 的权限弹窗和镜头扫码尚未实测。
+
+final result: passed

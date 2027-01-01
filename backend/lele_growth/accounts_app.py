@@ -31,7 +31,7 @@ def reject_json_constant(value):
     raise ValueError('Non-finite JSON numbers are not accepted')
 
 
-def create_app(config_path, surface='parent'):
+def create_app(config_path, surface='parent', *, secure_cookies=False):
     if surface not in ('parent','admin'):
         raise ApiError(503,'服务入口配置无效。')
     service=ChildService(config_path)
@@ -40,7 +40,9 @@ def create_app(config_path, surface='parent'):
     avatar_origin = f" https://{storage['bucket']}.oss-{storage['region']}.aliyuncs.com" if storage and storage['provider']=='oss' else ''
     cover_origins = f' {LIBRARY_COVER_ORIGINS}' if surface == 'parent' else ''
     dictionary_audio = ' https://dict.youdao.com/dictvoice' if surface == 'parent' else ''
-    cookie_name=('__Host-' if production else '')+'lele_'+surface
+    # An opt-in HTTPS development listener can share the host with HTTP on another port.
+    secure_cookies = production or secure_cookies
+    cookie_name=('__Host-' if secure_cookies else '')+'lele_'+surface
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
     app.state.service=service
     app.state.surface=surface
@@ -158,9 +160,9 @@ def create_app(config_path, surface='parent'):
         token=result.pop('_cookie',None); clear=result.pop('_clear_cookie',False)
         response=JSONResponse(result)
         if token:
-            response.set_cookie(cookie_name,token,max_age=SESSION_SECONDS[surface],httponly=True,secure=production,samesite='strict',path='/')
+            response.set_cookie(cookie_name,token,max_age=SESSION_SECONDS[surface],httponly=True,secure=secure_cookies,samesite='strict',path='/')
         if clear:
-            response.delete_cookie(cookie_name,path='/',httponly=True,secure=production,samesite='strict')
+            response.delete_cookie(cookie_name,path='/',httponly=True,secure=secure_cookies,samesite='strict')
         return response
 
     web_root=WEB_ROOT
