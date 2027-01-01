@@ -752,6 +752,31 @@ class LibraryRuntimeTests(DatabaseFixture):
         fresh = self.request('auth/captcha', {'bindingRevision': active['bindingRevision']})
         self.assertEqual(fresh['rememberedUsername'], self.client.card)
 
+    def test_login_timeout_consumes_only_the_challenge_and_allows_a_fresh_retry(self):
+        self.request('auth/login', self.login_request() | {'rememberLogin': True})
+        before = self.call('library.get', {})
+        revision = {'bindingRevision': before['bindingRevision']}
+        challenge = self.request('auth/captcha', revision)
+        request = revision | {'challengeId': challenge['challengeId'], 'username': self.client.card,
+                              'rememberLogin': True, 'useSavedPassword': True, 'code': 'FGHIJ'}
+        timeout = LibraryError('LOGIN_TIMEOUT', '图书馆登录服务响应超时，请稍后再试。', uncertain=True)
+        with patch.object(self.client, 'login', side_effect=timeout) as upstream:
+            with self.assertRaises(LibraryError) as caught:
+                self.request('auth/login', request)
+            self.assertEqual(caught.exception.code, 'LOGIN_TIMEOUT')
+            self.assertEqual(self.call('library.get', {}), before)
+            with self.assertRaises(BridgeError) as expired:
+                self.request('auth/login', request)
+            self.assertEqual(expired.exception.code, 'CAPTCHA_EXPIRED')
+            upstream.assert_called_once()
+        self.sql('UPDATE lele.plugin_private_records SET expires_at=now() WHERE child_id=%s AND collection=%s',
+                 (self.child_id, library_sessions.CHALLENGE))
+        fresh = self.request('auth/captcha', revision)
+        self.assertEqual(fresh['rememberedUsername'], self.client.card)
+        self.assertNotEqual(fresh['challengeId'], challenge['challengeId'])
+        retry = self.request('auth/login', request | {'challengeId': fresh['challengeId'], 'code': 'ABCDE'})
+        self.assertEqual(retry['status'], 'connected')
+
     def test_rejected_replacement_preserves_current_session(self):
         self.login()
         before = self.call('library.get', {})

@@ -1006,22 +1006,42 @@ async function run() {
   const savedCode = savedForm.getByLabel("图片验证码", { exact: true })
   assert.equal(await savedCode.inputValue(), "")
   const savedLogin = firstLogin.getByRole("button", { name: "登录", exact: true })
-  const badCaptcha = "验证码不正确或已失效，请重新输入。"
-  const beforeReject = unconfigured.seen.filter((key) => key === "auth/captcha").length
-  await firstLogin.route("**/plugins/zhishudali/runtime/auth/login", (route) =>
-    route.fulfill({ json: { ok: false, error: { code: "LOGIN_CAPTCHA_REJECTED", message: badCaptcha } } }),
-    { times: 1 },
-  )
-  await savedCode.fill("WRONG")
+  for (const error of [
+    { code: "LOGIN_CAPTCHA_REJECTED", message: "验证码不正确或已失效，请重新输入。" },
+    { code: "LOGIN_TIMEOUT", message: "图书馆登录服务响应超时，请稍后再试。" },
+    { code: "LOGIN_UNCONFIRMED", message: "暂时无法确认图书馆登录结果，请稍后再试。" },
+  ]) {
+    const beforeRefresh = unconfigured.seen.filter((key) => key === "auth/captcha").length
+    const beforeLogin = unconfigured.seen.filter((key) => key === "auth/login").length
+    await firstLogin.route("**/plugins/zhishudali/runtime/auth/login", (route) =>
+      route.fulfill({ json: { ok: false, error } }), { times: 1 })
+    await savedCode.fill("AB123")
+    await savedLogin.click()
+    await firstLogin.getByText(error.message).waitFor()
+    await savedForm.getByRole("img", { name: "图书馆图片验证码" }).waitFor()
+    assert.equal(unconfigured.seen.filter((key) => key === "auth/captcha").length, beforeRefresh + 1)
+    // The one intercepted POST must not be followed by another login to the mock library.
+    assert.equal(unconfigured.seen.filter((key) => key === "auth/login").length, beforeLogin)
+    assert.equal(await savedCode.inputValue(), "")
+    assert.equal(await savedAccount.inputValue(), "QA1234")
+    assert.equal(await savedPassword.getAttribute("placeholder"), "••••••••")
+    assert.equal(await savedLogin.isEnabled(), false)
+  }
+  checks.push("A rejected CAPTCHA or timed-out login refreshes the challenge and preserves the saved login without resubmitting")
+  const timeout = { code: "LOGIN_TIMEOUT", message: "图书馆登录服务响应超时，请稍后再试。" }
+  const unavailable = { code: "CAPTCHA_ENDPOINT_UNAVAILABLE", message: "图书馆的验证码服务暂不可用，请稍后刷新验证码。" }
+  for (const [endpoint, error] of [["login", timeout], ["captcha", unavailable]]) {
+    await firstLogin.route(`**/plugins/zhishudali/runtime/auth/${endpoint}`, (route) =>
+      route.fulfill({ json: { ok: false, error } }), { times: 1 })
+  }
+  await savedCode.fill("AB123")
   await savedLogin.click()
-  await firstLogin.getByText(badCaptcha).waitFor()
-  await savedForm.getByRole("img", { name: "图书馆图片验证码" }).waitFor()
-  assert.equal(unconfigured.seen.filter((key) => key === "auth/captcha").length, beforeReject + 1)
-  assert.equal(await savedCode.inputValue(), "")
-  assert.equal(await savedAccount.inputValue(), "QA1234")
-  assert.equal(await savedPassword.getAttribute("placeholder"), "••••••••")
+  await firstLogin.getByText(`${timeout.message} ${unavailable.message}`).waitFor()
   assert.equal(await savedLogin.isEnabled(), false)
-  checks.push("A rejected CAPTCHA loads a fresh challenge and preserves the saved login without resubmitting")
+  await savedForm.getByRole("button", { name: "刷新验证码" }).click()
+  await savedForm.getByRole("img", { name: "图书馆图片验证码" }).waitFor()
+  assert.equal(await firstLogin.getByText(timeout.message).count(), 0)
+  checks.push("A failed CAPTCHA refresh keeps the login timeout visible until manual recovery")
   await savedCode.fill("AB123")
   await showPassword.click()
   await hidePassword.waitFor()
