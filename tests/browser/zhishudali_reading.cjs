@@ -185,6 +185,105 @@ async function verifyCompactToolbar(page) {
   )
 }
 
+async function verifyTimelineGroups(page) {
+  const problems = await timeline(page).evaluateAll((months) => {
+    const errors = []
+    const center = (box) => box.top + box.height / 2
+    const compact = getComputedStyle(months[0].querySelector(".zrd-day")).display === "block"
+    for (const month of months) {
+      const title = month.querySelector("h3")
+      const heading = title.getBoundingClientRect()
+      const summary = month.querySelector(".zrd-summary").getBoundingClientRect()
+      if (
+        !compact &&
+        (Math.abs(center(heading) - center(summary)) > 1 ||
+          summary.left - heading.right > 30 ||
+          summary.left <= heading.right)
+      )
+        errors.push("Detached summary: " + title.textContent)
+      if (month.scrollWidth > month.clientWidth + 1) errors.push("Overflow: " + title.textContent)
+      const dates = new Set()
+      for (const day of month.querySelectorAll(".zrd-day")) {
+        const time = day.querySelector("time")
+        const date = time.dateTime
+        const weekday = "日一二三四五六"[new Date(date + "T00:00:00Z").getUTCDay()]
+        if (
+          dates.has(date) ||
+          day.querySelectorAll("time").length !== 1 ||
+          time.textContent !== date.slice(8) + "星期" + weekday
+        )
+          errors.push("Incorrect date: " + date)
+        dates.add(date)
+        if (compact) continue
+        const box = time.getBoundingClientRect()
+        const cover = day.querySelector(".zrd-cover").getBoundingClientRect()
+        const node = getComputedStyle(time, "::after")
+        const x = box.left + parseFloat(node.left)
+        if (!(box.right < x && x < cover.left && Math.abs(center(box) - center(cover)) <= 1))
+          errors.push("Day must align with its first book: " + date)
+      }
+    }
+    return errors
+  })
+  assert.deepEqual(problems, [])
+}
+
+async function verifyBookRow(page) {
+  const row = timeline(page).locator(".zrd-open").filter({ hasText: "小朵朵和超级保姆" })
+  const title = await row.locator("strong").boundingBox()
+  const isbn = await row.getByText("ISBN 9787501611935", { exact: true }).boundingBox()
+  const words = await row.getByText("59,000 字", { exact: true }).boundingBox()
+  assert.ok(isbn.y >= title.y + title.height && Math.abs(isbn.x - title.x) <= 1)
+  const gap = words.x - isbn.x - isbn.width
+  assert.ok(
+    gap > 0 && gap <= 32 && Math.abs(words.y - isbn.y) <= 1,
+    JSON.stringify({ isbn, words }),
+  )
+  const image = row.locator(".zrd-cover img")
+  const cover = await row.locator(".zrd-cover").boundingBox()
+  assert.deepEqual(await image.boundingBox(), cover)
+  assert.equal(await image.evaluate((img) => getComputedStyle(img).objectFit), "cover")
+  assert.ok(cover.width >= (page.viewportSize().width < 540 ? 48 : 64))
+}
+
+async function verifyReadingDetails(page, screenshot) {
+  const original = page.viewportSize()
+  await button(page, /小朵朵和超级保姆/).click()
+  const detail = dialog(page).locator(".zrd-detail")
+  assert.deepEqual(await detail.locator("dt").allTextContents(), ["读完日期", "全书字数"])
+  assert.equal(await detail.locator("time").getAttribute("datetime"), date)
+  assert.equal(await detail.locator("dd").last().innerText(), "59,000 字")
+  for (const width of [957, 390, 320]) {
+    await page.setViewportSize({ width, height: 859 })
+    await screenshot(page, "reading-detail-" + width)
+    const layout = await detail.evaluate((root) => {
+      const rect = (selector) => root.querySelector(selector).getBoundingClientRect()
+      const cover = rect(".zrd-cover")
+      const title = rect(".zrd-copy")
+      const stats = rect("dl")
+      return {
+        coverWidth: cover.width,
+        titleBesideCover: title.left > cover.right,
+        statsBelowTitle: stats.top > title.bottom,
+        statsBelowCover: stats.top > cover.bottom,
+        valuesFit: [...root.querySelectorAll("dd")].every(
+          (el) => el.clientHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1,
+        ),
+        fits: root.scrollWidth <= root.clientWidth + 1,
+      }
+    })
+    assert.ok(
+      layout.titleBesideCover && layout.statsBelowTitle && layout.valuesFit && layout.fits,
+      JSON.stringify({ width, layout }),
+    )
+    assert.equal(layout.statsBelowCover, width < 600)
+    if (width === 957) assert.ok(layout.coverWidth >= 144)
+  }
+  await button(page, "关闭阅读详情").click()
+  await dialog(page).waitFor({ state: "detached" })
+  await page.setViewportSize(original)
+}
+
 async function verifyBarValues(page, expected) {
   const chart = activePlot(page)
   const labels = chart.locator(".zrd-bar-value")
@@ -265,7 +364,9 @@ async function verifyDenseChart(page, screenshot, ok) {
     title: "测试图书 " + (i + 1),
     isbn: "",
     words: 23450,
-    date: year + "-" + String(1 + (i % 12)).padStart(2, "0") + "-01",
+    date: [year, 12 - Math.floor(i / 10), 10 - (i % 10)]
+      .map((n) => String(n).padStart(2, "0"))
+      .join("-"),
   }))
   await page.route("**/reading/list", (route) =>
     route.fulfill({ json: ok({ items, next: null, revision: 1 }) }),
@@ -278,6 +379,7 @@ async function verifyDenseChart(page, screenshot, ok) {
   for (const width of [1324, 820, 1024, 390]) {
     await page.setViewportSize({ width, height: 768 })
     await screenshot(page, "reading-dense-" + width)
+    await verifyTimelineGroups(page)
     await verifyBarValues(page, Array(12).fill(["23.45", "10"]).flat())
   }
   // Send native touch input to a real bar to catch scroll or synthesized month clicks.
@@ -623,6 +725,10 @@ module.exports = async function verifyReading({
       samples.map((s) => s.isbn),
     )
     await timeline(page).getByText("20.9 万字").waitFor()
+    await verifyReadingDetails(page, screenshot)
+    checks.push(
+      "Reading details keep title and ISBN beside the full cover and move the date and words below it on narrow screens",
+    )
     // Simulate a pre-upgrade book with missing words. The later edit uses its real ID and revision.
     await page.route(
       "**/reading/list",
@@ -645,6 +751,17 @@ module.exports = async function verifyReading({
       "Manual entry supports barcode photos after camera denial, ISBN lookup, and requires missing word counts before save",
     )
     assert.equal(await timeline(page).locator(".zrd-row").count(), 3)
+    assert.deepEqual(
+      await timeline(page)
+        .locator("time")
+        .evaluateAll((items) => items.map((t) => t.dateTime)),
+      [date, month + "-16"],
+    )
+    assert.equal(await timeline(page).locator(".zrd-day").first().locator(".zrd-row").count(), 2)
+    await verifyTimelineGroups(page)
+    checks.push(
+      "Timeline groups share one date and weekday per day, with the monthly totals beside the heading",
+    )
     await page.getByLabel("报告年份").selectOption(String(year))
     assert.equal(await button(page, "待补字数").count(), 0)
     const yearBox = await page.getByLabel("报告年份").boundingBox()
@@ -689,6 +806,7 @@ module.exports = async function verifyReading({
     assert.ok(Math.max(...gutters) - Math.min(...gutters) <= 1)
     assert.equal(wide.isbn.length, 3)
     assert.ok(Math.max(...wide.isbn) - Math.min(...wide.isbn) <= 1)
+    await verifyBookRow(page)
     await screenshot(page, "wide-reading-timeline")
     await page.setViewportSize({ width: 1280, height: 850 })
     checks.push(
@@ -732,6 +850,12 @@ module.exports = async function verifyReading({
     await page.setViewportSize({ width: 1280, height: 850 })
     checks.push("The compact year picker switches both bar labels and empty months have no labels")
     await button(page, /宇宙与地球/).click()
+    assert.equal(
+      await dialog(page)
+        .locator(".zrd-detail img")
+        .evaluate((img) => getComputedStyle(img).objectFit),
+      "contain",
+    )
     await button(page, "删除记录").click()
     await button(page, "确认删除").click()
     await timeline(page).getByText("300,000 字").waitFor({ state: "detached" })
@@ -925,6 +1049,8 @@ module.exports = async function verifyReading({
     await page.getByLabel("报告年份").selectOption(String(year))
     await verifyCompactToolbar(page)
     const search = page.getByLabel("搜索阅读记录")
+    await verifyTimelineGroups(page)
+    await verifyBookRow(page)
     await search.hover()
     await screenshot(page, "reading-toolbar-1008")
     checks.push(
@@ -957,7 +1083,11 @@ module.exports = async function verifyReading({
         selector,
       )
     }
+    await verifyBookRow(page)
     await screenshot(page, "narrow-reading-timeline")
+    checks.push(
+      "Timeline rows fill larger thumbnails and keep ISBN and words together under the title across screen sizes, with the full cover in details",
+    )
     await button(page, "记一本").click()
     await screenshot(page, "narrow-reading-choices")
     await verifyEntryChoices(page)
@@ -997,6 +1127,8 @@ module.exports = async function verifyReading({
     await ipad.waitForFunction(() => document.querySelector(".zrd-open img")?.naturalWidth > 0)
     await noOverflow(ipad)
     await verifyCompactToolbar(ipad)
+    await verifyTimelineGroups(ipad)
+    await verifyBookRow(ipad)
     await screenshot(ipad, "ipad-reading-timeline")
     await ipad.evaluate(() => {
       Object.defineProperty(navigator, "mediaDevices", {
@@ -1019,6 +1151,8 @@ module.exports = async function verifyReading({
       })
     })
     await button(ipad, /手工封面测试/).tap()
+    await dialog(ipad).getByText("全书字数", { exact: true }).waitFor()
+    await screenshot(ipad, "ipad-reading-detail")
     await button(ipad, "修改记录").tap()
     assert.equal(await button(ipad, "拍照").count(), 0)
     const originalIsbn = await field(ipad, "ISBN").inputValue()
@@ -1092,6 +1226,8 @@ module.exports = async function verifyReading({
     await timeline(ipad).getByText("舒克贝塔历险记").waitFor({ state: "detached" })
     await ipad.route(xhs, lookup)
     await ipad.setViewportSize({ width: 1366, height: 1024 })
+    await verifyBookRow(ipad)
+    await screenshot(ipad, "ipad-reading-rows-landscape")
     await button(ipad, "记一本").tap()
     await screenshot(ipad, "ipad-reading-choices-landscape")
     await verifyEntryChoices(ipad)

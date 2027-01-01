@@ -3,7 +3,7 @@ import { ChevronRight, LibraryBig, NotebookPen } from "lucide-react"
 import type { LibraryApi } from "../api"
 import type { LibraryOrder } from "../types"
 import { Button } from "../ui"
-import { type Book, type CatalogBook, type Totals, bookTitle, totalLabel } from "./model"
+import { type Book, type CatalogBook, type Totals, bookTitle, exact, totalLabel } from "./model"
 
 export type Entry = "order" | "manual"
 export type Shortcut = { order: LibraryOrder; anchor: HTMLElement; api: LibraryApi }
@@ -94,11 +94,18 @@ export function EntryChoices({
   )
 }
 
-export function BookLabel({ book }: { book: Pick<CatalogBook, "title" | "volume" | "isbn"> }) {
+export function BookLabel({ book, showWords = false }: { book: CatalogBook; showWords?: boolean }) {
+  const isbn = book.title && book.isbn
+  const words = showWords && book.words ? exact(book.words) : ""
   return (
     <span className="zrd-copy">
       <strong>{bookTitle(book) || (book.isbn ? `ISBN ${book.isbn}` : "未提供书名")}</strong>
-      {book.isbn && book.title && <small>ISBN {book.isbn}</small>}
+      {(isbn || words) && (
+        <small>
+          {isbn && <span>ISBN {isbn}</span>}
+          {words && <span>{words}</span>}
+        </small>
+      )}
     </span>
   )
 }

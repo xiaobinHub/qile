@@ -2,10 +2,12 @@ import { useMemo, useState } from "react"
 import { ChevronRight, History, Plus, Search } from "lucide-react"
 import { Input } from "@shared/components/ui/input"
 import { Button, EmptyState, Loading, Retry, useScrollPosition } from "../ui"
-import { exact, bookTitle, dateLabel, totals, isbn13, type Book } from "./model"
+import { bookTitle, dateLabel, totals, isbn13, type Book } from "./model"
 import { ReadingDialog, type DialogStart } from "./dialog"
 import { Report } from "./report"
 import { BookLabel, Cover, EntryChoices, Summary, useReading, type Shortcut } from "./shared"
+
+const weekday = new Intl.DateTimeFormat("zh-CN", { weekday: "long", timeZone: "UTC" })
 
 function group(books: Book[], length: number) {
   const groups = new Map<string, Book[]>()
@@ -15,6 +17,16 @@ function group(books: Book[], length: number) {
     groups.get(key)!.push(book)
   }
   return [...groups]
+}
+
+function TimelineDate({ date }: { date: string }) {
+  const dayOfWeek = weekday.format(Date.parse(date))
+  return (
+    <time dateTime={date} aria-label={dateLabel(date) + " " + dayOfWeek}>
+      <b>{date.slice(8)}</b>
+      {dayOfWeek}
+    </time>
+  )
 }
 
 function TimelineMonth({
@@ -28,41 +40,36 @@ function TimelineMonth({
 }) {
   return (
     <section className="zrd-month">
-      <header className="zsd-spread">
+      <header>
         <h3>{dateLabel(month)}</h3>
         <Summary value={totals(books)} />
       </header>
       {group(books, 10).map(([date, rows]) => (
         <div key={date} className="zrd-day">
-          <time dateTime={date}>
-            {Number(date.slice(5, 7))} 月 {Number(date.slice(8))} 日
-          </time>
-          <div>
-            {rows.map((book) => (
-              <div className="zrd-row" key={book.id}>
-                <button
-                  type="button"
-                  className="zrd-open"
-                  onClick={(e) => open({ book, anchor: e.currentTarget })}
+          <TimelineDate date={date} />
+          {rows.map((book) => (
+            <div className="zrd-row" key={book.id}>
+              <button
+                type="button"
+                className="zrd-open"
+                onClick={(e) => open({ book, anchor: e.currentTarget })}
+              >
+                <Cover book={book} />
+                <BookLabel book={book} showWords />
+                {!!book.words && <ChevronRight aria-hidden="true" />}
+              </button>
+              {!book.words && (
+                <Button
+                  variant="ghost"
+                  className="zrd-pending"
+                  onClick={(e) => open({ book, anchor: e.currentTarget, edit: true })}
                 >
-                  <Cover book={book} />
-                  <BookLabel book={book} />
-                  {book.words && <strong>{exact(book.words)}</strong>}
-                  {book.words && <ChevronRight aria-hidden="true" />}
-                </button>
-                {!book.words && (
-                  <Button
-                    variant="ghost"
-                    className="zrd-pending"
-                    onClick={(e) => open({ book, anchor: e.currentTarget, edit: true })}
-                  >
-                    {book.pendingWords ? "核对字数" : "补字数"}
-                    <ChevronRight aria-hidden="true" />
-                  </Button>
-                )}
-              </div>
-            ))}
-          </div>
+                  {book.pendingWords ? "核对字数" : "补字数"}
+                  <ChevronRight aria-hidden="true" />
+                </Button>
+              )}
+            </div>
+          ))}
         </div>
       ))}
     </section>

@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { BookOpen, CalendarDays } from "lucide-react"
 import { ToastProvider, useToast } from "@shared/components/ui/toast"
 import { errorText } from "../api"
 import { Button, Notice, Overlay, SurfaceContext } from "../ui"
@@ -54,17 +55,36 @@ function Details({ book }: { book: Book }) {
   return (
     <div className="zrd-detail">
       <Cover book={book} />
-      <div>
-        <BookLabel book={book} />
-        <p>{dateLabel(book.date)} 读完</p>
-        <strong>
-          {book.words
-            ? exact(book.words)
-            : book.pendingWords
-              ? exact(book.pendingWords) + "（待核对，未计入）"
-              : "字数待补"}
-        </strong>
-      </div>
+      <BookLabel book={book} />
+      <dl>
+        <div>
+          <dt>
+            <CalendarDays aria-hidden="true" />
+            读完日期
+          </dt>
+          <dd>
+            <time dateTime={book.date}>{dateLabel(book.date)}</time>
+          </dd>
+        </div>
+        <div>
+          <dt>
+            <BookOpen aria-hidden="true" />
+            全书字数
+          </dt>
+          <dd>
+            {book.words ? (
+              exact(book.words)
+            ) : book.pendingWords ? (
+              <>
+                {exact(book.pendingWords)}
+                <small className="zrd-pending">待核对，未计入</small>
+              </>
+            ) : (
+              "字数待补"
+            )}
+          </dd>
+        </div>
+      </dl>
     </div>
   )
 }
