@@ -261,6 +261,48 @@ class LibraryRuntimeTests(DatabaseFixture):
         with self.assertRaises(BridgeError):
             self.reading('save', book)
 
+    def test_reading_cover_can_retry_after_cleanup_without_reviving_deleted_upload(self):
+        from lele_growth.media_migration import _cleanup
+        from lele_growth.storage import StoreError
+        from tests.backend.test_media_storage import data_url, png
+
+        original = self.reading('save', self.reading_book())['item']
+        edit = original | {'cover': data_url(png('blue'))}
+        objects = self.service.media.objects
+        with patch.object(objects, 'put', side_effect=StoreError(503, '短暂故障')), self.assertRaises(BridgeError):
+            self.reading('save', edit)
+        self.sql("UPDATE lele.media_assets SET created_at=now()-interval '25 hours' WHERE child_id=%s AND state='failed'",
+                 (self.child_id,))
+
+        delete = objects.delete
+
+        def while_cleaning(key):
+            with self.assertRaisesRegex(BridgeError, '图片正在清理'):
+                self.reading('save', edit)
+            delete(key)
+
+        with patch.object(objects, 'delete', side_effect=while_cleaning) as cleanup:
+            _cleanup(self.service, apply=True)
+            cleanup.assert_called_once()
+
+        put = objects.put
+
+        def while_uploading(key, image):
+            with self.assertRaisesRegex(BridgeError, '封面正在上传'):
+                self.reading('save', edit)
+            put(key, image)
+
+        with patch.object(objects, 'put', side_effect=while_uploading) as upload:
+            saved = self.reading('save', edit)['item']
+            self.assertEqual(self.reading('save', edit)['item'], saved)
+            upload.assert_called_once()
+        self.assertEqual(saved['revision'], 2)
+        self.assertNotEqual(saved['cover'], original['cover'])
+        self.assertEqual(self.reading('list')['items'], [saved])
+        rows = self.sql('SELECT state, upload_id FROM lele.media_assets WHERE child_id=%s', (self.child_id,))
+        self.assertCountEqual([state for state, _ in rows], ['attached', 'attached', 'deleted'])
+        self.assertEqual(len({uid for _, uid in rows}), 3)
+
     def test_reading_concurrent_entry_and_separate_volumes(self):
         cover = self.reading_book()['cover']
 

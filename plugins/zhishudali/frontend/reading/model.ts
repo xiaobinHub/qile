@@ -30,7 +30,9 @@ export type Draft = Book & {
   distinct?: boolean
   candidates?: { items: CatalogBook[]; refresh: boolean }
   busy?: "lookup" | "cover" | "save"
-  lookupIsbn?: string
+  bookIsbn: string
+  matched?: boolean
+  orderRow?: string
 }
 
 export function today() {
@@ -139,15 +141,26 @@ export function fromOrder(row: OrderedBook, date: string): Book {
 export function draft(book: Book): Draft {
   return {
     ...book,
+    bookIsbn: isbn13(book.isbn),
     amount: (book.words || book.pendingWords)?.toString() || "",
   }
 }
 
-// A decoded barcode identifies a fresh book, even when it repeats the last ISBN.
-// Preserve the reading record and its date, never the previous catalog or edits.
-export function scannedDraft(value: Draft, isbn: string): Draft {
-  const { id, revision, date, source, recordId } = value
-  return draft({ ...emptyBook(source, date, id), revision, recordId, isbn })
+// Resolve against the book behind the fields, not the previous keystroke.
+// Scanning always starts fresh, even if the same barcode is scanned again.
+export function resolveBook(value: Draft, scannedIsbn?: string): Draft {
+  const isbn = scannedIsbn ?? value.isbn
+  const normalized = isbn13(isbn)
+  const changed = !!value.bookIsbn && !!normalized && value.bookIsbn !== normalized
+  if (!scannedIsbn && !changed) return value
+  const { id, revision, date, source } = value
+  const book = emptyBook(changed && source === "order" ? "isbn" : source, date, id)
+  const next = draft({ ...book, revision, isbn })
+  if (!changed) {
+    next.recordId = value.recordId
+    next.orderRow = value.orderRow
+  }
+  return next
 }
 
 export function applyCatalogBook(value: Draft, result: CatalogBook, refresh: boolean): Draft {
@@ -155,7 +168,8 @@ export function applyCatalogBook(value: Draft, result: CatalogBook, refresh: boo
     ...value,
     busy: undefined,
     candidates: undefined,
-    lookupIsbn: result.isbn,
+    bookIsbn: isbn13(result.isbn),
+    matched: true,
   }
   for (const k of ["title", "author", "publisher", "volume", "year", "cover"] as const) {
     if (result[k]?.trim() && (refresh || !value[k].trim())) next[k] = result[k]
@@ -235,8 +249,7 @@ export function problem(d: Draft, others: Book[]) {
   const isbn = isbn13(d.isbn)
   if (!isbn) return "请核对 ISBN 的长度和校验位"
   if (d.candidates) return "请选择对应的版本，或跳过查找"
-  if (d.lookupIsbn && isbn !== d.lookupIsbn && d.wordSource === "web")
-    return "ISBN 已更改，请核对并重新填写字数"
+  if (d.bookIsbn && isbn !== d.bookIsbn) return "ISBN 已更改，请核对书目信息"
   if (!d.amount.trim()) return "请填写字数"
   if (!toWords(d.amount)) return "字数请填写 1 到 999999999 之间的整数"
   if (!d.cover.trim()) return "请上传图书封面"

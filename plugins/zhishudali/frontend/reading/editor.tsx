@@ -10,7 +10,6 @@ import {
   type CatalogBook,
   type Draft,
   exact,
-  isbn13,
   suspicious,
   toWords,
   today,
@@ -109,12 +108,14 @@ export function Editor({
   value: d,
   others,
   update: patch,
+  onIsbnChange,
   notify,
   lookup,
 }: {
   value: Draft
   others: Book[]
   update: (change: Partial<Draft>) => void
+  onIsbnChange: (isbn: string) => void
   notify: (message: string) => void
   lookup: (scannedIsbn?: string) => void
 }) {
@@ -124,20 +125,6 @@ export function Editor({
   const suspect = suspicious(d)
   const similar = others.find((b) => similarBook(b, d))
   const bibliographicChange = (changes: Partial<Draft>) => patch({ distinct: false, ...changes })
-  function changeIsbn(isbn: string): Partial<Draft> {
-    const different = isbn13(isbn) !== isbn13(d.isbn)
-    return !different
-      ? { isbn }
-      : {
-          isbn,
-          pages: null,
-          year: "",
-          author: "",
-          publisher: "",
-          candidates: undefined,
-          ...(d.wordSource === "web" ? { amount: "", wordSource: "", pendingWords: null } : {}),
-        }
-  }
   async function select(file: File) {
     patch({ busy: "cover" })
     try {
@@ -199,7 +186,10 @@ export function Editor({
               maxLength={80}
               autoCapitalize="characters"
               placeholder="10 位或 13 位书号"
-              onChange={(e) => bibliographicChange(changeIsbn(e.target.value))}
+              onChange={(e) => {
+                setPreview(false)
+                onIsbnChange(e.target.value)
+              }}
             />
             <Scanner
               disabled={!!d.busy}

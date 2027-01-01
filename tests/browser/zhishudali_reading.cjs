@@ -122,7 +122,8 @@ async function verifyOrderRefresh(
     cover: image,
   }
   const partial = { ...book, title: "大灰狼罗克传（新版）", words: null, cover: "" }
-  const responses = [[{ ...book, words: 150000 }], [book], [partial, book], []]
+  const other = { ...book, isbn: "9780804429573", title: "另一本书", words: 70000 }
+  const responses = [[{ ...book, words: 150000 }], [book], [partial, book], [], [other], [book]]
   const lookups = []
   await page.route(
     "**/reading/lookup",
@@ -166,10 +167,98 @@ async function verifyOrderRefresh(
   assert.equal(await field(page, "字数").inputValue(), "158000")
   assert.equal(await cover.getAttribute("src"), image)
   assert.equal((await field(page, "读完日期").innerText()).trim(), date)
+  await button(page, "重新选书").click()
+  assert.ok(await available.isChecked())
+  await button(page, "下一步").click()
+  assert.equal(await field(page, "书名").inputValue(), partial.title)
+  assert.equal((await field(page, "读完日期").innerText()).trim(), date)
+  await field(page, "ISBN").fill(other.isbn)
+  await button(page, "查找书目").click()
+  await waitForWords("70000")
+  assert.equal(await field(page, "书名").inputValue(), other.title)
+  await button(page, "重新选书").click()
+  assert.ok(!(await available.isChecked()))
+  assert.ok(await button(page, "下一步").isDisabled())
+  await available.click()
+  await button(page, "下一步").click()
+  await waitForWords("158000")
+  assert.equal(await field(page, "ISBN").inputValue(), isbn)
+  assert.equal(await field(page, "书名").inputValue(), row.title)
+  assert.equal(await cover.getAttribute("src"), row.cover)
+  checks.push(
+    "Changing ISBN detaches the old order row and selecting it again rebuilds the original book",
+  )
   await button(page, "关闭确认阅读记录").click()
   await modal.waitFor({ state: "detached" })
   checks.push(
     "Explicit order lookup refreshes populated fields, preserves the date and retains missing values on version selection or no match",
+  )
+}
+
+async function verifyEditedIsbn(page, { ok, image, screenshot, checks }) {
+  const original = page.locator(".zrd-open").filter({ hasText: "同号分册 下册" })
+  const oldCover = await original.locator("img").getAttribute("src")
+  await original.tap()
+  await button(page, "修改记录").tap()
+  const finishDate = await field(page, "读完日期").innerText()
+  const book = {
+    isbn: "9780804429573",
+    title: "新书乙",
+    volume: "",
+    author: "乙作者",
+    publisher: "乙出版社",
+    year: "2025",
+    pages: 220,
+    words: 100000,
+    cover: image,
+  }
+  await page.route(
+    "**/reading/lookup",
+    (route) => {
+      assert.equal(route.request().postDataJSON().isbn, book.isbn)
+      return route.fulfill({ json: ok({ items: [book] }) })
+    },
+    { times: 1 },
+  )
+  await field(page, "ISBN").fill("0-8044-2957-X")
+  await button(page, "查找书目").tap()
+  await page.locator('.zrd-editor[aria-busy="false"]').waitFor()
+  assert.equal(await field(page, "书名").inputValue(), book.title)
+  assert.equal(await field(page, "字数").inputValue(), String(book.words))
+  assert.equal(await dialog(page).locator(".zrd-zoom img").getAttribute("src"), image)
+  assert.equal(await field(page, "读完日期").innerText(), finishDate)
+  await screenshot(page, "ipad-reading-replaced")
+  const saving = page.waitForRequest("**/reading/save")
+  await button(page, "保存修改").tap()
+  const posted = (await saving).postDataJSON()
+  await timeline(page).getByText(book.title).waitFor()
+  const listing = page.waitForResponse("**/reading/list")
+  await page.reload()
+  await entry(page).tap()
+  const saved = (await (await listing).json()).data.items.find((item) => item.id === posted.id)
+  assert.equal(saved.revision, posted.revision + 1)
+  assert.equal(saved.date, finishDate.trim())
+  assert.notEqual(saved.cover, oldCover)
+  assert.match(saved.cover, /^\/api\/children\//)
+  for (const key of Object.keys(book).filter((key) => key !== "cover"))
+    assert.equal(saved[key], book[key], key)
+  assert.equal(saved.wordSource, "web")
+  await button(page, /新书乙/).tap()
+  await button(page, "修改记录").tap()
+  await field(page, "ISBN").fill("")
+  await field(page, "ISBN").fill("0-8044-2957-X")
+  await field(page, "ISBN").blur()
+  assert.equal(await field(page, "字数").inputValue(), String(book.words))
+  assert.equal(await field(page, "书名").inputValue(), book.title)
+  await field(page, "ISBN").fill("9787111642404")
+  await field(page, "ISBN").blur()
+  assert.equal(await field(page, "字数").inputValue(), "")
+  assert.equal(await field(page, "书名").inputValue(), "")
+  assert.equal(await button(page, "预览封面").count(), 0)
+  await button(page, "关闭修改阅读记录").tap()
+  await dialog(page).waitFor({ state: "detached" })
+  checks.push(
+    "An edited ISBN replaces the entire saved book after reload and equivalent ISBNs retain edits",
   )
 }
 
@@ -1267,6 +1356,30 @@ module.exports = async function verifyReading({
       "December and January filter independently while this year's overview excludes December",
     )
     await button(page, /宇宙与地球/).click()
+    await button(page, "修改记录").click()
+    await button(page, "撤销核对").waitFor()
+    await field(page, "ISBN").fill(rescan.isbn)
+    await page.route(xhs, (route) => route.fulfill({ json: ok({ items: [rescan] }) }), { times: 1 })
+    await button(page, "查找书目").click()
+    await page.locator('.zrd-editor[aria-busy="false"]').waitFor()
+    assert.equal(await field(page, "书名").inputValue(), rescan.title)
+    assert.equal(await field(page, "字数").inputValue(), "")
+    assert.equal(await button(page, "撤销核对").count(), 0)
+    assert.equal(await button(page, "预览封面").count(), 0)
+    await button(page, "关闭修改阅读记录").click()
+    checks.push(
+      "A different book without words or a cover never inherits the prior verified count or cover",
+    )
+    // This ISBN-13 starts with a valid but unrelated ISBN-10.
+    await button(page, /南村传奇/).click()
+    await button(page, "修改记录").click()
+    await field(page, "ISBN").fill("")
+    await field(page, "ISBN").pressSequentially(samples[2].isbn)
+    await field(page, "ISBN").blur()
+    assert.equal(await field(page, "书名").inputValue(), samples[2].title)
+    assert.equal(await field(page, "字数").inputValue(), String(samples[2].words))
+    await button(page, "关闭修改阅读记录").click()
+    await button(page, /宇宙与地球/).click()
     assert.equal(
       await dialog(page)
         .locator(".zrd-detail img")
@@ -1918,6 +2031,7 @@ module.exports = async function verifyReading({
       .waitFor()
     await timeline(ipad).locator(".zrd-copy").getByText("同号分册 下册", { exact: true }).waitFor()
     checks.push("Shared ISBN volumes must be named before they can count as separate books")
+    await verifyEditedIsbn(ipad, { ok, image, screenshot, checks })
     await verifyJournal(ipad, screenshot, ok, image)
     checks.push(
       "Reading overview counts up from zero with whole books, decimal word totals and reduced-motion support",

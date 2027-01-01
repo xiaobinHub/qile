@@ -17,7 +17,7 @@ import {
   newBookId,
   payload,
   problem,
-  scannedDraft,
+  resolveBook,
   bookTitle,
   today,
   totals,
@@ -114,10 +114,12 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
   const [step, setStep] = useState<Step>(() =>
     book ? (start.edit ? "confirm" : "detail") : entry === "manual" ? "confirm" : entry || "choose",
   )
-  const [current, setCurrent] = useState<Draft | undefined>(() =>
+  const [input, setInput] = useState<Draft | undefined>(() =>
     book ? draft(book) : entry === "manual" ? draft(emptyBook("manual")) : undefined,
   )
-  const [selectedRow, setSelectedRow] = useState<string>()
+  // While typing the ISBN, keep the original fields available if the number
+  // resolves back to the same book. Only edits to the displayed book persist.
+  const current = input && resolveBook(input)
   const [picker, setPicker] = useState<Entry | undefined>(entry)
   const [saving, setSaving] = useState(false)
   const [dirty, setDirty] = useState(false)
@@ -167,30 +169,34 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
       setOrderApi(library)
       setStep("order")
     } else {
-      setCurrent(draft(emptyBook("manual")))
+      setInput(draft(emptyBook("manual")))
       setStep("confirm")
     }
   }
   function selectBook(row: string, item: Book) {
-    setSelectedRow(row)
-    setCurrent(draft({ ...item, id: newBookId(), date: today() }))
+    setInput({ ...draft({ ...item, id: newBookId(), date: today() }), orderRow: row })
     setDirty(true)
   }
   function patch(changes: Partial<Draft>) {
     setDirty(true)
-    setCurrent((value) => (value && value.id === current?.id ? { ...value, ...changes } : value))
+    setInput((value) =>
+      value && value.id === current?.id ? { ...resolveBook(value), ...changes } : value,
+    )
+  }
+  function changeIsbn(isbn: string) {
+    setDirty(true)
+    setInput((value) => value && { ...value, isbn, distinct: false, candidates: undefined })
   }
   async function lookup(trigger: "auto" | "button" | { scan: string }) {
     if (!current || working) return
     const scannedIsbn = typeof trigger === "object" ? trigger.scan : undefined
     // Initial order lookup only fills gaps. An explicit lookup refreshes the order's metadata.
-    const refreshOrder = trigger === "button" && current.source === "order"
+    const refreshOrder = trigger === "button" && (picker === "order" || current.source === "order")
     const isbn = isbn13(scannedIsbn ?? current.isbn)
     if (!isbn) return notify("请核对 ISBN 的长度和校验位。")
-    const replace = scannedIsbn || (current.lookupIsbn && current.lookupIsbn !== isbn)
-    const d = replace ? scannedDraft(current, isbn) : current
+    const d = scannedIsbn ? resolveBook(current, isbn) : current
     setDirty(true)
-    setCurrent({ ...d, busy: "lookup", candidates: undefined })
+    setInput({ ...d, busy: "lookup", candidates: undefined })
     try {
       const { items } = await api.post<{ items: CatalogBook[] }>(
         "reading/lookup",
@@ -210,10 +216,9 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
     }
   }
   function confirm() {
-    if (!current || !orderApi?.isCurrent() || working) return
+    if (!current?.orderRow || !orderApi?.isCurrent() || working) return
     setStep("confirm")
-    if (current.isbn && isbn13(current.isbn) !== current.lookupIsbn && !current.candidates)
-      void lookup("auto")
+    if (current.isbn && !current.matched && !current.candidates) void lookup("auto")
   }
   async function submit() {
     if (pending.current || working || changed || !current) return
@@ -289,7 +294,7 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
         </>
       )}
       {step === "order" && (
-        <Button disabled={!current || working} onClick={confirm}>
+        <Button disabled={!current?.orderRow || working} onClick={confirm}>
           下一步
         </Button>
       )}
@@ -332,7 +337,7 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
           {picker === "order" && library && step !== "done" && (
             <OrderPicker
               initial={shortcut?.order}
-              selected={selectedRow}
+              selected={current?.orderRow}
               visible={step === "order"}
               onSelect={selectBook}
               notify={notify}
@@ -343,6 +348,7 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
               value={saving ? { ...current, busy: "save" } : current}
               others={books}
               update={patch}
+              onIsbnChange={changeIsbn}
               notify={notify}
               lookup={(scan) => lookup(scan ? { scan } : "button")}
             />

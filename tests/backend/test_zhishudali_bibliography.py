@@ -101,8 +101,21 @@ class BibliographyTests(unittest.TestCase):
         self.assertEqual(self.lookup(), [])
         self.assertEqual(self.fetch.call_count, 3)
 
-    def test_failed_cover_still_returns_book(self):
-        self.fetch.side_effect = [f'<a href="{PAGE}"></a>'.encode(), detail(), TimeoutError()]
+    def test_failed_cover_returns_book_and_next_lookup_retries_then_caches(self):
+        search = f'<a href="{PAGE}"></a>'.encode()
+        image = b'\xff\xd8\xff\x00\xff\xd9'
+        self.fetch.side_effect = [search, detail(), TimeoutError(), search, detail(), image]
         item, = self.lookup()
         self.assertEqual(item['cover'], '')
         self.assertEqual(item['words'], 59000)
+        recovered, = self.lookup()
+        self.assertEqual(recovered, item | {'cover': bibliography.image_uri(image)})
+        self.assertEqual(self.lookup(), [recovered])
+        self.assertEqual(self.fetch.call_count, 6)
+
+    def test_book_without_cover_is_still_cacheable(self):
+        self.fetch.side_effect = [f'<a href="{PAGE}"></a>'.encode(), detail(cover='')]
+        item, = self.lookup()
+        self.assertEqual(item['cover'], '')
+        self.assertEqual(self.lookup(), [item])
+        self.assertEqual(self.fetch.call_count, 2)

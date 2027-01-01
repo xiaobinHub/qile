@@ -105,7 +105,8 @@ def handle(service, context, action, payload):
                 try:
                     image = decode_image(cover)
                     token = hashlib.sha256(f'{member_version}/{key}/{expected}/{image.sha256}'.encode()).hexdigest()
-                    upload = service.media.stage(child, image, 'reading:' + token, lambda cur: scope(cur)[1:])
+                    upload = service.media.stage(child, image, 'reading:' + token, lambda cur: scope(cur)[1:],
+                                                 retry_expired=True)
                 except StoreError as error:
                     raise ApiError(error.status, error.message, 'COVER_UNAVAILABLE') from None
                 require(upload['status'] in ('attached', 'staged'), 409, '封面正在上传，请稍后重试。', 'COVER_UPLOADING')

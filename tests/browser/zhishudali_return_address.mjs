@@ -66,6 +66,7 @@ async function openCheckout(t, initial = [alternate, primary]) {
   const mock = { rows: initial, contextReads: 0, options: [], writes: [] }
   function response(path, body) {
     switch (path) {
+      case "reading/list": return ok({ items: [], next: null, revision: 0 })
       case "auth/status": return ok({ status: "connected", configured: true, bindingRevision: 4 })
       case "catalog/find":
       case "orders/history": return ok({ items: [], pagination: { page: 1, total: 0, pages: 0, hasNextPage: false } })

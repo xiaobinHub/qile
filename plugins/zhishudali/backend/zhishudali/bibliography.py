@@ -120,14 +120,17 @@ class _BookPage(HTMLParser):
 
 
 def _thumbnail(url, deadline):
+    """Return '' for a missing or unsupported cover, None for a failed fetch."""
     try:
         source = urlsplit(url)
         if (source.scheme == 'https' and source.netloc == IMAGES
                 and re.fullmatch(r'/(?:[0-9]+|Douban)/Book/[a-zA-Z0-9_.,-]{1,180}\.(?:jpe?g|png|webp)', source.path, re.I)):
             data = _fetch(IMAGES, source.path + '?imageView2/2/w/200/h/280/q/75', deadline)
-            return image_uri(data)
-    except (ValueError, OSError, HTTPException):
-        pass
+            return image_uri(data) or None
+    except (OSError, HTTPException):
+        return None
+    except ValueError:
+        return ''
     return ''
 
 
@@ -146,6 +149,7 @@ def _lookup(isbn):
     if len(paths) > 6:
         raise LibraryError('BOOK_AMBIGUOUS', '版本过多，请核对实书后手工填写。')
     items = []
+    cacheable = True
     for path in paths:
         page = _BookPage(_fetch(WEB, path, deadline).decode())
         fields = page.fields
@@ -155,14 +159,17 @@ def _lookup(isbn):
             raise ValueError()
         if found != isbn:
             continue
+        cover = _thumbnail(page.cover, deadline)
+        if cover is None:
+            cacheable = False
         items.append({
             'title': title, 'isbn': isbn, 'author': fields.get('作者', ''),
             'publisher': fields.get('出版社', ''), 'year': fields.get('出版时间', '')[:80],
             'volume': fields.get('卷册', '')[:160], 'pages': _positive(fields.get('页数', ''), '页'),
             'words': _positive(fields.get('字数', ''), '字'),
-            'cover': _thumbnail(page.cover, deadline),
+            'cover': cover or '',
         })
-    return items
+    return items, cacheable
 
 
 def lookup(value, *, refresh=False):
@@ -175,11 +182,12 @@ def lookup(value, *, refresh=False):
             _CACHE.move_to_end(isbn)
             return {'items': cached[1]}
     try:
-        items = _lookup(isbn)
+        items, cacheable = _lookup(isbn)
     except (HTTPException, OSError, ValueError, AssertionError):
         raise LibraryError('BOOK_UNAVAILABLE', '小花生暂时无法查询，可重试或手工填写。') from None
-    with _LOCK:
-        _CACHE[isbn] = (time.monotonic() + (3600 if items else 120), items)
-        if len(_CACHE) > 128:
-            _CACHE.popitem(last=False)
+    if cacheable:
+        with _LOCK:
+            _CACHE[isbn] = (time.monotonic() + (3600 if items else 120), items)
+            if len(_CACHE) > 128:
+                _CACHE.popitem(last=False)
     return {'items': items}
