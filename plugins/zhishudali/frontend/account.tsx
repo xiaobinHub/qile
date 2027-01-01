@@ -97,6 +97,7 @@ export function LibraryAccount(
     setChallenge(undefined)
     setCode("")
     setError(loginError)
+    const captchaFailure = (message: string) => setError(loginError ? `${loginError} ${message}` : message)
     try {
       const { rememberedUsername: savedUsername, ...next } = await api.post<Captcha>(
         "auth/captcha", { bindingRevision },
@@ -105,12 +106,12 @@ export function LibraryAccount(
       if (!rememberEdited.current) setRememberLogin(Boolean(savedUsername))
       if (savedUsername && !usernameEdited.current) setUsername(savedUsername)
       if (!imageSource(next.image)) {
-        setError("验证码图片无法显示，请刷新验证码。")
+        captchaFailure("验证码图片无法显示，请刷新验证码。")
         return
       }
       setChallenge(next)
     } catch (cause) {
-      setError(errorText(cause))
+      captchaFailure(errorText(cause))
       if (
         cause instanceof RequestError &&
         ["BINDING_CHANGED", "OWNER_REQUIRED"].includes(cause.code)
@@ -184,7 +185,10 @@ export function LibraryAccount(
       setCode("")
       if (
         loginPage && cause instanceof RequestError &&
-        ["LOGIN_CAPTCHA_REJECTED", "CAPTCHA_EXPIRED", "LOGIN_CREDENTIALS_REJECTED"].includes(cause.code)
+        [
+          "LOGIN_CAPTCHA_REJECTED", "CAPTCHA_EXPIRED", "LOGIN_CREDENTIALS_REJECTED",
+          "LOGIN_TIMEOUT", "LOGIN_UNCONFIRMED",
+        ].includes(cause.code)
       )
         captchaError = errorText(cause)
       if (useSavedPassword && cause instanceof RequestError) {

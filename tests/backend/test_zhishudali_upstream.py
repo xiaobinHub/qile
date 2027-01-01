@@ -286,6 +286,28 @@ class LibraryAuthAndTransportTests(LibraryCase):
         self.assertFalse({"authorization", "cookie", "origin", "time"} & set(login.headers))
         self.assertNotIn("cardNo", result)
 
+    def test_slow_login_gets_its_own_deadline_and_is_never_replayed(self):
+        def slow_login(call):
+            if call.timeout < 8:
+                raise TimeoutError(PRIVATE)
+            return envelope({"token": TOKEN, "data": LOGIN_PROFILE})
+
+        self.fake.overrides["/reader/login"] = slow_login
+        result = self.client.login("MOCK0001", "ENCODED", "Ab12")
+        self.assertEqual(result["token"], TOKEN)
+        self.assertEqual(self.fake.count("/reader/login"), 1)
+        self.assertLessEqual(self.fake.calls[-1].timeout, 30)
+
+        with self.client._http.budget(3):
+            message = self.error("LOGIN_TIMEOUT", self.client.login, "MOCK0001", "ENCODED", "Cd34",
+                                 uncertain=True)
+        self.assertIn("超时", message)
+        self.assertNotIn("验证码", message)
+        self.assertLessEqual(self.fake.calls[-1].timeout, 3)
+        self.assertEqual(self.fake.count("/reader/login"), 2)
+        self.client.captcha()
+        self.assertEqual(self.fake.calls[-1].timeout, 4)
+
     def test_session_uses_an_identical_token_for_all_business_requests(self):
         issued = jwt(jti="one-step")
         self.fake.overrides["/reader/login"] = lambda _: envelope({"token": issued, "data": LOGIN_PROFILE})
@@ -420,8 +442,10 @@ class LibraryAuthAndTransportTests(LibraryCase):
         self.assertEqual(self.fake.count(delete), 2)
         self.assertEqual(self.fake.count("/reader/insertOrQuery"), 0)
         self.fake.overrides["/reader/login"] = lambda _: (503, b"")
-        self.error("LOGIN_UNCONFIRMED", self.client.login, "MOCK0001", "ENCODED", "Ab12",
-                   uncertain=True)
+        message = self.error("LOGIN_UNCONFIRMED", self.client.login, "MOCK0001", "ENCODED", "Ab12",
+                             uncertain=True)
+        self.assertIn("稍后", message)
+        self.assertNotIn("验证码", message)
         self.assertEqual(self.fake.count("/reader/login"), 1)
 
     def test_scoped_denials_do_not_revoke_the_reader_or_repeat_a_write(self):

@@ -21,6 +21,8 @@ _JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 _HOSTNAME = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 _PNG = b"\x89PNG\r\n\x1a\n"
 BOOK_QUERY_TIMEOUT = 15.0
+# Include queue time and leave room for the host to finish the login within its 45s request limit.
+LOGIN_TIMEOUT = 30.0
 
 
 @dataclass(frozen=True)
@@ -153,16 +155,11 @@ class LibraryClient:
         if not (_text(username, 50) and _text(encoded_password, 2048) and _text(code, 12)):
             raise LibraryError("LOGIN_INPUT_INVALID", "请检查证号、密码和验证码。")
         username = username.strip()
-        try:
-            raw = self._http.request(
-                "/reader/login",
-                payload={"username": username, "password": encoded_password, "code": code.strip()},
-                read=False,
-            )
-        except LibraryError as error:
-            if error.uncertain:
-                raise LibraryError("LOGIN_UNCONFIRMED", "登录结果暂未确认，请刷新验证码后重新登录。", True) from None
-            raise
+        raw = self._http.request(
+            "/reader/login",
+            payload={"username": username, "password": encoded_password, "code": code.strip()},
+            read=False, total_timeout=LOGIN_TIMEOUT,
+        )
         if not isinstance(raw, dict) or not isinstance(raw.get("data"), dict):
             raise _login_session_invalid()
         token, profile = raw.get("token"), raw["data"]

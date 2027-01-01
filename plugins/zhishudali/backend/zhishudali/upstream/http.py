@@ -350,6 +350,12 @@ class LibraryHTTP:
                     return self._once(request, timeout, operation, read)
                 except LibraryError as error:
                     if not read and error.code in _AMBIGUOUS:
+                        if operation == "login":
+                            if error.code == "UPSTREAM_TIMEOUT":
+                                raise LibraryError("LOGIN_TIMEOUT", "图书馆登录服务响应超时，请稍后再试。",
+                                                   uncertain=True) from None
+                            raise LibraryError("LOGIN_UNCONFIRMED", "暂时无法确认图书馆登录结果，请稍后再试。",
+                                               uncertain=True) from None
                         raise unconfirmed() from None
                     if not read or attempt or error.code not in _READ_RETRY:
                         raise
