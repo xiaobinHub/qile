@@ -45,7 +45,12 @@ function FinishDate({
 }) {
   const { context } = useContext(SurfaceContext)!
   const id = useId()
-  const [nativeDate] = useState(() => window.matchMedia("(pointer: coarse)").matches)
+  // The screen's short edge keeps tablets on the shared picker in portrait and split view.
+  const [nativeDate] = useState(
+    () =>
+      window.matchMedia("(pointer: coarse)").matches &&
+      Math.min(window.screen.width, window.screen.height) <= 620,
+  )
   const lastDay = today()
   const props = { id, value, disabled, "aria-label": "读完日期" }
   return (
@@ -65,6 +70,9 @@ function FinishDate({
         <DatePicker
           {...props}
           portalContainer={context.overlay}
+          fixedSide="top"
+          fixedWeeks
+          popoverClassName="zrd-finish-calendar"
           disabledDates={{ after: parseLocalDate(lastDay)! }}
           onChange={(next) => {
             // The shared picker can deselect a day. A required date keeps the selection.

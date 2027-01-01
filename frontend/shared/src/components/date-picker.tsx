@@ -20,6 +20,9 @@ export type DatePickerProps = PickerBase & {
   value?: string
   onChange: (value: string) => void
   openDownwards?: boolean
+  fixedSide?: "top" | "bottom"
+  fixedWeeks?: boolean
+  popoverClassName?: string
 }
 export function DatePicker({
   value,
@@ -32,6 +35,9 @@ export function DatePicker({
   className,
   portalContainer,
   openDownwards = false,
+  fixedSide = openDownwards ? "bottom" : undefined,
+  fixedWeeks,
+  popoverClassName,
   ...aria
 }: DatePickerProps) {
   const [open, setOpen] = useState(false)
@@ -60,13 +66,14 @@ export function DatePicker({
         </Button>
       </PopoverTrigger>
       <PopoverContent
-        className="w-auto p-0"
+        className={cn("w-auto p-0", popoverClassName)}
         portalContainer={portalContainer}
-        side={openDownwards ? "bottom" : undefined}
-        avoidCollisions={openDownwards ? false : undefined}
+        side={fixedSide}
+        avoidCollisions={!fixedSide}
       >
         <Calendar
           mode="single"
+          fixedWeeks={fixedWeeks}
           selected={selected}
           defaultMonth={selected}
           disabled={disabledDates}

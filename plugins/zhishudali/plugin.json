@@ -1,9 +1,9 @@
 {
   "manifestVersion": 1,
   "id": "zhishudali",
-  "version": "1.1.15",
+  "version": "1.1.27",
   "type": "page",
-  "name": "知书达里",
+  "name": "阅读",
   "description": "查询佛山图书馆馆藏，办理借阅和还书，记录读完的书并查看阅读报告。",
   "instructions": "在阅读记录中手工创建图书，可扫码或输入 ISBN 查找书目。连接佛山图书馆读者证后还能从我的订单选书。免邮借阅和预约还书需要对应书库的有效优惠券。",
   "platformApi": { "major": 1, "minMinor": 17 },

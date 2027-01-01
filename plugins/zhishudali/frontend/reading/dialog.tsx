@@ -121,14 +121,13 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
   const [picker, setPicker] = useState<Entry | undefined>(entry)
   const [saving, setSaving] = useState(false)
   const [dirty, setDirty] = useState(false)
-  const [discard, setDiscard] = useState(false)
   const [saved, setSaved] = useState<Book>()
   const [orderApi, setOrderApi] = useState(shortcut?.api || library)
   const pending = useRef(false)
   const mounted = useRef(true)
   const hasChanges = dirty && step !== "done"
   const working = !!current?.busy
-  const changed = picker === "order" && (!orderApi || library !== orderApi)
+  const changed = step !== "done" && picker === "order" && (!orderApi || library !== orderApi)
 
   useEffect(() => {
     mounted.current = true
@@ -155,12 +154,6 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
       unregister?.()
     }
   }, [context, hasChanges, saving])
-  function dismiss() {
-    if (saving) return
-    if (discard) setDiscard(false)
-    else if (hasChanges) setDiscard(true)
-    else close()
-  }
   const notify = useCallback(
     (message: string) => {
       if (message && mounted.current && api.isCurrent() && context.isActive())
@@ -264,19 +257,8 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
       setSaving(false)
     }
   }
-  const title = discard
-    ? "放弃未保存的内容？"
-    : book && step === "confirm"
-      ? "修改阅读记录"
-      : titles[step]
-  const actions = discard ? (
-    <>
-      <Button variant="outline" onClick={close}>
-        放弃录入
-      </Button>
-      <Button onClick={() => setDiscard(false)}>继续填写</Button>
-    </>
-  ) : changed && step !== "done" ? (
+  const title = book && step === "confirm" ? "修改阅读记录" : titles[step]
+  const actions = changed ? (
     <Button onClick={close}>关闭</Button>
   ) : (
     <>
@@ -319,7 +301,7 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
             </Button>
           )}
           <Button disabled={saving || working} onClick={submit}>
-            {saving ? "正在保存…" : book ? "保存修改" : "保存 1 本"}
+            {saving ? "正在保存…" : book ? "保存修改" : "保存"}
           </Button>
         </>
       )}
@@ -330,18 +312,16 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
       title={title}
       returnFocus={anchor}
       busy={saving}
-      onClose={dismiss}
+      onClose={close}
       className="zrd-dialog"
       actions={step === "choose" ? undefined : actions}
       scrollKey={title}
     >
-      {discard ? (
-        <p>关闭后，{context.child.name} 尚未保存的书目会丢失。</p>
-      ) : changed && step !== "done" ? (
+      {changed ? (
         <Notice>读者证连接已改变，请重新打开订单选书。已保存的阅读记录不受影响。</Notice>
       ) : (
         <>
-          {step === "choose" && <EntryChoices onChoose={choose} />}
+          {step === "choose" && <EntryChoices onChoose={choose} onClose={close} />}
           {step === "detail" && book && <Details book={book} />}
           {step === "remove" && book && (
             <p>

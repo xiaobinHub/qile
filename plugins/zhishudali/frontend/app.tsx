@@ -18,13 +18,12 @@ import { loadBooks } from "./reading/model"
 import "./style.css"
 import "./reading/style.css"
 
-const tabs = [
+const libraryTabs = [
   { id: "find", label: "找书", icon: BookOpen },
   { id: "search", label: "全库搜索", icon: Search },
-  { id: "reading", label: "阅读记录", icon: BookMarked },
   { id: "my", label: "我的", icon: UserRound },
 ] as const
-type Page = (typeof tabs)[number]["id"]
+type Page = "reading" | (typeof libraryTabs)[number]["id"]
 const libraryErrors = new Set(["AUTH_EXPIRED", "RECONNECT_REQUIRED", "BINDING_CHANGED"])
 const emptyLibraries: Library[] = []
 
@@ -131,7 +130,7 @@ function AppScope({ context }: { context: PluginContext }) {
   const scope = connection?.scope
   const [statusError, setStatusError] = useState("")
   const [checking, setChecking] = useState(true)
-  const [page, setPage] = useState<Page>("find")
+  const [page, setPage] = useState<Page>("reading")
   const [account, setAccount] = useState<HTMLElement>()
   const request = useRef(0)
   const currentScope = useRef<Binding | undefined>(undefined)
@@ -269,6 +268,7 @@ function AppScope({ context }: { context: PluginContext }) {
             api,
             library,
             books: reading.data ?? [],
+            connectLibrary: () => setPage("find"),
             refresh: reading.refresh,
             bindingRevision: scope?.bindingRevision,
             open: setShortcut,
@@ -277,25 +277,23 @@ function AppScope({ context }: { context: PluginContext }) {
         >
           <Tabs className="zsd-app" value={page} onValueChange={(next) => setPage(next as Page)}>
             <div className="zsd-nav">
-              <TabsList variant="line" className="zsd-main-tabs" aria-label="知书达里">
+              <TabsList variant="line" className="zsd-main-tabs" aria-label="阅读">
+                <TabsTrigger value="reading">
+                  <BookMarked data-icon="inline-start" />
+                  阅读记录
+                </TabsTrigger>
                 {scope ? (
-                  tabs.map(({ id, label, icon: Icon }) => (
+                  libraryTabs.map(({ id, label, icon: Icon }) => (
                     <TabsTrigger key={id} value={id}>
                       <Icon data-icon="inline-start" />
                       {label}
                     </TabsTrigger>
                   ))
                 ) : (
-                  <>
-                    <TabsTrigger value="find">
-                      <BookOpen />
-                      图书馆登录
-                    </TabsTrigger>
-                    <TabsTrigger value="reading">
-                      <BookMarked />
-                      阅读记录
-                    </TabsTrigger>
-                  </>
+                  <TabsTrigger value="find">
+                    <BookOpen data-icon="inline-start" />
+                    登录图书馆
+                  </TabsTrigger>
                 )}
               </TabsList>
               {scope && (
@@ -365,7 +363,7 @@ function AppScope({ context }: { context: PluginContext }) {
                 shortcut={shortcut}
                 clearShortcut={() => setShortcut(undefined)}
                 showPage={() => setPage("reading")}
-                loading={reading.loading}
+                loading={reading.loading && reading.data === undefined}
                 error={reading.error}
               />
             </TabsContent>
