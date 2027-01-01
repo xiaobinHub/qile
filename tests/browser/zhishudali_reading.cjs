@@ -1074,8 +1074,7 @@ module.exports = async function verifyReading({
   }
   function lookup(route) {
     const body = route.request().postDataJSON()
-    assert.deepEqual(Object.keys(body), ["isbn"])
-    hits.push(body.isbn)
+    hits.push(body)
     const items = [...samples, suspect, borrowed, rescan]
       .filter((b) => b.isbn === body.isbn)
       .map((b) => ({ volume: "", year: "2017", pages: 176, cover: image, ...b }))
@@ -1645,10 +1644,13 @@ module.exports = async function verifyReading({
     await page.keyboard.press("Escape")
     await dialog(page).waitFor({ state: "detached" })
     await page.setViewportSize({ width: 1280, height: 850 })
-    assert.deepEqual(
-      hits,
-      [...samples, suspect, borrowed].map((sample) => sample.isbn),
-    )
+    assert.deepEqual(hits, [
+      { isbn: samples[0].isbn },
+      { isbn: samples[1].isbn, refresh: true },
+      { isbn: samples[2].isbn, refresh: true },
+      { isbn: suspect.isbn },
+      { isbn: borrowed.isbn },
+    ])
     checks.push("Timeline filters by title, ISBN and month, and fits a narrow viewport")
     checks.push(
       "Both order entry points support single selection, manual ISBN completion and viewing a saved book",
@@ -1881,6 +1883,7 @@ module.exports = async function verifyReading({
       resume()
     }
     await verifyPreview()
+    assert.deepEqual(hits.at(-1), { isbn: samples[0].isbn, refresh: true })
     assert.equal(await field(ipad, "书名").inputValue(), "小朵朵和超级保姆（修订版）")
     assert.equal(await field(ipad, "字数").inputValue(), "61000")
     assert.equal((await finishDate.innerText()).trim(), date)

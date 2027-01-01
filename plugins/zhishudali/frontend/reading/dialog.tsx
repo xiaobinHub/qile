@@ -190,8 +190,9 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
   async function lookup(trigger: "auto" | "button" | { scan: string }) {
     if (!current || working) return
     const scannedIsbn = typeof trigger === "object" ? trigger.scan : undefined
-    // Initial order lookup only fills gaps. An explicit lookup refreshes the order's metadata.
-    const refreshOrder = trigger === "button" && (picker === "order" || current.source === "order")
+    // Explicit lookups bypass the cache. Only an order refresh replaces populated fields.
+    const refresh = trigger === "button"
+    const refreshOrder = refresh && (picker === "order" || current.source === "order")
     const isbn = isbn13(scannedIsbn ?? current.isbn)
     if (!isbn) return notify("请核对 ISBN 的长度和校验位。")
     const d = scannedIsbn ? resolveBook(current, isbn) : current
@@ -200,7 +201,7 @@ function ReadingForm({ start, close, showSaved }: ReadingDialogProps) {
     try {
       const { items } = await api.post<{ items: CatalogBook[] }>(
         "reading/lookup",
-        refreshOrder ? { isbn, refresh: true } : { isbn },
+        refresh ? { isbn, refresh: true } : { isbn },
       )
       if (!mounted.current) return
       if (items.length === 1) patch(applyCatalogBook(d, items[0], refreshOrder))
