@@ -67,6 +67,37 @@ class BibliographyTests(unittest.TestCase):
             (bibliography.IMAGES, '/1/Book/20170314025506479.jpg?imageView2/2/w/200/h/280/q/75'),
             (bibliography.WEB, SECOND)])
 
+    def test_dangdang_cover_from_xiaohuasheng_is_returned_and_cached(self):
+        isbn = '9787559705587'
+        path = '/Dangdang/Book/25263706-1_w_3.jpg'
+        search = b'<a href="/book/b0b7ee93dd985acf"></a>'
+        book = f'''<title>笨狼的故事 注音版: 笨狼和爸爸妈妈 - 小花生</title>
+        <div class="pc_book_cover"><img src="https://img.xiaohuasheng.cn{path}"></div>
+        <div class="app_book_info"><div>ISBN: {isbn}</div><div>字数: 71000</div></div>'''.encode()
+        image = b'\xff\xd8\xff\x00\xff\xd9'
+        self.fetch.side_effect = [search, book, image]
+        with patch.object(bibliography.time, 'monotonic', return_value=0) as clock:
+            item, = self.lookup(isbn)
+            self.assertEqual(item['words'], 71000)
+            self.assertEqual(item['cover'], bibliography.image_uri(image))
+            self.assertEqual(self.fetch.call_args.args[:2],
+                             (bibliography.IMAGES, path + '?imageView2/2/w/200/h/280/q/75'))
+            clock.return_value = 3599
+            self.assertEqual(self.lookup(isbn), [item])
+            self.assertEqual(self.fetch.call_count, 3)
+
+    def test_cover_sources_remain_restricted_to_known_xiaohuasheng_book_paths(self):
+        for url in (
+            'https://img.xiaohuasheng.cn.evil.test/Dangdang/Book/test.jpg',
+            'http://img.xiaohuasheng.cn/Dangdang/Book/test.jpg',
+            'https://img.xiaohuasheng.cn/Other/Book/test.jpg',
+            'https://img.xiaohuasheng.cn/Dangdang/Book/../test.jpg',
+            'https://img.xiaohuasheng.cn/Dangdang/Book/test.svg',
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(bibliography._thumbnail(url, 1), '')
+        self.fetch.assert_not_called()
+
     def test_refresh_bypasses_miss_and_hit_and_keeps_last_success_on_error(self):
         search = f'<a href="{PAGE}"></a>'.encode()
         self.fetch.side_effect = [b'<div class="search_noresult"></div>', search, detail(cover=''),
@@ -113,9 +144,15 @@ class BibliographyTests(unittest.TestCase):
         self.assertEqual(self.lookup(), [recovered])
         self.assertEqual(self.fetch.call_count, 6)
 
-    def test_book_without_cover_is_still_cacheable(self):
-        self.fetch.side_effect = [f'<a href="{PAGE}"></a>'.encode(), detail(cover='')]
-        item, = self.lookup()
-        self.assertEqual(item['cover'], '')
-        self.assertEqual(self.lookup(), [item])
-        self.assertEqual(self.fetch.call_count, 2)
+    def test_missing_cover_is_cached_briefly_then_retried(self):
+        search = f'<a href="{PAGE}"></a>'.encode()
+        image = b'\xff\xd8\xff\x00\xff\xd9'
+        self.fetch.side_effect = [search, detail(cover=''), search, detail(cover=COVER.replace('/1/', '/Douban/')), image]
+        with patch.object(bibliography.time, 'monotonic', return_value=0) as clock:
+            item, = self.lookup()
+            self.assertEqual(item['cover'], '')
+            clock.return_value = 119
+            self.assertEqual(self.lookup(), [item])
+            self.assertEqual(self.fetch.call_count, 2)
+            clock.return_value = 120
+            self.assertEqual(self.lookup(), [item | {'cover': bibliography.image_uri(image)}])

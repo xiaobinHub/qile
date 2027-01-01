@@ -124,7 +124,8 @@ def _thumbnail(url, deadline):
     try:
         source = urlsplit(url)
         if (source.scheme == 'https' and source.netloc == IMAGES
-                and re.fullmatch(r'/(?:[0-9]+|Douban)/Book/[a-zA-Z0-9_.,-]{1,180}\.(?:jpe?g|png|webp)', source.path, re.I)):
+                and re.fullmatch(r'/(?:[0-9]+|Douban|Dangdang)/Book/[a-zA-Z0-9_.,-]{1,180}\.(?:jpe?g|png|webp)',
+                                 source.path, re.I | re.ASCII)):
             data = _fetch(IMAGES, source.path + '?imageView2/2/w/200/h/280/q/75', deadline)
             return image_uri(data) or None
     except (OSError, HTTPException):
@@ -186,8 +187,9 @@ def lookup(value, *, refresh=False):
     except (HTTPException, OSError, ValueError, AssertionError):
         raise LibraryError('BOOK_UNAVAILABLE', '小花生暂时无法查询，可重试或手工填写。') from None
     if cacheable:
+        ttl = 3600 if items and all(item['cover'] for item in items) else 120
         with _LOCK:
-            _CACHE[isbn] = (time.monotonic() + (3600 if items else 120), items)
+            _CACHE[isbn] = (time.monotonic() + ttl, items)
             if len(_CACHE) > 128:
                 _CACHE.popitem(last=False)
     return {'items': items}
