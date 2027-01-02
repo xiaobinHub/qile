@@ -11,8 +11,6 @@ import { draftOccurrences } from "../domain/calendar-draft"
 import { createHolidayCalendar } from "../domain/calendar-holidays"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
-  ChevronLeft,
-  ChevronRight,
   Plus,
   Printer,
   Circle,
@@ -163,11 +161,6 @@ export function CalendarPage({
   }, [mode, cursor, navigation])
   const category = (id: string) =>
     data.categories.find((c) => c.id === id) || { color: "#68716c", name: "已停用类型" }
-  const move = (n: number) => {
-    prefs.monthPosition = undefined
-    setCursor(mode === "month" ? shiftMonth(visibleMonth, n) + "-01" : addDays(cursor, n * 7))
-    setNavigation((v) => v + 1)
-  }
   const snapshot = runtime.getSnapshot(),
     busy = snapshot.busy,
     pendingOccurrences = new Set(snapshot.completionPending)
@@ -215,37 +208,18 @@ export function CalendarPage({
             ? `${visibleMonth.slice(0, 4)}年${Number(visibleMonth.slice(5, 7))}月`
             : `${fmtDate(first)} — ${fmtDate(end)}`}
         </h1>
-        <div className="calendar-navigation">
-          <Button
-            id="prevPeriod"
-            variant="outline"
-            size="icon"
-            aria-label="上一期"
-            onClick={() => move(-1)}
-          >
-            <ChevronLeft />
-          </Button>
-          <Button
-            id="todayBtn"
-            variant="outline"
-            onClick={() => {
-              prefs.monthPosition = undefined
-              setCursor(today())
-              setNavigation((v) => v + 1)
-            }}
-          >
-            今天
-          </Button>
-          <Button
-            id="nextPeriod"
-            variant="outline"
-            size="icon"
-            aria-label="下一期"
-            onClick={() => move(1)}
-          >
-            <ChevronRight />
-          </Button>
-        </div>
+        <Button
+          id="todayBtn"
+          className="calendar-navigation"
+          variant="outline"
+          onClick={() => {
+            prefs.monthPosition = undefined
+            setCursor(today())
+            setNavigation((v) => v + 1)
+          }}
+        >
+          今天
+        </Button>
         <ToggleGroup
           type="single"
           value={mode}
@@ -1330,10 +1304,11 @@ function MonthCalendar({
     query.addEventListener("change", sync)
     return () => query.removeEventListener("change", sync)
   }, [])
-  // Leave room for a full portrait drag and momentum on either side of the
-  // visible weeks. Never grow the window in response to a scroll event.
+  // Even one oversized snap area makes iOS brake hard on release. Leave
+  // extra room for native momentum without growing the grid mid-gesture.
   const week = startWeek(anchor.date),
-    bufferWeeks = 10,
+    nativeMomentum = touch && CSS.supports("-webkit-touch-callout", "none"),
+    bufferWeeks = nativeMomentum ? 20 : 10,
     from = touch ? addDays(week, -bufferWeeks * 7) : startWeek(shiftMonth(anchor.date, -2) + "-01"),
     to = touch
       ? addDays(week, (bufferWeeks + 8) * 7 - 1)
@@ -1389,9 +1364,12 @@ function MonthCalendar({
   }
   function scheduleRecenter() {
     window.clearTimeout(idle.current)
-    // Fallback for browsers without scrollend, and for wheel / keyboard input.
-    if (touchPhase.current === "idle" || touchPhase.current === "coasting")
-      idle.current = window.setTimeout(recenter, 160)
+    // Safari can merge a second swipe into an active fling without sending
+    // another touchstart. Give scrollend time to arrive before the fallback.
+    if (touchPhase.current === "idle" || touchPhase.current === "coasting") {
+      const wait = nativeMomentum && touchPhase.current === "coasting" ? 500 : 160
+      idle.current = window.setTimeout(recenter, wait)
+    }
   }
 
   function onScroll() {
@@ -1413,6 +1391,7 @@ function MonthCalendar({
   return (
     <div
       className={`month-scroll ${touch ? "touch-month" : "pointer-month"}`}
+      data-snap={touch && !nativeMomentum ? "content" : undefined}
       id="monthCalendar"
       ref={scroll}
       onScroll={onScroll}

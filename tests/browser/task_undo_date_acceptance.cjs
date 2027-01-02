@@ -1,5 +1,6 @@
 const assert=require('node:assert/strict')
 const path=require('node:path')
+const {openCalendarWeek}=require('./calendar_actions.cjs')
 async function exerciseUndoDate({browser,dad,origin,api,axe,stage,out}) {
  stage('task dates and undo confirmation: cancel, retry, duplicate guard, focus, week/month and responsive ledger')
  const child=(await api(dad,'/api/children','POST',{name:'撤销验收'})).child
@@ -32,13 +33,7 @@ async function exerciseUndoDate({browser,dad,origin,api,axe,stage,out}) {
    await dialog.getByRole('button',{name:'取消',exact:true}).click();await dialog.waitFor({state:'hidden'})
    const afterCancel=await api(dad,base+'/data');assert.equal(afterCancel.revision,before.revision)
    await page.waitForFunction(key=>document.activeElement?.getAttribute('data-task-complete')===key,key)
-   await page.locator('[data-mode="week"]').click()
-   await page.locator('#weekCalendar').waitFor()
-   // A continuous month may anchor the week before or after the task's date.
-   for(let attempt=0;attempt<4&&!await button.count();attempt++) {
-    const first=await page.locator('[data-week-day]').first().getAttribute('data-week-day')
-    await page.locator(day<first?'#prevPeriod':'#nextPeriod').click()
-   }
+   await openCalendarWeek(page,day)
    await button.press('Enter');await dialog.waitFor()
    await axe(page,`undo-confirm-week-${width}`)
    await page.route('**/operations',route=>route.fulfill({status:400,json:{error:'测试：撤销暂时失败'}}),{times:1})

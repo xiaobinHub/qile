@@ -142,12 +142,12 @@ async function captureReferenceUI({
     await page.goto(`${origin}/children/${firstId}`)
     await page.locator("#calendarTitle").waitFor()
     const title = await page.locator("#calendarTitle").innerText()
-    await page.locator("#prevPeriod").click()
+    await page.locator("#monthCalendar").evaluate((el) => (el.scrollTop = 0))
     await page.waitForFunction(
       (previous) => document.querySelector("#calendarTitle").textContent !== previous,
       title,
     )
-    await page.locator("#nextPeriod").click()
+    await page.locator("#todayBtn").click()
     await page.waitForFunction(
       (previous) => document.querySelector("#calendarTitle").textContent === previous,
       title,

@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict")
 const path = require("node:path")
+const { openCalendarWeek } = require("./calendar_actions.cjs")
 const { exerciseCalendarScroll } = require("./calendar_scroll_acceptance.cjs")
 
 // Add example tasks to this page's GET response only. Never save generated tasks.
@@ -45,12 +46,14 @@ async function exerciseCalendarHolidays({ browser, dad, origin, firstId, out, ax
   const storageState = await dad.context().storageState()
   for (const [width, height] of [
     [1440, 900],
+    [1024, 1366],
     [820, 1180],
     [390, 844],
     [360, 740],
     [320, 700],
   ]) {
-    const touch = width < 1000
+    const ios = width === 1024
+    const touch = ios || width < 1000
     const context = await browser.newContext({
       storageState,
       viewport: { width, height },
@@ -61,6 +64,15 @@ async function exerciseCalendarHolidays({ browser, dad, origin, firstId, out, ax
     try {
       const page = await context.newPage()
       page.setDefaultTimeout(7000)
+      if (ios) {
+        // Desktop Playwright lacks this iOS capability. Exercise the layout
+        // here and measure actual inertial scrolling in iPad Safari.
+        await page.addInitScript(() => {
+          const supports = CSS.supports.bind(CSS)
+          CSS.supports = (...args) =>
+            (args[0] === "-webkit-touch-callout" && args[1] === "none") || supports(...args)
+        })
+      }
       const errors = []
       page.on("pageerror", (e) => errors.push(e.message))
       page.on("console", (msg) => {
@@ -79,6 +91,16 @@ async function exerciseCalendarHolidays({ browser, dad, origin, firstId, out, ax
       const badge = ".calendar-day-badge"
       const shot = (mode) =>
         page.screenshot({ path: path.join(out, "holiday-" + mode + "-" + width + ".png") })
+      const checkToolbar = async () => {
+        const toolbar = page.locator(".calendar-toolbar")
+        const today = toolbar.getByRole("button", { name: "今天", exact: true })
+        assert.equal(await toolbar.locator("#prevPeriod, #nextPeriod").count(), 0)
+        const box = await today.boundingBox()
+        assert.ok(Math.round(box.width) >= 72 && Math.round(box.height) >= (touch ? 44 : 36))
+        const title = await toolbar.locator("#calendarTitle").boundingBox()
+        assert.ok(title.x + title.width <= box.x + 1, "The title must fit before Today")
+        assert.ok(box.x + box.width <= width, "Today stays on screen")
+      }
       assert.deepEqual(
         await page.locator('.day-open[data-day^="2027-02"] ' + badge).allTextContents(),
         [..."假假假假休休休休休班"],
@@ -103,11 +125,16 @@ async function exerciseCalendarHolidays({ browser, dad, origin, firstId, out, ax
         if (normal) assert.equal(await day(date).getAttribute("title"), null)
       }
       assert.equal(await page.locator("#calendarTitle").innerText(), "2027年2月")
+      await checkToolbar()
       await shot("month")
       if (!touch) await axe(page, "holiday-month")
-      if (width === 820) {
-        stage("iPad scrolling across empty months retains the visible week")
-        await exerciseCalendarScroll(page)
+      if (ios || width === 820) {
+        stage(
+          ios
+            ? "iOS calendar leaves room for native momentum without scroll snap"
+            : "Touch scrolling across empty months retains the visible week",
+        )
+        await exerciseCalendarScroll(page, { ios })
       }
       const mark = await day("2027-02-14").locator(badge).boundingBox()
       assert.ok(mark)
@@ -121,8 +148,8 @@ async function exerciseCalendarHolidays({ browser, dad, origin, firstId, out, ax
       await closeNewTask()
       await page.locator('[data-mode="week"]').click()
       await header("2027-02-03").waitFor()
-      await page.locator("#nextPeriod").click()
-      await header("2027-02-14").waitFor()
+      await checkToolbar()
+      await openCalendarWeek(page, "2027-02-14")
       assert.deepEqual(await page.locator(".week-day-entry " + badge).allTextContents(), [
         ..."假休休休休休班",
       ])
@@ -131,9 +158,10 @@ async function exerciseCalendarHolidays({ browser, dad, origin, firstId, out, ax
       if (!touch) await axe(page, "holiday-week")
       await header("2027-02-14").press("Enter")
       await closeNewTask()
-      await page.locator("#nextPeriod").click()
-      await header("2027-02-21").waitFor()
+      await openCalendarWeek(page, "2027-02-21")
       assert.equal(await page.locator(".week-day-entry " + badge).count(), 0)
+      await page.locator("#todayBtn").click()
+      await header("2027-02-03").waitFor()
 
       // The first of October combines a long date, today, a holiday and a task.
       await page.clock.setFixedTime(new Date("2027-10-01T12:00:00+08:00"))

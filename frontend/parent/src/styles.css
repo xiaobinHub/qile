@@ -502,8 +502,8 @@ a {
   font-weight: 600;
 }
 .calendar-navigation {
-  display: flex;
-  gap: 8px;
+  min-width: 4.5rem;
+  justify-self: end;
 }
 .calendar-toolbar-actions {
   display: flex;
@@ -2040,10 +2040,6 @@ a {
   min-height: 36px;
   padding-inline: 12px;
 }
-.calendar-toolbar [data-size="icon"] {
-  width: 36px;
-  padding: 0;
-}
 .calendar-toolbar [data-slot="toggle-group"] {
   background: var(--secondary);
   border-radius: var(--radius-control);
@@ -2266,7 +2262,6 @@ a {
     min-height: 44px;
     height: auto;
   }
-  .calendar-toolbar [data-size="icon"],
   .calendar-toolbar [data-slot="toggle-group-item"] {
     min-width: 44px;
   }

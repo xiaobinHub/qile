@@ -1,8 +1,10 @@
 const assert = require("node:assert/strict")
+const { scrollMonthToDate } = require("./calendar_actions.cjs")
 
 // Run with the February fixture: there are tasks in February but none in January.
-async function exerciseCalendarScroll(page) {
+async function exerciseCalendarScroll(page, { ios = false } = {}) {
   const calendar = page.locator("#monthCalendar")
+  const fastSwipe = 2700
   const visible = () =>
     calendar.evaluate((el) => {
       const rect = el.getBoundingClientRect()
@@ -33,6 +35,17 @@ async function exerciseCalendarScroll(page) {
     "A full portrait drag fits above the visible week",
   )
   assert.ok(initialRoom.bottom > initialRoom.height, "A full drag fits below the visible week")
+  if (ios) {
+    assert.equal(
+      await calendar.evaluate((el) => getComputedStyle(el).scrollSnapType),
+      "none",
+      "Scroll snap cuts the iPad's native momentum short",
+    )
+    assert.ok(
+      Math.min(initialRoom.top, initialRoom.bottom) >= fastSwipe,
+      "A fast portrait swipe and its momentum fit in both directions",
+    )
+  }
   assert.equal(
     await calendar.evaluate((el) => getComputedStyle(el).overscrollBehaviorY),
     "none",
@@ -58,7 +71,7 @@ async function exerciseCalendarScroll(page) {
 
   // A native flick starting on an empty month must settle within the weeks
   // that were already available when the finger touched the screen.
-  if (page.context().browser().browserType().name() === "chromium") {
+  if (!ios && page.context().browser().browserType().name() === "chromium") {
     const box = await calendar.boundingBox()
     const cdp = await page.context().newCDPSession(page)
     await calendar.evaluate((el) => {
@@ -139,14 +152,12 @@ async function exerciseCalendarScroll(page) {
     assert.equal(next.date, interrupted.date)
     assert.ok(Math.abs(next.offset - interrupted.offset) <= 1)
     const before = await room()
-    await calendar.evaluate(
-      (el, direction) => el.scrollBy(0, direction * el.clientHeight),
-      direction,
-    )
+    const distance = direction * (ios ? fastSwipe : before.height)
+    await calendar.evaluate((el, distance) => el.scrollBy(0, distance), distance)
     const after = await room()
     assert.ok(
-      Math.abs(after.top - before.top - direction * before.height) <= 1,
-      "The next pull must travel the whole screen without sticking at the old edge",
+      Math.abs(after.top - before.top - distance) <= 1,
+      "The next pull must travel its full distance without sticking at the old edge",
     )
     assert.equal((await header.boundingBox()).y, headerTop)
     assert.equal((await visible()).first, next.first, "Only one update per interrupted gesture")
@@ -173,6 +184,13 @@ async function exerciseCalendarScroll(page) {
     assert.equal(edge.first, start.first, "No earlier months inserted while touching")
     assert.equal(edge.last, start.last, "No later months inserted while touching")
     await calendar.dispatchEvent("touchend")
+    if (ios) {
+      // Safari can continue an earlier fling at the edge without dispatching
+      // a new touchstart. A brief pause must not shift the grid underneath it.
+      await page.waitForTimeout(250)
+      assert.equal((await visible()).first, start.first, "Wait for the native swipe to settle")
+      await calendar.dispatchEvent("scrollend")
+    }
     await page.waitForFunction(
       (first) => document.querySelector("[data-cell-day]").dataset.cellDay !== first,
       start.first,
@@ -181,7 +199,7 @@ async function exerciseCalendarScroll(page) {
     assert.equal(settled.date, edge.date)
     assert.ok(Math.abs(settled.offset - edge.offset) <= 1, "The week stays at its original offset")
     assert.equal(settled.count, initial.count, "Touch scrolling keeps a fixed set of weeks")
-    assert.ok(settled.count <= 28 * 7)
+    assert.ok(settled.count <= (ios ? 48 : 28) * 7)
     assert.ok(direction < 0 ? settled.first < start.first : settled.last > start.last)
   }
 
@@ -190,8 +208,12 @@ async function exerciseCalendarScroll(page) {
     () => document.querySelector("#calendarTitle").textContent === "2027年2月",
   )
   assert.equal((await visible()).date, "2027-02-01")
-  for (const title of ["2027年1月", "2026年12月", "2026年11月"]) {
-    await page.locator("#prevPeriod").click()
+  for (const [date, title] of [
+    ["2027-01-04", "2027年1月"],
+    ["2026-12-07", "2026年12月"],
+    ["2026-11-02", "2026年11月"],
+  ]) {
+    await scrollMonthToDate(page, date)
     await page.waitForFunction(
       (text) => document.querySelector("#calendarTitle").textContent === text,
       title,

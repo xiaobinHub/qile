@@ -26,14 +26,15 @@
 .calendar-panel > .month-scroll {
   overflow-anchor: none;
 }
-/* One oversized snap area lets the browser slow down at the ends without
-   snapping individual weeks or correcting the position after a short drag. */
 .calendar-panel > .touch-month {
   overscroll-behavior-y: none;
-  scroll-snap-type: y mandatory;
   scrollbar-width: none;
 }
-.calendar-panel .touch-month .month-content {
+/* On other touch browsers, slow down near the ends without snapping to weeks. */
+.calendar-panel > .touch-month[data-snap="content"] {
+  scroll-snap-type: y mandatory;
+}
+.calendar-panel .touch-month[data-snap="content"] .month-content {
   scroll-snap-align: start;
 }
 .calendar-panel .month-grid {
@@ -58,15 +59,15 @@
 @media (max-width: 1023px) {
   .calendar-panel > .calendar-toolbar {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 8px 12px;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 8px 0;
   }
   .calendar-panel #calendarTitle {
-    grid-area: 1 / 1;
+    grid-area: 1 / 1 / 2 / 3;
     font-variant-numeric: tabular-nums;
   }
   .calendar-panel .calendar-navigation {
-    grid-area: 1 / 2;
+    grid-area: 1 / 3;
   }
   .calendar-panel .calendar-toolbar > [data-slot="toggle-group"] {
     grid-area: 2 / 1;
@@ -74,25 +75,9 @@
     margin-left: 0;
   }
   .calendar-panel .calendar-toolbar-actions {
-    grid-area: 2 / 2;
-    margin-left: 0;
-  }
-}
-/* Let a two-digit month use the space above the wider task actions. */
-@media (max-width: 390px) {
-  .calendar-panel[data-calendar-mode="month"] > .calendar-toolbar {
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    column-gap: 0;
-  }
-  .calendar-panel[data-calendar-mode="month"] #calendarTitle {
-    grid-column: 1 / 3;
-  }
-  .calendar-panel[data-calendar-mode="month"] .calendar-navigation {
-    grid-column: 3;
-  }
-  .calendar-panel[data-calendar-mode="month"] .calendar-toolbar-actions {
-    grid-column: 2 / 4;
+    grid-area: 2 / 2 / 3 / 4;
     justify-self: end;
+    margin-left: 0;
   }
 }
 #taskDialog[data-modal-size="complex"] {
@@ -532,8 +517,12 @@
   }
 }
 @media (max-width: 350px) {
-  .calendar-panel[data-calendar-mode="month"] > .calendar-toolbar {
+  .calendar-panel > .calendar-toolbar {
     padding-inline: 4px;
+  }
+  .calendar-panel[data-calendar-mode="week"] #calendarTitle {
+    font-size: var(--text-detail);
+    line-height: var(--text-detail--line-height);
   }
   .calendar-panel .month-start .day-open:has(.calendar-day-badge) > span:first-child {
     padding-inline: 0;
