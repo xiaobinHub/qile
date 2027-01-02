@@ -98,6 +98,12 @@ async function exerciseCalendarHolidays({ browser, dad, origin, firstId, out, ax
         const box = await today.boundingBox()
         assert.ok(Math.round(box.width) >= 72 && Math.round(box.height) >= (touch ? 44 : 36))
         const title = await toolbar.locator("#calendarTitle").boundingBox()
+        const views = await toolbar.locator('[data-slot="toggle-group"]').boundingBox()
+        assert.ok(views.x + views.width <= box.x, "Month and week stay to the left of Today")
+        if (width >= 480) {
+          assert.ok(title.x + title.width <= views.x + 1, "The title fits before the view switch")
+          assert.ok(Math.abs(views.y - box.y) <= 1, "The view switch lines up with Today")
+        }
         assert.ok(title.x + title.width <= box.x + 1, "The title must fit before Today")
         assert.ok(box.x + box.width <= width, "Today stays on screen")
       }

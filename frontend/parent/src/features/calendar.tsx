@@ -208,18 +208,6 @@ export function CalendarPage({
             ? `${visibleMonth.slice(0, 4)}年${Number(visibleMonth.slice(5, 7))}月`
             : `${fmtDate(first)} — ${fmtDate(end)}`}
         </h1>
-        <Button
-          id="todayBtn"
-          className="calendar-navigation"
-          variant="outline"
-          onClick={() => {
-            prefs.monthPosition = undefined
-            setCursor(today())
-            setNavigation((v) => v + 1)
-          }}
-        >
-          今天
-        </Button>
         <ToggleGroup
           type="single"
           value={mode}
@@ -243,6 +231,18 @@ export function CalendarPage({
             周
           </ToggleGroupItem>
         </ToggleGroup>
+        <Button
+          id="todayBtn"
+          className="calendar-navigation"
+          variant="outline"
+          onClick={() => {
+            prefs.monthPosition = undefined
+            setCursor(today())
+            setNavigation((v) => v + 1)
+          }}
+        >
+          今天
+        </Button>
         <div className="calendar-toolbar-actions">
           {mode === "month" && !child.archived && (
             <Button
