@@ -23,6 +23,20 @@
   overscroll-behavior: contain;
   touch-action: pan-x pan-y pinch-zoom;
 }
+.calendar-panel > .month-scroll {
+  overflow-anchor: none;
+}
+.calendar-panel > .touch-month {
+  overscroll-behavior-y: none;
+  scrollbar-width: none;
+}
+/* On other touch browsers, slow down near the ends without snapping to weeks. */
+.calendar-panel > .touch-month[data-snap="content"] {
+  scroll-snap-type: y mandatory;
+}
+.calendar-panel .touch-month[data-snap="content"] .month-content {
+  scroll-snap-align: start;
+}
 .calendar-panel .month-grid {
   align-items: stretch;
   grid-auto-rows: minmax(148px, auto);
@@ -45,24 +59,37 @@
 @media (max-width: 1023px) {
   .calendar-panel > .calendar-toolbar {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "title views today"
+      "actions actions actions";
     gap: 8px 12px;
   }
   .calendar-panel #calendarTitle {
-    grid-area: 1 / 1;
+    grid-area: title;
     font-variant-numeric: tabular-nums;
   }
   .calendar-panel .calendar-navigation {
-    grid-area: 1 / 2;
+    grid-area: today;
   }
   .calendar-panel .calendar-toolbar > [data-slot="toggle-group"] {
-    grid-area: 2 / 1;
+    grid-area: views;
     justify-self: start;
     margin-left: 0;
   }
   .calendar-panel .calendar-toolbar-actions {
-    grid-area: 2 / 2;
+    grid-area: actions;
+    justify-self: end;
     margin-left: 0;
+  }
+}
+@media (max-width: 479px) {
+  .calendar-panel > .calendar-toolbar {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "title title today"
+      "views actions actions";
+    column-gap: 0;
   }
 }
 #taskDialog[data-modal-size="complex"] {
@@ -255,6 +282,44 @@
 .calendar-panel .month-cell.weekend {
   background: #f8fafc;
 }
+.calendar-panel .calendar-day-badge {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  min-width: 1.25rem;
+  min-height: 1.25rem;
+  border-radius: 4px;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta--line-height);
+  font-weight: 600;
+  pointer-events: none;
+}
+.calendar-day-badge[data-kind="holiday"] {
+  background: #fee2e2;
+  color: var(--destructive-ink);
+}
+.calendar-day-badge[data-kind="break"] {
+  background: #dcfce7;
+  color: #166534;
+}
+.calendar-day-badge[data-kind="makeup"] {
+  background: #dbeafe;
+  color: #1e40af;
+}
+.calendar-panel .week-day-entry small:has(.calendar-day-badge) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.calendar-panel .day-open .calendar-day-badge {
+  margin-top: 2px;
+}
+.calendar-panel .month-start .day-open .calendar-day-badge {
+  margin-top: 4px;
+}
+.calendar-panel .today .day-open .calendar-day-badge {
+  margin-top: 10px;
+}
 .calendar-panel .month-start {
   border-top: 1px solid var(--border);
 }
@@ -435,6 +500,45 @@
   }
   .calendar-panel .calendar-task-edit {
     padding-inline: 0 2px;
+  }
+}
+@media (max-width: 680px) {
+  .calendar-panel .day-open:has(.calendar-day-badge) {
+    justify-content: center;
+    gap: 2px;
+    padding-inline: 1px;
+  }
+  .calendar-panel .month-cell:is(.month-start, .today):has(.calendar-day-badge) {
+    padding-top: 3.75rem;
+  }
+  .calendar-panel :is(.month-start, .today) .day-open:has(.calendar-day-badge) {
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    padding-top: 4px;
+  }
+  .calendar-panel .month-start .day-open:has(.calendar-day-badge) > span:first-child {
+    width: auto;
+    padding-inline: 1px;
+    border-radius: 4px;
+    font-size: var(--text-meta);
+    line-height: var(--text-meta--line-height);
+  }
+  .calendar-panel :is(.month-start, .today) .day-open .calendar-day-badge {
+    margin-top: 0;
+  }
+}
+@media (max-width: 350px) {
+  .calendar-panel > .calendar-toolbar {
+    padding-inline: 4px;
+  }
+  .calendar-panel[data-calendar-mode="week"] #calendarTitle {
+    font-size: var(--text-detail);
+    line-height: var(--text-detail--line-height);
+  }
+  .calendar-panel .month-start .day-open:has(.calendar-day-badge) > span:first-child {
+    padding-inline: 0;
+    letter-spacing: -0.04em;
   }
 }
 

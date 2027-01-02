@@ -48,3 +48,45 @@ assert.deepEqual(d.occurrences(exceptionHistory, movedDate, movedDate), [{...ove
 exceptionHistory.exceptions = [cancel, override];
 assert.deepEqual(d.occurrences(exceptionHistory, original.date, movedDate), []);
 console.log('Legacy same-day exceptions use the first stored record for both rescheduling and cancellation.');
+
+// Only dates explicitly covered by a notice have a national badge.
+{
+  const { createHolidayCalendar } = require('../../frontend/parent/src/domain/calendar-holidays.ts')
+  const day = createHolidayCalendar('lele')
+  for (const [date, kind, name] of [
+    ['2026-01-04', 'makeup', '元旦'],
+    ['2026-02-15', 'break', '春节'],
+    ['2026-02-16', 'holiday', '春节'],
+    ['2026-09-20', 'makeup', '国庆节'],
+    ['2026-09-25', 'holiday', '中秋节'],
+    ['2027-01-01', 'holiday', '元旦'],
+    ['2027-01-31', 'makeup', '春节'],
+    ['2027-02-06', 'holiday', '春节'],
+    ['2027-02-10', 'break', '春节'],
+    ['2027-02-13', 'break', '春节'],
+    ['2027-02-14', 'makeup', '春节'],
+    ['2027-05-08', 'makeup', '劳动节'],
+    ['2027-06-09', 'holiday', '端午节'],
+    ['2027-10-09', 'makeup', '国庆节'],
+  ]) assert.deepEqual(day(date).national, { kind, name }, date)
+  for (const date of ['2026-12-31', '2027-02-15', '2027-02-20', '2027-02-21', '2099-01-03']) {
+    assert.equal(day(date).national, null, date)
+  }
+  for (const [year, breaks, makeup] of [[2026, 20, 6], [2027, 16, 5]]) {
+    const days = d.rangeDates(year + '-01-01', year + '-12-31').map(day)
+    assert.equal(days.filter(x => x.national?.kind === 'holiday').length, 13)
+    assert.equal(days.filter(x => x.national?.kind === 'break').length, breaks)
+    assert.equal(days.filter(x => x.national?.kind === 'makeup').length, makeup)
+    assert.equal(days.filter(x => !x.national).length, days.length - 13 - breaks - makeup)
+  }
+
+  // Future child-specific ranges must coexist with, never replace, national dates.
+  const winter = { id: 'winter', childId: 'lele', name: '寒假', startDate: '2027-02-01', endDate: '2027-02-14' }
+  const withWinter = createHolidayCalendar('lele', [winter])
+  assert.deepEqual(withWinter('2027-01-31').custom, [])
+  assert.deepEqual(withWinter('2027-02-01').custom, [winter])
+  assert.deepEqual(withWinter('2027-02-14'), { national: day('2027-02-14').national, custom: [winter] })
+  assert.deepEqual(withWinter('2027-02-15').custom, [])
+  assert.deepEqual(createHolidayCalendar('other', [winter])('2027-02-06'), day('2027-02-06'))
+  console.log('National holidays, unmarked weekends and independent child holiday ranges passed.')
+}
