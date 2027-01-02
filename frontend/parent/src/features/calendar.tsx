@@ -8,6 +8,7 @@ import {
 } from "./calendar-quick-edit"
 import type { CalendarQuickEdit } from "./calendar-quick-edit"
 import { draftOccurrences } from "../domain/calendar-draft"
+import { createHolidayCalendar } from "../domain/calendar-holidays"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   ChevronLeft,
@@ -62,10 +63,37 @@ import {
   today,
 } from "../domain/calendar"
 import type { BusinessData, Child, Occurrence, Task } from "../domain/types"
+
+type HolidayCalendar = ReturnType<typeof createHolidayCalendar>
+const holidayLabels = {
+  holiday: { mark: "假", description: "法定假日" },
+  break: { mark: "休", description: "连休" },
+  makeup: { mark: "班", description: "补班" },
+}
+
+function calendarDay(date: string, holidays: HolidayCalendar) {
+  const { national } = holidays(date)
+  const detail = national ? national.name + holidayLabels[national.kind].description : undefined
+  const weekday = parseDate(date).getDay()
+  return {
+    date,
+    weekday,
+    weekend: (weekday === 0 || weekday === 6) && national?.kind !== "makeup",
+    detail,
+    label: detail ? `${fmtFull(date)}，${detail}` : fmtFull(date),
+    badge: national && (
+      <span className="calendar-day-badge" data-kind={national.kind} aria-hidden="true">
+        {holidayLabels[national.kind].mark}
+      </span>
+    ),
+  }
+}
+
+type MonthPosition = { date: string; offset: number }
 type CalendarPreferences = {
   mode: string
   cursor: string
-  monthPosition?: { date: string; offset: number }
+  monthPosition?: MonthPosition
   weekPosition?: { first: string; top: number; left: number }
 }
 type Options = { date?: string; startTime?: string; endTime?: string; occurrence?: Occurrence }
@@ -88,6 +116,7 @@ export function CalendarPage({
     [visibleMonth, setVisibleMonth] = useState(prefs.cursor.slice(0, 7)),
     [completionError, setCompletionError] = useState("")
   const [undoOccurrence, setUndoOccurrence] = useState<Occurrence | null>(null)
+  const holidays = useMemo(() => createHolidayCalendar(child.id), [child.id])
   const quickEdit = useCalendarQuickEdit(data)
   const [quickPreset, setQuickPreset] = useState(false)
   const weekRef = useRef<HTMLDivElement>(null),
@@ -111,6 +140,8 @@ export function CalendarPage({
         ? addDays(startWeek(addDays(shiftMonth(cursor, 1) + "-01", -1)), 6)
         : addDays(first, 6),
     items = useMemo(() => occurrences(data, first, end), [data, first, end])
+  const weekDays =
+    mode === "week" ? rangeDates(first, end).map((d) => calendarDay(d, holidays)) : []
   useEffect(() => {
     if (mode === "week" && weekRef.current) {
       const saved = prefs.weekPosition
@@ -287,6 +318,7 @@ export function CalendarPage({
       {mode === "month" ? (
         <MonthCalendar
           data={data}
+          holidays={holidays}
           target={cursor}
           navigation={navigation}
           openTask={openTask}
@@ -321,20 +353,24 @@ export function CalendarPage({
         >
           <div className="week-board">
             <div className="week-head" />
-            {rangeDates(first, end).map((d) => (
+            {weekDays.map(({ date: d, label, detail, weekday, badge }) => (
               <Button
                 key={d}
                 variant="ghost"
                 className={`week-head week-day-entry ${d === today() ? "today" : ""}`}
                 data-week-day={d}
-                aria-label={`${fmtFull(d)}，新建任务`}
+                title={detail}
+                aria-label={`${label}，新建任务`}
                 disabled={child.archived}
                 onClick={() => {
                   if (!busy) openTask({ date: d })
                 }}
               >
                 <strong>{fmtDate(d)}</strong>
-                <small>周{"日一二三四五六"[parseDate(d).getDay()]}</small>
+                <small>
+                  周{"日一二三四五六"[weekday]}
+                  {badge}
+                </small>
               </Button>
             ))}
             <div className="time-axis">
@@ -344,12 +380,12 @@ export function CalendarPage({
                 </span>
               ))}
             </div>
-            {rangeDates(first, end).map((d) => (
+            {weekDays.map(({ date: d, label }) => (
               <div key={d} className="week-col">
                 <Button
                   className="week-create"
                   variant="ghost"
-                  aria-label={`${fmtFull(d)}时间轴，新建任务`}
+                  aria-label={`${label}时间轴，新建任务`}
                   disabled={child.archived}
                   onClick={(e) => {
                     if (busy) return
@@ -1230,8 +1266,28 @@ export function CategoryEditor({ onClose }: { onClose: () => void }) {
   )
 }
 
+// All seven cells share the height of their week, even when a task list is tall.
+function visibleWeek(el: HTMLElement, target: string): MonthPosition | undefined {
+  const top = el.getBoundingClientRect().top
+  const line = top + Math.min(el.clientHeight * 0.22, 130)
+  const cells = el.querySelectorAll<HTMLElement>("[data-cell-day]")
+  for (let i = 0; i < cells.length; i += 7) {
+    const rect = cells[i].getBoundingClientRect()
+    if (rect.bottom <= line) continue
+    if (rect.top > line) return
+    let date = cells[i].dataset.cellDay!
+    for (let j = i; j < i + 7; j++) {
+      const day = cells[j].dataset.cellDay!
+      if (day === target || day.endsWith("-01")) date = day
+      if (day === target) break
+    }
+    return { date, offset: rect.top - top }
+  }
+}
+
 function MonthCalendar({
   data,
+  holidays,
   target,
   navigation,
   openTask,
@@ -1246,6 +1302,7 @@ function MonthCalendar({
   quickEdit,
 }: {
   data: BusinessData
+  holidays: HolidayCalendar
   target: string
   navigation: number
   openTask: (options: Options) => void
@@ -1255,25 +1312,37 @@ function MonthCalendar({
   busy: boolean
   pendingOccurrences: ReadonlySet<string>
   onMonth: (m: string, date: string) => void
-  savedPosition?: { date: string; offset: number }
-  onPosition: (position: { date: string; offset: number }) => void
+  savedPosition?: MonthPosition
+  onPosition: (position: MonthPosition) => void
   quickEdit: CalendarQuickEdit
 }) {
-  const windowFor = (date: string) => ({ start: shiftMonth(date, -2), end: shiftMonth(date, 3) })
-  const [windowRange, setWindowRange] = useState(() => windowFor(target)),
-    scroll = useRef<HTMLDivElement>(null),
-    position = useRef<{ date: string; offset?: number } | null>(savedPosition || { date: target }),
-    prepend = useRef<{ top: number; height: number } | null>(null),
+  const scroll = useRef<HTMLDivElement>(null),
     frame = useRef(0),
+    idle = useRef(0),
+    touchPhase = useRef<"idle" | "touching" | "coasting" | "interrupted">("idle"),
     [touch, setTouch] = useState(() => window.matchMedia("(pointer: coarse)").matches)
+  const [anchor, setAnchor] = useState<{ date: string; offset?: number }>(() =>
+    savedPosition?.date === target ? savedPosition : { date: target },
+  )
   useEffect(() => {
     const query = window.matchMedia("(pointer: coarse)")
     const sync = () => setTouch(query.matches)
     query.addEventListener("change", sync)
     return () => query.removeEventListener("change", sync)
   }, [])
-  const from = startWeek(windowRange.start + "-01"),
-    to = addDays(startWeek(addDays(shiftMonth(windowRange.end, 1) + "-01", -1)), 6),
+  // Leave room for a full portrait drag and momentum on either side of the
+  // visible weeks. Never grow the window in response to a scroll event.
+  const week = startWeek(anchor.date),
+    bufferWeeks = 10,
+    from = touch ? addDays(week, -bufferWeeks * 7) : startWeek(shiftMonth(anchor.date, -2) + "-01"),
+    to = touch
+      ? addDays(week, (bufferWeeks + 8) * 7 - 1)
+      : addDays(startWeek(addDays(shiftMonth(anchor.date, 4) + "-01", -1)), 6),
+    days = useMemo(
+      () => rangeDates(from, to).map((date) => calendarDay(date, holidays)),
+      [from, to, holidays],
+    ),
+    currentDate = today(),
     items = useMemo(
       () =>
         quickEdit.active
@@ -1284,55 +1353,62 @@ function MonthCalendar({
     byDay = new Map<string, Occurrence[]>()
   for (const o of items) byDay.set(o.date, [...(byDay.get(o.date) || []), o])
   useLayoutEffect(() => {
-    position.current = savedPosition?.date === target ? savedPosition : { date: target }
-    setWindowRange(windowFor(target))
+    setAnchor(savedPosition?.date === target ? savedPosition : { date: target })
+    return () => {
+      cancelAnimationFrame(frame.current)
+      frame.current = 0
+      window.clearTimeout(idle.current)
+      touchPhase.current = "idle"
+    }
   }, [target, navigation])
   useLayoutEffect(() => {
     const el = scroll.current
     if (!el) return
-    if (position.current) {
-      const cell = el.querySelector<HTMLElement>(`[data-cell-day="${position.current.date}"]`)
-      if (cell) {
-        const top = cell.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop
-        el.scrollTop = Math.max(
-          0,
-          top - (position.current.offset ?? (target === today() ? cell.offsetHeight : 45)),
-        )
-        position.current = null
-      }
-    } else if (prepend.current) {
-      el.scrollTop = prepend.current.top + el.scrollHeight - prepend.current.height
-      prepend.current = null
-    }
-  }, [windowRange, target])
-  useEffect(() => () => cancelAnimationFrame(frame.current), [])
+    const cell = el.querySelector<HTMLElement>(`[data-cell-day="${anchor.date}"]`)
+    if (!cell) return
+    const offset = anchor.offset ?? el.querySelector<HTMLElement>(".weekday-row")!.offsetHeight
+    el.scrollTop += cell.getBoundingClientRect().top - el.getBoundingClientRect().top - offset
+    // Two empty months can have identical scrollTop, so navigation may not
+    // dispatch a scroll event to update the title or remembered position.
+    onMonth(anchor.date.slice(0, 7), anchor.date)
+    onPosition({ date: anchor.date, offset })
+  }, [anchor, from])
+
+  function recenter() {
+    window.clearTimeout(idle.current)
+    const el = scroll.current
+    if (!el || touchPhase.current === "touching") return
+    touchPhase.current = touchPhase.current === "interrupted" ? "touching" : "idle"
+    const current = visibleWeek(el, target)
+    if (!current) return
+    // Short scrolls can stay in the existing grid without a layout or scrollTop write.
+    const moved = touch
+      ? current.date < addDays(week, -7) || current.date >= addDays(week, 14)
+      : monthStart(current.date) !== monthStart(anchor.date)
+    if (moved) setAnchor(current)
+  }
+  function scheduleRecenter() {
+    window.clearTimeout(idle.current)
+    // Fallback for browsers without scrollend, and for wheel / keyboard input.
+    if (touchPhase.current === "idle" || touchPhase.current === "coasting")
+      idle.current = window.setTimeout(recenter, 160)
+  }
+
   function onScroll() {
+    scheduleRecenter()
     if (frame.current) return
     frame.current = requestAnimationFrame(() => {
       frame.current = 0
       const el = scroll.current
-      if (!el || position.current) return
-      const line = el.getBoundingClientRect().top + Math.min(el.clientHeight * 0.22, 130),
-        cells = Array.from(el.querySelectorAll<HTMLElement>("[data-cell-day]")),
-        row = cells.filter((c) => {
-          const rect = c.getBoundingClientRect()
-          return rect.top <= line && rect.bottom > line
-        }),
-        cell = row.find((c) => c.dataset.cellDay?.endsWith("-01")) || row[0]
-      if (cell) {
-        const date = cell.dataset.cellDay!
-        onMonth(date.slice(0, 7), date)
-        onPosition({
-          date,
-          offset: cell.getBoundingClientRect().top - el.getBoundingClientRect().top,
-        })
-      }
-      if (el.scrollTop < 360) {
-        prepend.current = { top: el.scrollTop, height: el.scrollHeight }
-        setWindowRange((r) => ({ ...r, start: shiftMonth(r.start, -1) }))
-      } else if (el.scrollHeight - el.scrollTop - el.clientHeight < 360)
-        setWindowRange((r) => ({ ...r, end: shiftMonth(r.end, 1) }))
+      const current = el && visibleWeek(el, target)
+      if (!current) return
+      onMonth(current.date.slice(0, 7), current.date)
+      onPosition(current)
     })
+  }
+  function releaseTouch() {
+    touchPhase.current = "coasting"
+    scheduleRecenter()
   }
   return (
     <div
@@ -1340,87 +1416,109 @@ function MonthCalendar({
       id="monthCalendar"
       ref={scroll}
       onScroll={onScroll}
+      onScrollEnd={() => {
+        if (touchPhase.current === "coasting" || touchPhase.current === "interrupted") recenter()
+      }}
+      onWheel={() => {
+        if (touchPhase.current === "coasting") touchPhase.current = "idle"
+        scheduleRecenter()
+      }}
+      onTouchStart={() => {
+        // Wait for the browser to cancel the previous fling before shifting the grid.
+        touchPhase.current = touchPhase.current === "coasting" ? "interrupted" : "touching"
+        window.clearTimeout(idle.current)
+      }}
+      onTouchMove={() => {
+        if (touchPhase.current === "interrupted") recenter()
+      }}
+      onTouchEnd={releaseTouch}
+      onTouchCancel={releaseTouch}
       tabIndex={0}
       aria-label="连续月历，滚动查看前后月份"
     >
-      <div className="weekday-row">
-        {["周一", "周二", "周三", "周四", "周五", "周六", "周日"].map((d) => (
-          <div key={d}>{d}</div>
-        ))}
-      </div>
-      <div className="month-grid">
-        {rangeDates(from, to).map((date) => {
-          const tasks = byDay.get(date) || [],
-            first = date.endsWith("-01")
-          return (
-            <div
-              className={`month-cell month-band-${Number(date.slice(5, 7)) % 2} ${parseDate(date).getDay() % 6 === 0 ? "weekend" : ""} ${date === today() ? "today" : ""} ${first ? "month-start" : ""} ${quickEdit.active && quickEdit.drag.hover === date ? "quick-edit-drop-target" : ""}`}
-              key={date}
-              data-cell-day={date}
-            >
-              <Button
-                variant="ghost"
-                className="day-open"
-                data-day={date}
-                aria-label={`${date === today() ? "今天，" : ""}${fmtFull(date)}，${tasks.length}项任务，${quickEdit.active ? "放置选中的任务" : "新建任务"}`}
-                disabled={readOnly || (quickEdit.active && quickEdit.frozen)}
-                onClick={() => {
-                  if (quickEdit.active) quickEdit.placeSelected(date)
-                  else if (!busy) openTask({ date })
-                }}
+      <div className="month-content">
+        <div className="weekday-row">
+          {["周一", "周二", "周三", "周四", "周五", "周六", "周日"].map((d) => (
+            <div key={d}>{d}</div>
+          ))}
+        </div>
+        <div className="month-grid">
+          {days.map((day) => {
+            const { date } = day,
+              tasks = byDay.get(date) || [],
+              first = date.endsWith("-01")
+            return (
+              <div
+                className={`month-cell month-band-${Number(date.slice(5, 7)) % 2} ${day.weekend ? "weekend" : ""} ${date === currentDate ? "today" : ""} ${first ? "month-start" : ""} ${quickEdit.active && quickEdit.drag.hover === date ? "quick-edit-drop-target" : ""}`}
+                key={date}
+                data-cell-day={date}
               >
-                <span>{first ? `${Number(date.slice(5, 7))}月1日` : Number(date.slice(8))}</span>
-              </Button>
-              <div className="month-tasks">
-                {tasks.map((o) => (
-                  <div
-                    key={o.occurrenceKey}
-                    className={`month-task ${isDone(data, o) ? "done" : ""}`}
-                    data-month-occ={o.occurrenceKey}
-                    aria-busy={pendingOccurrences.has(o.occurrenceKey) || undefined}
-                    style={
-                      {
-                        "--task-color":
-                          data.categories.find((c) => c.id === o.categoryId)?.color || "#68716c",
-                      } as React.CSSProperties
-                    }
-                    onPointerDownCapture={
-                      quickEdit.active &&
-                      !quickEdit.frozen &&
-                      (isDone(data, o) || isSyncedCourse(o))
-                        ? (event) =>
-                            quickEdit.blockedDrag(
-                              event,
-                              isSyncedCourse(o)
-                                ? "美森课程由约课插件同步，不能拖动或删除。"
-                                : undefined,
-                            )
-                        : undefined
-                    }
-                    onClickCapture={
-                      quickEdit.active && (isDone(data, o) || isSyncedCourse(o))
-                        ? quickEdit.blockedClick
-                        : undefined
-                    }
-                  >
-                    {quickEdit.active ? (
-                      <QuickEditTask edit={quickEdit} occurrence={o} />
-                    ) : (
-                      <CalendarTaskActions
-                        occurrence={o}
-                        completed={isDone(data, o)}
-                        readOnly={readOnly}
-                        busy={pendingOccurrences.has(o.occurrenceKey)}
-                        onToggle={onToggle}
-                        onEdit={onEdit}
-                      />
-                    )}
-                  </div>
-                ))}
+                <Button
+                  variant="ghost"
+                  className="day-open"
+                  data-day={date}
+                  title={day.detail}
+                  aria-label={`${date === currentDate ? "今天，" : ""}${day.label}，${tasks.length}项任务，${quickEdit.active ? "放置选中的任务" : "新建任务"}`}
+                  disabled={readOnly || (quickEdit.active && quickEdit.frozen)}
+                  onClick={() => {
+                    if (quickEdit.active) quickEdit.placeSelected(date)
+                    else if (!busy) openTask({ date })
+                  }}
+                >
+                  <span>{first ? `${Number(date.slice(5, 7))}月1日` : Number(date.slice(8))}</span>
+                  {day.badge}
+                </Button>
+                <div className="month-tasks">
+                  {tasks.map((o) => (
+                    <div
+                      key={o.occurrenceKey}
+                      className={`month-task ${isDone(data, o) ? "done" : ""}`}
+                      data-month-occ={o.occurrenceKey}
+                      aria-busy={pendingOccurrences.has(o.occurrenceKey) || undefined}
+                      style={
+                        {
+                          "--task-color":
+                            data.categories.find((c) => c.id === o.categoryId)?.color || "#68716c",
+                        } as React.CSSProperties
+                      }
+                      onPointerDownCapture={
+                        quickEdit.active &&
+                        !quickEdit.frozen &&
+                        (isDone(data, o) || isSyncedCourse(o))
+                          ? (event) =>
+                              quickEdit.blockedDrag(
+                                event,
+                                isSyncedCourse(o)
+                                  ? "美森课程由约课插件同步，不能拖动或删除。"
+                                  : undefined,
+                              )
+                          : undefined
+                      }
+                      onClickCapture={
+                        quickEdit.active && (isDone(data, o) || isSyncedCourse(o))
+                          ? quickEdit.blockedClick
+                          : undefined
+                      }
+                    >
+                      {quickEdit.active ? (
+                        <QuickEditTask edit={quickEdit} occurrence={o} />
+                      ) : (
+                        <CalendarTaskActions
+                          occurrence={o}
+                          completed={isDone(data, o)}
+                          readOnly={readOnly}
+                          busy={pendingOccurrences.has(o.occurrenceKey)}
+                          onToggle={onToggle}
+                          onEdit={onEdit}
+                        />
+                      )}
+                    </div>
+                  ))}
+                </div>
               </div>
-            </div>
-          )
-        })}
+            )
+          })}
+        </div>
       </div>
     </div>
   )
